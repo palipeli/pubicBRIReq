@@ -15,7 +15,7 @@ cargo build --release --target wasm32-unknown-unknown
 cp target/wasm32-unknown-unknown/release/ash_core.wasm "$OUT/ash-core.wasm"
 
 RUSTFLAGS="-C target-feature=+simd128" \
-  cargo build --release --target wasm32-unknown-unknown
+  cargo build --release --target wasm32-unknown-unknown --features wasm_simd
 cp target/wasm32-unknown-unknown/release/ash_core.wasm "$OUT/ash-core-simd.wasm"
 
 {

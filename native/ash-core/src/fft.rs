@@ -1,339 +1,582 @@
-//! Radix-2 FFT (f32, iterative, table-driven twiddles), packed real FFT
-//! (even/odd packing, transform size N/2), and planned real convolution.
+//! High-performance FFT engine backed by `rustfft` + `realfft` (with WASM
+//! SIMD128 kernels when compiled with `--features wasm_simd`), plus a
+//! L1-cache-resident pruned 256->65536 real FFT for short HRIR transforms.
 //!
-//! JS references: js/03 `computeRadix2FFT`, js/16 `convolveFftPlanned`
-//! (Float64 full-complex). Accuracy vs the JS kernels is gated at
-//! rel. RMS <= -80 dB end-to-end (golden fixtures), not bit-exactness;
-//! measured kernel residuals are ~-130 dB (tests/ash-core.mjs).
+//! All scratch buffers live inside `FftCache` / `Fft64Cache` so steady-state
+//! transforms perform zero heap allocations.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
-pub struct TwTables {
-    rev: Vec<u32>,
-    tw_re: Vec<f32>,
-    tw_im: Vec<f32>,
-}
+use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
+use rustfft::{Fft, FftPlanner};
 
-#[derive(Default)]
-pub struct FftCache {
-    map: HashMap<usize, TwTables>,
-}
+pub use rustfft::num_complex::Complex;
 
 pub fn next_pow2(n: usize) -> usize {
-    let mut p = 1usize;
-    while p < n {
-        p <<= 1;
+    if n <= 1 {
+        return 1;
     }
-    p
+    n.next_power_of_two()
 }
 
-pub struct TwTables64 {
-    rev: Vec<u32>,
-    tw_re: Vec<f64>,
-    tw_im: Vec<f64>,
+/// Pruned 256-sample (zero-padded to 65536) real FFT helper.
+///
+/// Decomposes k = 256*q + r (q in 0..128, r in 0..256):
+/// - r = 0: one 256-pt real FFT gives k = 256*q (q = 0..=128, incl. DC & Nyq).
+/// - r = 1..128: one 256-pt complex FFT of x[n] * W_65536^(n*r) gives
+///   q = 0..128 -> X[256*q + r] and
+///   q = 128..256 -> conj(X[256*(255-q) + (256-r)]).
+/// - r = 128: one 256-pt complex FFT of x[n] * W_65536^(n*128) gives
+///   q = 0..128 -> X[256*q + 128].
+///
+/// Working set is 256 complex f32s (2 KB, L1 resident), skipping butterflies
+/// over 65,280 trailing zeros.
+pub struct Pruned256To65536 {
+    fft256: Arc<dyn Fft<f32>>,
+    rfft256: Arc<dyn RealToComplex<f32>>,
+    /// Contiguous twiddle tables [128][256] for r = 1..=128, n = 0..256.
+    tw_re: Vec<f32>,
+    tw_im: Vec<f32>,
+    work: [Complex<f32>; 256],
+    scratch: Vec<Complex<f32>>,
+    r_in: [f32; 256],
+    r_out: [Complex<f32>; 129],
+    r_scratch: Vec<Complex<f32>>,
 }
 
-#[derive(Default)]
-pub struct Fft64Cache {
-    map: HashMap<usize, TwTables64>,
-}
-
-impl Fft64Cache {
-    fn tables(&mut self, n: usize) -> &TwTables64 {
-        self.map.entry(n).or_insert_with(|| {
-            let bits = n.trailing_zeros();
-            let mut rev = vec![0u32; n];
-            for i in 0..n {
-                rev[i] = (i as u32).reverse_bits() >> (32 - bits);
+impl Pruned256To65536 {
+    pub fn new(c_planner: &mut FftPlanner<f32>, r_planner: &mut RealFftPlanner<f32>) -> Self {
+        let fft256 = c_planner.plan_fft_forward(256);
+        let rfft256 = r_planner.plan_fft_forward(256);
+        let scratch_len = fft256.get_inplace_scratch_len();
+        let r_scratch_len = rfft256.get_scratch_len();
+        let mut tw_re = vec![0f32; 128 * 256];
+        let mut tw_im = vec![0f32; 128 * 256];
+        // Build full 65536-pt unit-circle lookup from one quarter-turn (16384 sin_cos).
+        let mut base_re = vec![0f32; 65536];
+        let mut base_im = vec![0f32; 65536];
+        let step = -2.0 * std::f64::consts::PI / 65536.0;
+        for k in 0..16384usize {
+            let (s, c) = (step * k as f64).sin_cos();
+            let (cf, sf) = (c as f32, s as f32);
+            base_re[k] = cf;
+            base_im[k] = sf;
+            base_re[k + 16384] = sf;
+            base_im[k + 16384] = -cf;
+            base_re[k + 32768] = -cf;
+            base_im[k + 32768] = -sf;
+            base_re[k + 49152] = -sf;
+            base_im[k + 49152] = cf;
+        }
+        for r in 1..=128usize {
+            let row = (r - 1) * 256;
+            for n in 0..256usize {
+                let idx = (n * r) & 65535;
+                tw_re[row + n] = base_re[idx];
+                tw_im[row + n] = base_im[idx];
             }
-            let half = n / 2;
-            let mut tw_re = vec![0f64; half];
-            let mut tw_im = vec![0f64; half];
-            for k in 0..half {
-                let a = -2.0 * std::f64::consts::PI * k as f64 / n as f64;
-                let (s, c) = a.sin_cos();
-                tw_re[k] = c;
-                tw_im[k] = s;
-            }
-            TwTables64 { rev, tw_re, tw_im }
-        })
+        }
+        Pruned256To65536 {
+            fft256,
+            rfft256,
+            tw_re,
+            tw_im,
+            work: [Complex::new(0.0, 0.0); 256],
+            scratch: vec![Complex::new(0.0, 0.0); scratch_len],
+            r_in: [0.0f32; 256],
+            r_out: [Complex::new(0.0, 0.0); 129],
+            r_scratch: vec![Complex::new(0.0, 0.0); r_scratch_len],
+        }
     }
 
-    /// In-place iterative radix-2 FFT in f64 (minimum-phase design).
-    pub fn fft(&mut self, re: &mut [f64], im: &mut [f64], inverse: bool) {
-        let n = re.len();
-        if n <= 1 {
+    #[inline]
+    fn prepare_row(&mut self, x: &[f32; 256], r_idx: usize) {
+        let row = r_idx * 256;
+        let tr = &self.tw_re[row..row + 256];
+        let ti = &self.tw_im[row..row + 256];
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        unsafe {
+            use core::arch::wasm32::*;
+            let xp = x.as_ptr();
+            let trp = tr.as_ptr();
+            let tip = ti.as_ptr();
+            let wp = self.work.as_mut_ptr() as *mut f32;
+            let mut n = 0usize;
+            while n < 256 {
+                let vx = v128_load(xp.add(n) as *const v128);
+                let vr = f32x4_mul(vx, v128_load(trp.add(n) as *const v128));
+                let vi = f32x4_mul(vx, v128_load(tip.add(n) as *const v128));
+                let lo = i32x4_shuffle::<0, 4, 1, 5>(vr, vi);
+                let hi = i32x4_shuffle::<2, 6, 3, 7>(vr, vi);
+                v128_store(wp.add(2 * n) as *mut v128, lo);
+                v128_store(wp.add(2 * n + 4) as *mut v128, hi);
+                n += 4;
+            }
             return;
         }
-        let t = self.tables(n);
-        let rev = &t.rev;
-        let tw_re = &t.tw_re;
-        let tw_im = &t.tw_im;
-        for i in 0..n {
-            let j = rev[i] as usize;
-            if j > i {
-                re.swap(i, j);
-                im.swap(i, j);
+        #[allow(unreachable_code)]
+        for n in 0..256 {
+            let v = x[n];
+            self.work[n] = Complex::new(v * tr[n], v * ti[n]);
+        }
+    }
+
+    /// Accumulate `10 * log10(max(|X[k]|^2, 1e-24))` for a 256-sample real
+    /// signal into a transposed 32769-bin accumulator:
+    /// - `sum_db_t[0..129]` holds r = 0, q = 0..=128 (k = 256*q).
+    /// - `sum_db_t[129 + (r-1)*256 + q]` for r in 1..128 holds k = 256*q + r
+    ///   for q in 0..128 and k = 256*(255-q) + (256-r) for q in 128..256.
+    /// - `sum_db_t[129 + 127*256 + q]` for q in 0..128 holds k = 256*q + 128.
+    pub fn accum_pow_db_transposed(&mut self, x: &[f32], sum_db_t: &mut [f64; 32769]) {
+        let mut x256 = [0.0f32; 256];
+        let m = x.len().min(256);
+        x256[..m].copy_from_slice(&x[..m]);
+
+        // r = 0: 256-pt real FFT -> 129 bins
+        self.r_in.copy_from_slice(&x256);
+        let _ = self
+            .rfft256
+            .process_with_scratch(&mut self.r_in, &mut self.r_out, &mut self.r_scratch);
+        crate::dsp::accum_spec_pow_db(&self.r_out, &mut sum_db_t[0..129]);
+
+        // r = 1..128 (127 rows of 256 bins)
+        for r in 1..128usize {
+            self.prepare_row(&x256, r - 1);
+            self.fft256
+                .process_with_scratch(&mut self.work, &mut self.scratch);
+            let off = 129 + (r - 1) * 256;
+            crate::dsp::accum_spec_pow_db(&self.work, &mut sum_db_t[off..off + 256]);
+        }
+
+        // r = 128 (128 bins: q = 0..128)
+        self.prepare_row(&x256, 127);
+        self.fft256
+            .process_with_scratch(&mut self.work, &mut self.scratch);
+        let off = 129 + 127 * 256;
+        crate::dsp::accum_spec_pow_db(&self.work[..128], &mut sum_db_t[off..off + 128]);
+    }
+
+    /// Accumulate `10 * log10(max(|X[k] + room_t[k]|^2, 1e-24))` where
+    /// `room_t` is pre-transposed into the exact same 32769-element layout
+    /// (with conjugate already applied to the q=128..256 halves!).
+    pub fn accum_add_pow_db_transposed(
+        &mut self,
+        x: &[f32],
+        room_t: &[Complex<f32>; 32769],
+        sum_db_t: &mut [f64; 32769],
+    ) {
+        let mut x256 = [0.0f32; 256];
+        let m = x.len().min(256);
+        x256[..m].copy_from_slice(&x[..m]);
+
+        // r = 0
+        self.r_in.copy_from_slice(&x256);
+        let _ = self
+            .rfft256
+            .process_with_scratch(&mut self.r_in, &mut self.r_out, &mut self.r_scratch);
+        crate::dsp::accum_spec_add_pow_db(&self.r_out, &room_t[0..129], &mut sum_db_t[0..129]);
+
+        // r = 1..128
+        for r in 1..128usize {
+            self.prepare_row(&x256, r - 1);
+            self.fft256
+                .process_with_scratch(&mut self.work, &mut self.scratch);
+            let off = 129 + (r - 1) * 256;
+            crate::dsp::accum_spec_add_pow_db(
+                &self.work,
+                &room_t[off..off + 256],
+                &mut sum_db_t[off..off + 256],
+            );
+        }
+
+        // r = 128
+        self.prepare_row(&x256, 127);
+        self.fft256
+            .process_with_scratch(&mut self.work, &mut self.scratch);
+        let off = 129 + 127 * 256;
+        crate::dsp::accum_spec_add_pow_db(
+            &self.work[..128],
+            &room_t[off..off + 128],
+            &mut sum_db_t[off..off + 128],
+        );
+    }
+
+    /// Transpose a linear half-spectrum `spec[0..32769]` into the pruned layout
+    /// (conjugating the q=128..256 slots so `|Y[q] + conj(room[k'])|^2 == |conj(Y[q]) + room[k']|^2`).
+    pub fn transpose_room_spec(spec: &[Complex<f32>]) -> Box<[Complex<f32>; 32769]> {
+        let mut out = vec![Complex::new(0.0, 0.0); 32769];
+        for q in 0..=128usize {
+            out[q] = spec[256 * q];
+        }
+        for r in 1..128usize {
+            let off = 129 + (r - 1) * 256;
+            for q in 0..128usize {
+                out[off + q] = spec[256 * q + r];
+            }
+            for q in 128..256usize {
+                let k = 256 * (255 - q) + (256 - r);
+                out[off + q] = spec[k].conj();
             }
         }
-        let mut len = 2usize;
-        while len <= n {
-            let half = len / 2;
-            let step = n / len;
-            for base in (0..n).step_by(len) {
-                for k in 0..half {
-                    let tw = k * step;
-                    let wr = tw_re[tw];
-                    let mut wi = tw_im[tw];
-                    if inverse {
-                        wi = -wi;
-                    }
-                    let a = base + k;
-                    let b = a + half;
-                    let xr = re[b] * wr - im[b] * wi;
-                    let xi = re[b] * wi + im[b] * wr;
-                    re[b] = re[a] - xr;
-                    im[b] = im[a] - xi;
-                    re[a] += xr;
-                    im[a] += xi;
-                }
-            }
-            len <<= 1;
+        let off = 129 + 127 * 256;
+        for q in 0..128usize {
+            out[off + q] = spec[256 * q + 128];
         }
-        if inverse {
-            let s = 1.0 / n as f64;
-            for v in re.iter_mut() {
-                *v *= s;
+        out.into_boxed_slice().try_into().unwrap()
+    }
+
+    /// Untranspose `sum_db_t` back into linear bin order `0..32769`, optionally
+    /// dividing by `denom` and writing to `out: &mut [f32]`.
+    pub fn untranspose_db(sum_db_t: &[f64; 32769], inv_denom: f64, out: &mut [f32]) {
+        for q in 0..=128usize {
+            out[256 * q] = (sum_db_t[q] * inv_denom) as f32;
+        }
+        for r in 1..128usize {
+            let off = 129 + (r - 1) * 256;
+            for q in 0..128usize {
+                out[256 * q + r] = (sum_db_t[off + q] * inv_denom) as f32;
             }
-            for v in im.iter_mut() {
-                *v *= s;
+            for q in 128..256usize {
+                let k = 256 * (255 - q) + (256 - r);
+                out[k] = (sum_db_t[off + q] * inv_denom) as f32;
             }
+        }
+        let off = 129 + 127 * 256;
+        for q in 0..128usize {
+            out[256 * q + 128] = (sum_db_t[off + q] * inv_denom) as f32;
+        }
+    }
+}
+
+pub struct FftCache {
+    c_planner: FftPlanner<f32>,
+    r_planner: RealFftPlanner<f32>,
+    c_fwd: HashMap<usize, Arc<dyn Fft<f32>>>,
+    c_inv: HashMap<usize, Arc<dyn Fft<f32>>>,
+    r_fwd: HashMap<usize, Arc<dyn RealToComplex<f32>>>,
+    r_inv: HashMap<usize, Arc<dyn ComplexToReal<f32>>>,
+    // Reusable scratch (zero allocations in hot loops)
+    in_buf: Vec<f32>,
+    c_buf: Vec<Complex<f32>>,
+    spec_buf: Vec<Complex<f32>>,
+    scratch: Vec<Complex<f32>>,
+    pruned_256: Option<Box<Pruned256To65536>>,
+}
+
+impl Default for FftCache {
+    fn default() -> Self {
+        FftCache {
+            c_planner: FftPlanner::new(),
+            r_planner: RealFftPlanner::new(),
+            c_fwd: HashMap::new(),
+            c_inv: HashMap::new(),
+            r_fwd: HashMap::new(),
+            r_inv: HashMap::new(),
+            in_buf: Vec::new(),
+            c_buf: Vec::new(),
+            spec_buf: Vec::new(),
+            scratch: Vec::new(),
+            pruned_256: None,
         }
     }
 }
 
 impl FftCache {
-    fn tables(&mut self, n: usize) -> &TwTables {
-        self.map.entry(n).or_insert_with(|| {
-            let bits = n.trailing_zeros();
-            let mut rev = vec![0u32; n];
-            for i in 0..n {
-                rev[i] = (i as u32).reverse_bits() >> (32 - bits);
-            }
-            let half = n / 2;
-            let mut tw_re = vec![0f32; half];
-            let mut tw_im = vec![0f32; half];
-            for k in 0..half {
-                let a = -2.0 * std::f32::consts::PI * k as f32 / n as f32;
-                let (s, c) = a.sin_cos();
-                tw_re[k] = c;
-                tw_im[k] = s;
-            }
-            TwTables { rev, tw_re, tw_im }
-        })
+    pub fn pruned_256(&mut self) -> &mut Pruned256To65536 {
+        if self.pruned_256.is_none() {
+            let p = Pruned256To65536::new(&mut self.c_planner, &mut self.r_planner);
+            self.pruned_256 = Some(Box::new(p));
+        }
+        self.pruned_256.as_mut().unwrap()
     }
 
-    /// In-place iterative radix-2 FFT. `re`/`im` must have equal
-    /// power-of-two length.
+    pub fn plan_r2c(&mut self, n: usize) -> Arc<dyn RealToComplex<f32>> {
+        if let Some(p) = self.r_fwd.get(&n) {
+            return Arc::clone(p);
+        }
+        let p = self.r_planner.plan_fft_forward(n);
+        self.r_fwd.insert(n, Arc::clone(&p));
+        p
+    }
+
+    pub fn plan_c2r(&mut self, n: usize) -> Arc<dyn ComplexToReal<f32>> {
+        if let Some(p) = self.r_inv.get(&n) {
+            return Arc::clone(p);
+        }
+        let p = self.r_planner.plan_fft_inverse(n);
+        self.r_inv.insert(n, Arc::clone(&p));
+        p
+    }
+
+    fn plan_c(&mut self, n: usize, inverse: bool) -> Arc<dyn Fft<f32>> {
+        let map = if inverse { &mut self.c_inv } else { &mut self.c_fwd };
+        if let Some(p) = map.get(&n) {
+            return Arc::clone(p);
+        }
+        let p = if inverse {
+            self.c_planner.plan_fft_inverse(n)
+        } else {
+            self.c_planner.plan_fft_forward(n)
+        };
+        map.insert(n, Arc::clone(&p));
+        p
+    }
+
+    /// Release large scratch vectors (keeps lightweight cached plans).
+    pub fn shrink_scratch(&mut self) {
+        self.in_buf = Vec::new();
+        self.c_buf = Vec::new();
+        self.spec_buf = Vec::new();
+        self.scratch = Vec::new();
+    }
+
+    /// In-place split-complex FFT (compatible with FFI `fft_forward`).
     pub fn fft(&mut self, re: &mut [f32], im: &mut [f32], inverse: bool) {
         let n = re.len();
         if n <= 1 {
             return;
         }
-        let t = self.tables(n);
-        // SAFETY: rev/twiddle tables are sized for n; re/im have length n.
-        unsafe {
-            let revp = t.rev.as_ptr();
-            let twrp = t.tw_re.as_ptr();
-            let twip = t.tw_im.as_ptr();
-            let rep = re.as_mut_ptr();
-            let imp = im.as_mut_ptr();
+        let plan = self.plan_c(n, inverse);
+        if self.c_buf.len() < n {
+            self.c_buf.resize(n, Complex::new(0.0, 0.0));
+        }
+        let scratch_len = plan.get_inplace_scratch_len();
+        if self.scratch.len() < scratch_len {
+            self.scratch.resize(scratch_len, Complex::new(0.0, 0.0));
+        }
+        let cbuf = &mut self.c_buf[..n];
+        for i in 0..n {
+            cbuf[i] = Complex::new(re[i], im[i]);
+        }
+        plan.process_with_scratch(cbuf, &mut self.scratch[..scratch_len]);
+        if inverse {
+            let s = 1.0 / n as f32;
             for i in 0..n {
-                let j = *revp.add(i) as usize;
-                if j > i {
-                    let tr = *rep.add(i);
-                    *rep.add(i) = *rep.add(j);
-                    *rep.add(j) = tr;
-                    let ti = *imp.add(i);
-                    *imp.add(i) = *imp.add(j);
-                    *imp.add(j) = ti;
-                }
+                re[i] = cbuf[i].re * s;
+                im[i] = cbuf[i].im * s;
             }
-            let mut len = 2usize;
-            while len <= n {
-                let half = len / 2;
-                let step = n / len;
-                for base in (0..n).step_by(len) {
-                    for k in 0..half {
-                        let tw = k * step;
-                        let wr = *twrp.add(tw);
-                        let mut wi = *twip.add(tw);
-                        if inverse {
-                            wi = -wi;
-                        }
-                        let a = base + k;
-                        let b = a + half;
-                        let xr = *rep.add(b) * wr - *imp.add(b) * wi;
-                        let xi = *rep.add(b) * wi + *imp.add(b) * wr;
-                        *rep.add(b) = *rep.add(a) - xr;
-                        *imp.add(b) = *imp.add(a) - xi;
-                        *rep.add(a) += xr;
-                        *imp.add(a) += xi;
-                    }
-                }
-                len <<= 1;
+        } else {
+            for i in 0..n {
+                re[i] = cbuf[i].re;
+                im[i] = cbuf[i].im;
             }
-            if inverse {
-                let s = 1.0 / n as f32;
-                for v in re.iter_mut() {
-                    *v *= s;
-                }
-                for v in im.iter_mut() {
-                    *v *= s;
-                }
-            }
+        }
+    }
+
+    /// Real-to-complex FFT of `x` (zero-padded to `n`) -> `out` (length n/2+1).
+    /// Zero allocations once scratch is warm.
+    pub fn rfft_c(&mut self, x: &[f32], n: usize, out: &mut [Complex<f32>]) {
+        let plan = self.plan_r2c(n);
+        if self.in_buf.len() < n {
+            self.in_buf.resize(n, 0.0);
+        }
+        let m = x.len().min(n);
+        self.in_buf[..m].copy_from_slice(&x[..m]);
+        if m < n {
+            self.in_buf[m..n].fill(0.0);
+        }
+        let scratch_len = plan.get_scratch_len();
+        if self.scratch.len() < scratch_len {
+            self.scratch.resize(scratch_len, Complex::new(0.0, 0.0));
+        }
+        let _ = plan.process_with_scratch(
+            &mut self.in_buf[..n],
+            &mut out[..n / 2 + 1],
+            &mut self.scratch[..scratch_len],
+        );
+    }
+
+    /// Complex-to-real inverse FFT (UNNORMALIZED, scaled by `n`).
+    /// Modifies `spec` in place (forces DC/Nyquist imag to 0 as required by realfft).
+    pub fn irfft_c_unnorm(&mut self, spec: &mut [Complex<f32>], n: usize, out: &mut [f32]) {
+        let plan = self.plan_c2r(n);
+        let half = n / 2;
+        spec[0].im = 0.0;
+        spec[half].im = 0.0;
+        let scratch_len = plan.get_scratch_len();
+        if self.scratch.len() < scratch_len {
+            self.scratch.resize(scratch_len, Complex::new(0.0, 0.0));
+        }
+        let _ = plan.process_with_scratch(
+            &mut spec[..half + 1],
+            &mut out[..n],
+            &mut self.scratch[..scratch_len],
+        );
+    }
+
+    /// Complex-to-real inverse FFT (normalized by 1/n).
+    pub fn irfft_c(&mut self, spec: &mut [Complex<f32>], n: usize, out: &mut [f32]) {
+        self.irfft_c_unnorm(spec, n, out);
+        let inv_n = 1.0 / n as f32;
+        crate::dsp::scale_f32_inplace(&mut out[..n], inv_n);
+    }
+
+    /// Planned real convolution using pre-scaled `ConvPlan` (`1/n` already folded
+    /// into `plan.spec`), zero heap allocations. Writes `plan.n` samples into `full_out`.
+    pub fn convolve_real_c(&mut self, a: &[f32], plan: &ConvPlan, full_out: &mut [f32]) -> usize {
+        let n = plan.n;
+        let half1 = n / 2 + 1;
+        if self.spec_buf.len() < half1 {
+            self.spec_buf.resize(half1, Complex::new(0.0, 0.0));
+        }
+        let r2c = self.plan_r2c(n);
+        let c2r = self.plan_c2r(n);
+        if self.in_buf.len() < n {
+            self.in_buf.resize(n, 0.0);
+        }
+        let m = a.len().min(n);
+        self.in_buf[..m].copy_from_slice(&a[..m]);
+        if m < n {
+            self.in_buf[m..n].fill(0.0);
+        }
+        let s1 = r2c.get_scratch_len();
+        let s2 = c2r.get_scratch_len();
+        let slen = s1.max(s2);
+        if self.scratch.len() < slen {
+            self.scratch.resize(slen, Complex::new(0.0, 0.0));
+        }
+        let _ = r2c.process_with_scratch(
+            &mut self.in_buf[..n],
+            &mut self.spec_buf[..half1],
+            &mut self.scratch[..s1],
+        );
+        crate::dsp::mul_complex_inplace(&mut self.spec_buf[..half1], &plan.spec[..half1]);
+        self.spec_buf[0].im = 0.0;
+        self.spec_buf[half1 - 1].im = 0.0;
+        let _ = c2r.process_with_scratch(
+            &mut self.spec_buf[..half1],
+            &mut full_out[..n],
+            &mut self.scratch[..s2],
+        );
+        a.len() + plan.filter_len - 1
+    }
+}
+
+/// F64 real/complex FFT cache (for minimum-phase filter design).
+pub struct Fft64Cache {
+    r_planner: RealFftPlanner<f64>,
+    r_fwd: HashMap<usize, Arc<dyn RealToComplex<f64>>>,
+    r_inv: HashMap<usize, Arc<dyn ComplexToReal<f64>>>,
+    scratch: Vec<Complex<f64>>,
+}
+
+impl Default for Fft64Cache {
+    fn default() -> Self {
+        Fft64Cache {
+            r_planner: RealFftPlanner::new(),
+            r_fwd: HashMap::new(),
+            r_inv: HashMap::new(),
+            scratch: Vec::new(),
         }
     }
 }
 
-/// Packed real FFT: real input of length `n` (power of two, even; shorter
-/// slices are zero-padded) -> half spectrum in `out_re`/`out_im`
-/// (length n/2+1). `z_re`/`z_im` are scratch of length n/2.
-pub fn rfft_forward(
-    cache: &mut FftCache,
-    x: &[f32],
-    n: usize,
-    z_re: &mut [f32],
-    z_im: &mut [f32],
-    out_re: &mut [f32],
-    out_im: &mut [f32],
-) {
-    let m = n / 2;
-    debug_assert!(m >= 1 && z_re.len() >= m && out_re.len() > m);
-    for v in z_re[..m].iter_mut() {
-        *v = 0.0;
+impl Fft64Cache {
+    pub fn plan_r2c(&mut self, n: usize) -> Arc<dyn RealToComplex<f64>> {
+        if let Some(p) = self.r_fwd.get(&n) {
+            return Arc::clone(p);
+        }
+        let p = self.r_planner.plan_fft_forward(n);
+        self.r_fwd.insert(n, Arc::clone(&p));
+        p
     }
-    for v in z_im[..m].iter_mut() {
-        *v = 0.0;
+
+    pub fn plan_c2r(&mut self, n: usize) -> Arc<dyn ComplexToReal<f64>> {
+        if let Some(p) = self.r_inv.get(&n) {
+            return Arc::clone(p);
+        }
+        let p = self.r_planner.plan_fft_inverse(n);
+        self.r_inv.insert(n, Arc::clone(&p));
+        p
     }
-    let pairs = (x.len() / 2).min(m);
-    for i in 0..pairs {
-        z_re[i] = x[2 * i];
-        z_im[i] = x[2 * i + 1];
+
+    pub fn rfft(&mut self, input: &mut [f64], out: &mut [Complex<f64>]) {
+        let n = input.len();
+        let plan = self.plan_r2c(n);
+        let slen = plan.get_scratch_len();
+        if self.scratch.len() < slen {
+            self.scratch.resize(slen, Complex::new(0.0, 0.0));
+        }
+        let _ = plan.process_with_scratch(input, out, &mut self.scratch[..slen]);
     }
-    if x.len() % 2 == 1 {
-        let i = x.len() / 2;
-        if i < m {
-            z_im[i] = x[x.len() - 1];
+
+    pub fn irfft(&mut self, spec: &mut [Complex<f64>], out: &mut [f64]) {
+        let n = out.len();
+        let plan = self.plan_c2r(n);
+        let half = n / 2;
+        spec[0].im = 0.0;
+        spec[half].im = 0.0;
+        let slen = plan.get_scratch_len();
+        if self.scratch.len() < slen {
+            self.scratch.resize(slen, Complex::new(0.0, 0.0));
+        }
+        let _ = plan.process_with_scratch(spec, out, &mut self.scratch[..slen]);
+        let s = 1.0 / n as f64;
+        for v in out.iter_mut() {
+            *v *= s;
         }
     }
-    cache.fft(&mut z_re[..m], &mut z_im[..m], false);
-    let t = cache.tables(n);
-    let (twr, twi) = (&t.tw_re, &t.tw_im);
-    for k in 0..=m {
-        let zk_r = z_re[k % m];
-        let zk_i = z_im[k % m];
-        let k2 = (m - k) % m;
-        let z2_r = z_re[k2];
-        let z2_i = z_im[k2];
-        let e_r = (zk_r + z2_r) * 0.5;
-        let e_i = (zk_i - z2_i) * 0.5;
-        let o_r = (zk_i + z2_i) * 0.5;
-        let o_i = -(zk_r - z2_r) * 0.5;
-        let (wr, wi) = if k < m { (twr[k], twi[k]) } else { (-1.0, 0.0) };
-        out_re[k] = e_r + wr * o_r - wi * o_i;
-        out_im[k] = e_i + wr * o_i + wi * o_r;
+
+    pub fn shrink_scratch(&mut self) {
+        self.scratch = Vec::new();
     }
 }
 
-/// Inverse packed real FFT: half spectrum (length n/2+1) -> real `out`
-/// (length n). Scratch `z_re`/`z_im` length n/2.
-pub fn irfft_half(
-    cache: &mut FftCache,
-    half_re: &[f32],
-    half_im: &[f32],
-    n: usize,
-    z_re: &mut [f32],
-    z_im: &mut [f32],
-    out: &mut [f32],
-) {
-    let m = n / 2;
-    debug_assert!(m >= 1 && half_re.len() > m && z_re.len() >= m && out.len() >= n);
-    let t = cache.tables(n);
-    let (twr, twi) = (&t.tw_re, &t.tw_im);
-    for k in 0..m {
-        let (yr, yi) = (half_re[k], half_im[k]);
-        let km = m - k;
-        let (br, bi) = (half_re[km], half_im[km]);
-        let e_r = (yr + br) * 0.5;
-        let e_i = (yi - bi) * 0.5;
-        let wo_r = (yr - br) * 0.5;
-        let wo_i = (yi + bi) * 0.5;
-        let (wr, wi) = (twr[k], twi[k]);
-        // O = WO * conj(W)
-        let o_r = wo_r * wr + wo_i * wi;
-        let o_i = wo_i * wr - wo_r * wi;
-        z_re[k] = e_r - o_i;
-        z_im[k] = e_i + o_r;
-    }
-    cache.fft(&mut z_re[..m], &mut z_im[..m], true);
-    for i in 0..m {
-        out[2 * i] = z_re[i];
-        out[2 * i + 1] = z_im[i];
-    }
-}
-
-/// FFT of a fixed real filter (half spectrum), computed once and reused
-/// (the `convolveFftPlan` analogue). `n` is the transform size.
+/// Pre-scaled real-FFT convolution plan (`spec` already multiplied by `1/n`).
 pub struct ConvPlan {
     pub n: usize,
-    pub half_re: Vec<f32>,
-    pub half_im: Vec<f32>,
+    pub spec: Vec<Complex<f32>>,
     pub filter_len: usize,
 }
 
 impl ConvPlan {
     pub fn build(cache: &mut FftCache, filter: &[f32], n: usize) -> ConvPlan {
-        let m = n / 2;
-        let mut padded = vec![0f32; n];
-        let mm = filter.len().min(n);
-        padded[..mm].copy_from_slice(&filter[..mm]);
-        let mut z_re = vec![0f32; m];
-        let mut z_im = vec![0f32; m];
-        let mut half_re = vec![0f32; m + 1];
-        let mut half_im = vec![0f32; m + 1];
-        rfft_forward(cache, &padded, n, &mut z_re, &mut z_im, &mut half_re, &mut half_im);
+        let half1 = n / 2 + 1;
+        let mut spec = vec![Complex::new(0.0, 0.0); half1];
+        cache.rfft_c(filter, n, &mut spec);
+        let inv_n = 1.0 / n as f32;
+        for c in spec.iter_mut() {
+            c.re *= inv_n;
+            c.im *= inv_n;
+        }
         ConvPlan {
             n,
-            half_re,
-            half_im,
+            spec,
             filter_len: filter.len(),
         }
     }
 }
 
-/// Planned real convolution via packed half-spectra. `a` may be shorter
-/// than plan.n (zero-padded logically). `full_out` (length >= plan.n)
-/// receives the linear convolution; returns a.len + filter_len - 1.
-#[allow(clippy::too_many_arguments)]
-pub fn convolve_real(
+/// Split-output real FFT adapter (used by FFI `rfft_forward` unit tests).
+pub fn rfft_forward_split(
     cache: &mut FftCache,
-    a: &[f32],
-    plan: &ConvPlan,
-    z_re: &mut [f32],
-    z_im: &mut [f32],
-    h_re: &mut [f32],
-    h_im: &mut [f32],
-    full_out: &mut [f32],
-) -> usize {
-    let n = plan.n;
-    let m = n / 2;
-    rfft_forward(cache, a, n, z_re, z_im, &mut h_re[..m + 1], &mut h_im[..m + 1]);
-    for k in 0..=m {
-        let (ar, ai) = (h_re[k], h_im[k]);
-        h_re[k] = ar * plan.half_re[k] - ai * plan.half_im[k];
-        h_im[k] = ar * plan.half_im[k] + ai * plan.half_re[k];
+    x: &[f32],
+    n: usize,
+    out_re: &mut [f32],
+    out_im: &mut [f32],
+) {
+    let half1 = n / 2 + 1;
+    let mut spec = vec![Complex::new(0.0, 0.0); half1];
+    cache.rfft_c(x, n, &mut spec);
+    for k in 0..half1 {
+        out_re[k] = spec[k].re;
+        out_im[k] = spec[k].im;
     }
-    irfft_half(cache, &h_re[..m + 1], &h_im[..m + 1], n, &mut z_re[..m], &mut z_im[..m], full_out);
-    a.len() + plan.filter_len - 1
+}
+
+/// Split-input inverse real FFT adapter (used by FFI `irfft_half` unit tests).
+pub fn irfft_half_split(
+    cache: &mut FftCache,
+    half_re: &[f32],
+    half_im: &[f32],
+    n: usize,
+    out: &mut [f32],
+) {
+    let half1 = n / 2 + 1;
+    let mut spec = vec![Complex::new(0.0, 0.0); half1];
+    for k in 0..half1 {
+        spec[k] = Complex::new(half_re[k], half_im[k]);
+    }
+    cache.irfft_c(&mut spec, n, out);
 }

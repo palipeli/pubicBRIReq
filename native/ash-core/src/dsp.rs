@@ -1,12 +1,8 @@
 //! SOS filtering (scipy sosfilt / sosfiltfilt ports, js/16), reflective
-//! Gaussian smoothing (scipy.ndimage.gaussian_filter1d port, js/16),
-//! polyphase resampling (js/16 `resamplePolyAsh` arithmetic; Kaiser taps are
-//! designed by the JS glue and uploaded), and small scalar helpers.
-//!
-//! SOS sections are flat f64 sextuples [b0,b1,b2,a1,a2] per section (the JS
-//! glue flattens its section objects). Filtering runs DF2T with f64 state
-//! (mirroring the JS Float64 kernels) but stores f32 samples between
-//! sections; the STEADY-STATE zi computation is the js/16 formula verbatim.
+//! Gaussian smoothing, polyphase resampling, and WASM SIMD128 inner kernels
+//! (vectorized power-to-dB, complex multiply, sparse SOS filtfilt, max-abs).
+
+use rustfft::num_complex::Complex;
 
 /// Ties-to-even rounding (Python round / js `roundHalfEven`).
 pub fn round_half_even(x: f64) -> f64 {
@@ -24,6 +20,7 @@ pub fn round_half_even(x: f64) -> f64 {
 }
 
 /// js/16 `ashRoomSectorIdx` (az in degrees, nSrc sectors).
+#[inline]
 pub fn room_sector_idx(az_deg: f32, n_src: usize) -> usize {
     let az = ((az_deg % 360.0) + 360.0) % 360.0;
     if n_src == 7 {
@@ -63,16 +60,15 @@ pub fn room_sector_idx(az_deg: f32, n_src: usize) -> usize {
         return 4;
     }
     let nearest = (360.0f64 / (n_src.max(1) as f64)).max(1.0);
-    let nearest_i = nearest.trunc() as i64;
     let mut a = round_half_even(az as f64 / nearest) * nearest;
     if a >= 360.0 {
         a = 0.0;
     }
     let idx = (a / nearest).floor() as i64;
-    let _ = nearest_i;
     (idx.max(0) as usize).min(n_src.saturating_sub(1))
 }
 
+#[inline]
 pub fn circ_dist_deg(a: f32, b: f32) -> f32 {
     let x = ((a - b) % 360.0 + 360.0) % 360.0;
     x.min(360.0 - x)
@@ -97,8 +93,7 @@ pub fn sos_zi_steady(sos: &[f64], x0: f64) -> Vec<(f64, f64)> {
     zis
 }
 
-/// DF2T cascade in place. When `zis` is Some, its per-section state seeds
-/// each section (and is consumed); filtfilt's forward/backward passes.
+/// DF2T cascade in place (forward direction).
 pub fn sos_filter_inplace(buf: &mut [f32], sos: &[f64], zis: Option<&[(f64, f64)]>) {
     let nsec = sos.len() / 5;
     for si in 0..nsec {
@@ -121,7 +116,43 @@ pub fn sos_filter_inplace(buf: &mut [f32], sos: &[f64], zis: Option<&[(f64, f64)
     }
 }
 
+/// DF2T cascade in place running BACKWARD from `buf[len-1]` down to `buf[stop_at]`,
+/// avoiding two full-buffer reverses AND skipping the discarded `[0..padlen]` tail!
+fn sos_filter_backward_inplace(
+    buf: &mut [f32],
+    stop_at: usize,
+    sos: &[f64],
+    zis: Option<&[(f64, f64)]>,
+) {
+    let nsec = sos.len() / 5;
+    let len = buf.len();
+    if stop_at >= len {
+        return;
+    }
+    for si in 0..nsec {
+        let b0 = sos[si * 5];
+        let b1 = sos[si * 5 + 1];
+        let b2 = sos[si * 5 + 2];
+        let a1 = sos[si * 5 + 3];
+        let a2 = sos[si * 5 + 4];
+        let (mut z1, mut z2) = match zis {
+            Some(z) => z[si],
+            None => (0.0, 0.0),
+        };
+        let mut i = len;
+        while i > stop_at {
+            i -= 1;
+            let x = buf[i] as f64;
+            let y = b0 * x + z1;
+            z1 = b1 * x - a1 * y + z2;
+            z2 = b2 * x - a2 * y;
+            buf[i] = y as f32;
+        }
+    }
+}
+
 /// scipy sosfiltfilt (padtype 'even', padlen=min(20000,n-1)), js/16 port.
+/// Runs backward pass in-place without reversing and stops at `padlen`.
 pub fn sos_filtfilt_inplace(buf: &mut [f32], sos: &[f64], scratch: &mut Vec<f32>) {
     let n = buf.len();
     if n <= 1 || sos.is_empty() {
@@ -136,16 +167,176 @@ pub fn sos_filtfilt_inplace(buf: &mut [f32], sos: &[f64], scratch: &mut Vec<f32>
         scratch[padlen + n + j] = buf[n - 2 - j];
     }
     let zi = sos_zi_steady(sos, scratch[0] as f64);
-    sos_filter_inplace(scratch, sos, Some(&zi));
-    scratch.reverse();
-    let zi2 = sos_zi_steady(sos, scratch[0] as f64);
-    sos_filter_inplace(scratch, sos, Some(&zi2));
-    scratch.reverse();
+    sos_filter_inplace(&mut scratch[..total], sos, Some(&zi));
+    let zi2 = sos_zi_steady(sos, scratch[total - 1] as f64);
+    sos_filter_backward_inplace(&mut scratch[..total], padlen, sos, Some(&zi2));
     buf.copy_from_slice(&scratch[padlen..padlen + n]);
 }
 
-/// One DF2T biquad section over f32 data with f64 state (js/14
-/// `applyBiquadBuffer` semantics: f64 state, f32-stored output per section).
+/// Exact sparse `sos_filtfilt` (or `sos_filter` if `!fb`) for a short signal
+/// `cell` (length `<= 256`) logically zero-padded to `logical_len` (`room_nfft`).
+///
+/// Exploits the fact that `cell` is zero outside `[0..cell.len()]`:
+/// - For `sos_filtfilt` with `padlen = min(20000, logical_len - 1)`:
+///   The mirrored left pad is zero on `[0..padlen - cell.len() + 1]`, so
+///   `zi` is 0 and the forward pass starts at `padlen - cell.len() + 1`!
+///   Once past `padlen + cell.len()`, the forward pass stops as soon as the
+///   filter ring-down drops below `1e-13` (typically ~2500–4000 samples for
+///   80–150 Hz HP instead of 105k–171k samples!). The backward pass then
+///   starts at that exact cutoff and stops at `padlen`.
+/// - Returns `active_len` (<= `logical_len`): `out[0..active_len]` holds the
+///   exact filtered signal; `out[active_len..logical_len]` is `< 1e-13` (~0).
+pub fn sos_filter_sparse_cell(
+    cell: &[f32],
+    scale: f32,
+    logical_len: usize,
+    sos: &[f64],
+    fb: bool,
+    scratch: &mut Vec<f32>,
+    out: &mut Vec<f32>,
+) -> usize {
+    let clen = cell.len().min(logical_len);
+    if sos.is_empty() {
+        out.resize(clen, 0.0);
+        for i in 0..clen {
+            out[i] = cell[i] * scale;
+        }
+        return clen;
+    }
+    let nsec = sos.len() / 5;
+    if !fb {
+        // Causal SOS filter on zero-padded cell: run section-by-section,
+        // tracking active tail where |y| or state > 1e-13.
+        if out.len() < logical_len {
+            out.resize(logical_len, 0.0);
+        }
+        for i in 0..clen {
+            out[i] = cell[i] * scale;
+        }
+        let mut active = clen;
+        for si in 0..nsec {
+            let b0 = sos[si * 5];
+            let b1 = sos[si * 5 + 1];
+            let b2 = sos[si * 5 + 2];
+            let a1 = sos[si * 5 + 3];
+            let a2 = sos[si * 5 + 4];
+            let (mut z1, mut z2) = (0.0f64, 0.0f64);
+            for slot in out.iter_mut().take(active) {
+                let x = *slot as f64;
+                let y = b0 * x + z1;
+                z1 = b1 * x - a1 * y + z2;
+                z2 = b2 * x - a2 * y;
+                *slot = y as f32;
+            }
+            // Ring-down on zero input beyond `active`
+            let mut i = active;
+            let mut quiet = 0usize;
+            while i < logical_len {
+                let y = z1;
+                z1 = -a1 * y + z2;
+                z2 = -a2 * y;
+                out[i] = y as f32;
+                i += 1;
+                if y.abs() + z1.abs() + z2.abs() < 1e-13 {
+                    quiet += 1;
+                    if quiet >= 16 {
+                        break;
+                    }
+                } else {
+                    quiet = 0;
+                }
+            }
+            active = i;
+        }
+        return active;
+    }
+
+    // Zero-phase sos_filtfilt on [cell, 0, ..., 0] of length `logical_len`.
+    let padlen = (logical_len - 1).min(20000);
+    let left_nonzero = clen.saturating_sub(1).min(padlen);
+    // Nonzero input spans [padlen - left_nonzero .. padlen + clen] in full xp.
+    // Re-index locally so index 0 corresponds to `xp[padlen - left_nonzero]`,
+    // which means `xp[padlen]` is at local index `left_nonzero`.
+    let local_pad = left_nonzero;
+    let max_local = local_pad + logical_len + padlen;
+    if scratch.len() < max_local {
+        scratch.resize(max_local, 0.0);
+    }
+    // Mirror left: for j in 0..left_nonzero:
+    // full index = (padlen - left_nonzero) + j -> source = cell[left_nonzero - j]
+    for j in 0..left_nonzero {
+        scratch[j] = cell[left_nonzero - j] * scale;
+    }
+    for j in 0..clen {
+        scratch[local_pad + j] = cell[j] * scale;
+    }
+    // Note: if logical_len is tiny such that right mirror overlaps cell, fall back
+    // to full exact filtfilt. (For all ASH rooms logical_len >= 65536 >> 256.)
+    if logical_len <= padlen + clen {
+        out.resize(logical_len, 0.0);
+        for i in 0..clen {
+            out[i] = cell[i] * scale;
+        }
+        out[clen..logical_len].fill(0.0);
+        sos_filtfilt_inplace(&mut out[..logical_len], sos, scratch);
+        return logical_len;
+    }
+
+    let mut active = local_pad + clen;
+    // Forward pass section-by-section with exact ring-down tracking.
+    // Note: xp[0] == 0 (since padlen >= clen), so initial zi == 0!
+    for si in 0..nsec {
+        let b0 = sos[si * 5];
+        let b1 = sos[si * 5 + 1];
+        let b2 = sos[si * 5 + 2];
+        let a1 = sos[si * 5 + 3];
+        let a2 = sos[si * 5 + 4];
+        let (mut z1, mut z2) = (0.0f64, 0.0f64);
+        for slot in scratch.iter_mut().take(active) {
+            let x = *slot as f64;
+            let y = b0 * x + z1;
+            z1 = b1 * x - a1 * y + z2;
+            z2 = b2 * x - a2 * y;
+            *slot = y as f32;
+        }
+        let mut i = active;
+        let mut quiet = 0usize;
+        while i < max_local {
+            let y = z1;
+            z1 = -a1 * y + z2;
+            z2 = -a2 * y;
+            scratch[i] = y as f32;
+            i += 1;
+            if y.abs() + z1.abs() + z2.abs() < 1e-13 {
+                quiet += 1;
+                if quiet >= 16 {
+                    break;
+                }
+            } else {
+                quiet = 0;
+            }
+        }
+        active = i;
+    }
+
+    // Backward pass from `active` down to `local_pad`.
+    // If `active == max_local` (filter didn't fully decay before end), seed with steady-state zi2.
+    let zi2 = if active == max_local {
+        Some(sos_zi_steady(sos, scratch[active - 1] as f64))
+    } else {
+        None
+    };
+    sos_filter_backward_inplace(&mut scratch[..active], local_pad, sos, zi2.as_deref());
+
+    let out_len = (active.saturating_sub(local_pad)).min(logical_len);
+    if out.len() < out_len {
+        out.resize(out_len, 0.0);
+    }
+    out[..out_len].copy_from_slice(&scratch[local_pad..local_pad + out_len]);
+    out_len
+}
+
+/// One DF2T biquad section over f32 data with f64 state.
 pub fn biquad_inplace(buf: &mut [f32], c: &[f64]) {
     let (b0, b1, b2, a1, a2) = (c[0], c[1], c[2], c[3], c[4]);
     let (mut z1, mut z2) = (0.0f64, 0.0f64);
@@ -159,7 +350,6 @@ pub fn biquad_inplace(buf: &mut [f32], c: &[f64]) {
 }
 
 /// DF2T SOS cascade over an f64 buffer (js/16 `sosFilterAsh` semantics).
-/// Used by the parametric-EQ impulse render (8192 samples, 50 sections).
 pub fn sos_filter_f64_inplace(buf: &mut [f64], sos: &[f64]) {
     let nsec = sos.len() / 5;
     for si in 0..nsec {
@@ -195,6 +385,15 @@ pub fn gaussian_ext(data: &[f32], radius: usize, ext: &mut Vec<f32>) {
     if n == 0 {
         return;
     }
+    // Fast path when radius <= n (almost always true): direct copy + mirrors.
+    if radius <= n {
+        ext[radius..radius + n].copy_from_slice(data);
+        for i in 0..radius {
+            ext[radius - 1 - i] = data[i];
+            ext[radius + n + i] = data[n - 1 - i];
+        }
+        return;
+    }
     let period = 2 * n;
     let refl = |idx: i64| -> usize {
         let mut m = idx % period as i64;
@@ -213,8 +412,7 @@ pub fn gaussian_ext(data: &[f32], radius: usize, ext: &mut Vec<f32>) {
     }
 }
 
-/// Outputs [start,end) of the reflective Gaussian convolution into `out`
-/// (kernel tap order identical to js/16; f64 accumulation).
+/// Outputs [start,end) of the reflective Gaussian convolution into `out`.
 pub fn gaussian_range(
     data: &[f32],
     kernel: &[f32],
@@ -225,18 +423,18 @@ pub fn gaussian_range(
     ext: &mut Vec<f32>,
 ) {
     gaussian_ext(data, radius, ext);
+    let klen = 2 * radius + 1;
     for (oi, i) in (start..end).enumerate() {
         let mut acc = 0.0f64;
-        let base = i;
-        for k in 0..=2 * radius {
-            acc += kernel[k] as f64 * ext[base + k] as f64;
+        let slice = &ext[i..i + klen];
+        for k in 0..klen {
+            acc += kernel[k] as f64 * slice[k] as f64;
         }
         out[oi] = acc as f32;
     }
 }
 
-/// js/16 `resamplePolyAsh` inner loop (taps pre-designed and up-scaled by
-/// the JS glue). Writes up to `out.len()` samples; returns full nOut.
+/// js/16 `resamplePolyAsh` inner loop, branch-free inner bounds.
 #[allow(clippy::too_many_arguments)]
 pub fn resample_poly(
     x: &[f32],
@@ -253,28 +451,256 @@ pub fn resample_poly(
     let n_out = (n_in * up) / down + if (n_in * up) % down != 0 { 1 } else { 0 };
     let n_pre_pad = down - (half_len % down);
     let n_pre_remove = (half_len + n_pre_pad) / down;
-    let hp_len = n_pre_pad + taps.len() as i64;
+    let taps_len = taps.len() as i64;
     let fill = (n_out as usize).min(out.len());
+    let up_u = up as usize;
     for j in 0..fill as i64 {
-        let t = (n_pre_remove + j) * down;
-        let n0 = ((t - hp_len).div_euclid(up) + 1).max(0);
+        let t = (n_pre_remove + j) * down - n_pre_pad;
+        // Require 0 <= t - n*up < taps_len  <=>  (t - taps_len)/up < n <= t/up
+        let n0 = ((t - taps_len).div_euclid(up) + 1).max(0);
         let n1 = (t.div_euclid(up)).min(n_in - 1);
         let mut acc = 0.0f64;
-        let mut n = n0;
-        while n <= n1 {
-            let hi = t - n * up;
-            if hi >= n_pre_pad {
-                acc += x[n as usize] as f64 * taps[(hi - n_pre_pad) as usize] as f64;
+        if n0 <= n1 {
+            let mut ti = (t - n0 * up) as usize;
+            let mut n = n0 as usize;
+            let n1_u = n1 as usize;
+            while n <= n1_u {
+                acc += unsafe { *x.get_unchecked(n) as f64 * *taps.get_unchecked(ti) as f64 };
+                n += 1;
+                ti = ti.wrapping_sub(up_u);
             }
-            n += 1;
         }
         out[j as usize] = acc as f32;
     }
     n_out as usize
 }
 
-/// 20*log10(max(mag,1e-12)) — the DF dB-sum nonlinearity (js/16, js/22).
-#[inline]
-pub fn mag_to_db(mag: f32) -> f64 {
-    20.0 * (mag.max(1e-12f32) as f64).log10()
+// =========================================================================
+// Fast SIMD128 + scalar DSP vector kernels
+// =========================================================================
+
+/// Fast `10 * log10(max(p, 1e-24))` in f32 (accurate to < 2e-6 dB across
+/// [1e-24, 1e38], 100% branch-free, no libm call).
+#[inline(always)]
+pub fn fast_pow_to_db_f32(p: f32) -> f32 {
+    let p = p.max(1e-24f32);
+    let u = p.to_bits().wrapping_add(0x004afb0d);
+    let e = ((u >> 23) as i32 - 127) as f32;
+    let m = f32::from_bits((u & 0x007fffff).wrapping_add(0x3f3504f3));
+    let f = (m - 1.0) / (m + 1.0);
+    let f2 = f * f;
+    let poly = 8.685_89_f32
+        + f2 * (2.895_296_6_f32 + f2 * (1.737_178_f32 + f2 * 1.240_841_4_f32));
+    e * 3.0103f32 + f * poly
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+unsafe fn fast_pow_to_db_v128(p: core::arch::wasm32::v128) -> core::arch::wasm32::v128 {
+    use core::arch::wasm32::*;
+    let p = f32x4_pmax(p, f32x4_splat(1e-24f32));
+    let u = i32x4_add(p, i32x4_splat(0x004afb0d));
+    let e = f32x4_convert_i32x4(i32x4_sub(u32x4_shr(u, 23), i32x4_splat(127)));
+    let m = i32x4_add(v128_and(u, i32x4_splat(0x007fffff)), i32x4_splat(0x3f3504f3));
+    let one = f32x4_splat(1.0);
+    let f = f32x4_div(f32x4_sub(m, one), f32x4_add(m, one));
+    let f2 = f32x4_mul(f, f);
+    let mut poly = f32x4_add(f32x4_splat(1.737_178_f32), f32x4_mul(f2, f32x4_splat(1.240_841_4_f32)));
+    poly = f32x4_add(f32x4_splat(2.895_296_6_f32), f32x4_mul(f2, poly));
+    poly = f32x4_add(f32x4_splat(8.685_89_f32), f32x4_mul(f2, poly));
+    f32x4_add(f32x4_mul(e, f32x4_splat(3.0103f32)), f32x4_mul(f, poly))
+}
+
+/// Accumulate `10 * log10(max(|spec[b]|^2, 1e-24))` into `sum_db[b]`.
+pub fn accum_spec_pow_db(spec: &[Complex<f32>], sum_db: &mut [f64]) {
+    let n = spec.len().min(sum_db.len());
+    let mut b = 0usize;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    unsafe {
+        use core::arch::wasm32::*;
+        let sp = spec.as_ptr() as *const f32;
+        let dp = sum_db.as_mut_ptr();
+        while b + 4 <= n {
+            // Load 4 Complex<f32> = 8 f32s: [r0,i0,r1,i1] and [r2,i2,r3,i3]
+            let v0 = v128_load(sp.add(2 * b) as *const v128);
+            let v1 = v128_load(sp.add(2 * b + 4) as *const v128);
+            let sq0 = f32x4_mul(v0, v0);
+            let sq1 = f32x4_mul(v1, v1);
+            let re2 = i32x4_shuffle::<0, 2, 4, 6>(sq0, sq1);
+            let im2 = i32x4_shuffle::<1, 3, 5, 7>(sq0, sq1);
+            let p = f32x4_add(re2, im2);
+            let db = fast_pow_to_db_v128(p);
+            let db_lo = f64x2_promote_low_f32x4(db);
+            let db_hi = f64x2_promote_low_f32x4(i32x4_shuffle::<2, 3, 2, 3>(db, db));
+            let s0 = f64x2_add(v128_load(dp.add(b) as *const v128), db_lo);
+            let s1 = f64x2_add(v128_load(dp.add(b + 2) as *const v128), db_hi);
+            v128_store(dp.add(b) as *mut v128, s0);
+            v128_store(dp.add(b + 2) as *mut v128, s1);
+            b += 4;
+        }
+    }
+    while b < n {
+        let c = spec[b];
+        sum_db[b] += fast_pow_to_db_f32(c.re * c.re + c.im * c.im) as f64;
+        b += 1;
+    }
+}
+
+/// Accumulate `10 * log10(max(|a[b] + r[b]|^2, 1e-24))` into `sum_db[b]`.
+pub fn accum_spec_add_pow_db(a: &[Complex<f32>], r: &[Complex<f32>], sum_db: &mut [f64]) {
+    let n = a.len().min(r.len()).min(sum_db.len());
+    let mut b = 0usize;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    unsafe {
+        use core::arch::wasm32::*;
+        let ap = a.as_ptr() as *const f32;
+        let rp = r.as_ptr() as *const f32;
+        let dp = sum_db.as_mut_ptr();
+        while b + 4 <= n {
+            let v0 = f32x4_add(
+                v128_load(ap.add(2 * b) as *const v128),
+                v128_load(rp.add(2 * b) as *const v128),
+            );
+            let v1 = f32x4_add(
+                v128_load(ap.add(2 * b + 4) as *const v128),
+                v128_load(rp.add(2 * b + 4) as *const v128),
+            );
+            let sq0 = f32x4_mul(v0, v0);
+            let sq1 = f32x4_mul(v1, v1);
+            let re2 = i32x4_shuffle::<0, 2, 4, 6>(sq0, sq1);
+            let im2 = i32x4_shuffle::<1, 3, 5, 7>(sq0, sq1);
+            let p = f32x4_add(re2, im2);
+            let db = fast_pow_to_db_v128(p);
+            let db_lo = f64x2_promote_low_f32x4(db);
+            let db_hi = f64x2_promote_low_f32x4(i32x4_shuffle::<2, 3, 2, 3>(db, db));
+            let s0 = f64x2_add(v128_load(dp.add(b) as *const v128), db_lo);
+            let s1 = f64x2_add(v128_load(dp.add(b + 2) as *const v128), db_hi);
+            v128_store(dp.add(b) as *mut v128, s0);
+            v128_store(dp.add(b + 2) as *mut v128, s1);
+            b += 4;
+        }
+    }
+    while b < n {
+        let re = a[b].re + r[b].re;
+        let im = a[b].im + r[b].im;
+        sum_db[b] += fast_pow_to_db_f32(re * re + im * im) as f64;
+        b += 1;
+    }
+}
+
+/// Complex elementwise multiply: `a[k] *= b[k]`.
+pub fn mul_complex_inplace(a: &mut [Complex<f32>], b: &[Complex<f32>]) {
+    let n = a.len().min(b.len());
+    let mut k = 0usize;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    unsafe {
+        use core::arch::wasm32::*;
+        let ap = a.as_mut_ptr() as *mut f32;
+        let bp = b.as_ptr() as *const f32;
+        let sign = f32x4(-1.0, 1.0, -1.0, 1.0);
+        while k + 2 <= n {
+            // [ar0, ai0, ar1, ai1], [br0, bi0, br1, bi1]
+            let va = v128_load(ap.add(2 * k) as *const v128);
+            let vb = v128_load(bp.add(2 * k) as *const v128);
+            let a_re = i32x4_shuffle::<0, 0, 2, 2>(va, va);
+            let a_im = i32x4_shuffle::<1, 1, 3, 3>(va, va);
+            let b_sw = i32x4_shuffle::<1, 0, 3, 2>(vb, vb);
+            let t1 = f32x4_mul(a_re, vb);
+            let t2 = f32x4_mul(f32x4_mul(a_im, b_sw), sign);
+            v128_store(ap.add(2 * k) as *mut v128, f32x4_add(t1, t2));
+            k += 2;
+        }
+    }
+    while k < n {
+        let (ar, ai) = (a[k].re, a[k].im);
+        let (br, bi) = (b[k].re, b[k].im);
+        a[k] = Complex::new(ar * br - ai * bi, ar * bi + ai * br);
+        k += 1;
+    }
+}
+
+/// Scale `buf[i] *= s` with SIMD128.
+pub fn scale_f32_inplace(buf: &mut [f32], s: f32) {
+    let n = buf.len();
+    let mut i = 0usize;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    unsafe {
+        use core::arch::wasm32::*;
+        let vs = f32x4_splat(s);
+        let p = buf.as_mut_ptr();
+        while i + 4 <= n {
+            let v = v128_load(p.add(i) as *const v128);
+            v128_store(p.add(i) as *mut v128, f32x4_mul(v, vs));
+            i += 4;
+        }
+    }
+    while i < n {
+        buf[i] *= s;
+        i += 1;
+    }
+}
+
+/// Max absolute value of `a[i] + b[i]` over `0..min(a.len(), b.len())`.
+pub fn max_abs_add_f32(a: &[f32], b: &[f32]) -> f32 {
+    let n = a.len().min(b.len());
+    let mut i = 0usize;
+    #[allow(unused_assignments)]
+    let mut peak = 0.0f32;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    unsafe {
+        use core::arch::wasm32::*;
+        let ap = a.as_ptr();
+        let bp = b.as_ptr();
+        let mut vmax = f32x4_splat(0.0);
+        while i + 4 <= n {
+            let sum = f32x4_add(
+                v128_load(ap.add(i) as *const v128),
+                v128_load(bp.add(i) as *const v128),
+            );
+            vmax = f32x4_pmax(vmax, f32x4_abs(sum));
+            i += 4;
+        }
+        peak = f32x4_extract_lane::<0>(vmax)
+            .max(f32x4_extract_lane::<1>(vmax))
+            .max(f32x4_extract_lane::<2>(vmax))
+            .max(f32x4_extract_lane::<3>(vmax));
+    }
+    while i < n {
+        let v = (a[i] + b[i]).abs();
+        if v > peak {
+            peak = v;
+        }
+        i += 1;
+    }
+    peak
+}
+
+/// Max absolute value of `a[i]`.
+pub fn max_abs_f32(a: &[f32]) -> f32 {
+    let n = a.len();
+    let mut i = 0usize;
+    #[allow(unused_assignments)]
+    let mut peak = 0.0f32;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    unsafe {
+        use core::arch::wasm32::*;
+        let ap = a.as_ptr();
+        let mut vmax = f32x4_splat(0.0);
+        while i + 4 <= n {
+            vmax = f32x4_pmax(vmax, f32x4_abs(v128_load(ap.add(i) as *const v128)));
+            i += 4;
+        }
+        peak = f32x4_extract_lane::<0>(vmax)
+            .max(f32x4_extract_lane::<1>(vmax))
+            .max(f32x4_extract_lane::<2>(vmax))
+            .max(f32x4_extract_lane::<3>(vmax));
+    }
+    while i < n {
+        let v = a[i].abs();
+        if v > peak {
+            peak = v;
+        }
+        i += 1;
+    }
+    peak
 }

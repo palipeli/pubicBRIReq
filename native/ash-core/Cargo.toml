@@ -7,6 +7,14 @@ description = "ASH BRIR synthesis core (WASM): FFT/convolution, SOS filtering, D
 [lib]
 crate-type = ["cdylib"]
 
+[features]
+default = []
+wasm_simd = ["rustfft/wasm_simd", "realfft/wasm_simd"]
+
+[dependencies]
+rustfft = { version = "6.4", default-features = false }
+realfft = { version = "3.5", default-features = false }
+
 [profile.release]
 opt-level = 3
 lto = "fat"

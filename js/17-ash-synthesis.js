@@ -21,7 +21,13 @@
       const timerTxt = document.getElementById("ashSynthTimerText");
       const synBtn = document.getElementById("ashSynthesizeBtn");
       let workerSession = null;
-      const yieldUi = () => new Promise((r) => setTimeout(r, 0));
+      let lastYieldAt = tStart;
+      const yieldUi = () => {
+        const now = performance.now();
+        if (now - lastYieldAt < 16) return Promise.resolve();
+        lastYieldAt = now;
+        return new Promise((r) => setTimeout(r, 0));
+      };
       const updateProg = async (pct, label) => {
         if (progWrap) progWrap.classList.remove("hidden");
         const sec = ((performance.now() - tStart) / 1000).toFixed(1);
@@ -152,13 +158,19 @@
         else if (directPol === "Original") globalFlip = fetchFlipApplied;
         const gridScale = directGainLin * (globalFlip ? -1 : 1);
         if (gridScale !== 1) {
-          for (let e = 0; e < grid.length; e++) for (let a = 0; a < grid[e].length; a++) {
-            for (const arr of [grid[e][a].L, grid[e][a].R]) for (let i = 0; i < arr.length; i++) arr[i] *= gridScale;
+          if (grid._flat) {
+            const gf = grid._flat;
+            for (let i = 0; i < gf.length; i++) gf[i] *= gridScale;
+          } else {
+            for (let e = 0; e < grid.length; e++) for (let a = 0; a < grid[e].length; a++) {
+              for (const arr of [grid[e][a].L, grid[e][a].R]) for (let i = 0; i < arr.length; i++) arr[i] *= gridScale;
+            }
           }
         }
-        // Force symmetry — upstream in-place hemisphere copy semantics
+        // Force symmetry — upstream in-place hemisphere copy semantics (preserves grid._flat backing)
         if (forceSym === "Mirror Left" || forceSym === "Mirror Right") {
           const totalAz = 72;
+          const tmpSym = new Float32Array(ASH_TOTAL_SAMPLES_HRIR);
           for (let e = 0; e < grid.length; e++) {
             for (let azim = 0; azim < totalAz; azim++) {
               const active = forceSym === "Mirror Left" ? azim <= Math.trunc(totalAz / 2) : (azim >= Math.trunc(totalAz / 2) || azim === 0);
@@ -168,7 +180,8 @@
               for (let chan = 0; chan < 2; chan++) {
                 const srcKey = chan === 0 ? "R" : "L";
                 const dstKey = chan === 0 ? "L" : "R";
-                grid[e][azim][dstKey] = new Float64Array(grid[e][azMirror][srcKey]);
+                tmpSym.set(grid[e][azMirror][srcKey]);
+                grid[e][azim][dstKey].set(tmpSym);
               }
             }
           }
@@ -178,37 +191,40 @@
         if (forceSym === "Mirror Left" || forceSym === "Mirror Right") await workerSession.forceSymmetry(forceSym);
 
         // ---- Room preparation: zero-pad to n_fft, normalize_brir_band,
-        // fade window, early-reflection delay (upstream order).
+        // fade window, early-reflection delay (upstream order, in-place).
         await updateProg(26, "Stage 3/6: Preparing reverberation data...");
         const fadeWin = buildAshFadeWindow(nFft, fadeStartMs, fs);
         const erDelaySmp = Math.trunc((earlyReflDelayMs / 1000) * fs);
-        const applyFadeDelay = (ch) => {
-          const out = new Float64Array(nFft);
-          for (let i = erDelaySmp; i < nFft; i++) out[i] = (ch[i - erDelaySmp] || 0) * (i - erDelaySmp < fadeWin.length ? fadeWin[i - erDelaySmp] : 0);
-          return out;
+        const applyFadeDelayInPlace = (ch) => {
+          for (let i = nFft - 1; i >= erDelaySmp; i--) {
+            const srcIdx = i - erDelaySmp;
+            ch[i] = ch[srcIdx] * (srcIdx < fadeWin.length ? fadeWin[srcIdx] : 0);
+          }
+          ch.fill(0, 0, Math.min(erDelaySmp, nFft));
+          return ch;
         };
         let sectorChs = null; // [nSec][2] of Float64Array(nFft), ASH NPY rooms
         let customRoomChs = null; // [4] for custom WAV/SOFA rooms (documented deviation)
         if (measRt60Ms > 0) {
           if (room.sectors && room.sectors.length) {
             sectorChs = room.sectors.map((pair) => pair.map((ch) => {
-              const a = new Float64Array(nFft);
+              const a = new Float32Array(nFft);
               const srcArr = ch.length && room.fs && room.fs !== fs ? resamplePolyAsh(ch, room.fs, fs) : ch;
               a.set(srcArr.subarray(0, Math.min(srcArr.length, nFft)));
               return a;
             }));
             await workerSession.normalizeBrirBand(sectorChs.flat(), fs, nFft, 600, 1400, 10000);
-            sectorChs = sectorChs.map((pair) => pair.map(applyFadeDelay));
+            for (const pair of sectorChs) { applyFadeDelayInPlace(pair[0]); applyFadeDelayInPlace(pair[1]); }
           } else if (room.channels) {
             customRoomChs = [0, 1, 2, 3].map((c) => {
-              const a = new Float64Array(nFft);
+              const a = new Float32Array(nFft);
               const srcRaw = room.channels[c] || room.channels[0];
               const srcArr = srcRaw.length && room.fs && room.fs !== fs ? resamplePolyAsh(srcRaw, room.fs, fs) : srcRaw;
               a.set(srcArr.subarray(0, Math.min(srcArr.length, nFft)));
               return a;
             });
             await workerSession.normalizeBrirBand(customRoomChs, fs, nFft, 600, 1400, 10000);
-            customRoomChs = customRoomChs.map(applyFadeDelay);
+            for (let c = 0; c < customRoomChs.length; c++) applyFadeDelayInPlace(customRoomChs[c]);
           } else if (room.sofa) {
             const rs = room.sofa;
             const rsPos = rs.sourcePositions;
@@ -225,12 +241,12 @@
             const fl = pickPair(spkFl.azDeg);
             const fr = pickPair(spkFr.azDeg);
             customRoomChs = [fl[0], fl[1], fr[0], fr[1]].map((ch) => {
-              const a = new Float64Array(nFft);
+              const a = new Float32Array(nFft);
               a.set(ch.subarray(0, Math.min(ch.length, nFft)));
               return a;
             });
             await workerSession.normalizeBrirBand(customRoomChs, fs, nFft, 600, 1400, 10000);
-            customRoomChs = customRoomChs.map(applyFadeDelay);
+            for (let c = 0; c < customRoomChs.length; c++) applyFadeDelayInPlace(customRoomChs[c]);
           }
         }
 
@@ -280,6 +296,9 @@
         // sample (brir_sample) for LF division, sub alignment and crop,
         // regardless of the exported speaker positions.
         const lfSamplePre = new Float64Array(rawDirBrir(0, 30)[0]);
+        // Room sector arrays are staged in workers and no longer needed on main thread.
+        sectorChs = null;
+        customRoomChs = null;
         let avgMagB = 1.0;
         {
           const magB = await workerSession.rfftMagnitude(lfSamplePre, nFft);
@@ -306,7 +325,8 @@
             subIr = await workerSession.alignSubBrir(subIr, lfSamplePre, lfXover, orderCrossover, nFft);
             const lpSos = designButterworthSosAsh(lfXover, fs, fbFiltering ? Math.max(1, Math.trunc(orderCrossover / 2)) : orderCrossover, "lp");
             for (let c = 0; c < 2; c++) {
-              subIr[c] = fbFiltering ? sosFiltfiltAsh(subIr[c], lpSos) : sosFilterAsh(subIr[c], lpSos);
+              const wasmFiltered = typeof sosFilterMainWasm === "function" ? sosFilterMainWasm(subIr[c], lpSos, fbFiltering) : null;
+              subIr[c] = wasmFiltered || (fbFiltering ? sosFiltfiltAsh(subIr[c], lpSos) : sosFilterAsh(subIr[c], lpSos));
               for (let i = 0; i < nFft; i++) subIr[c][i] *= fadeWin[i];
             }
             hpSos = designButterworthSosAsh(lfXover, fs, fbFiltering ? Math.max(1, Math.trunc(orderCrossover / 2)) : orderCrossover, "hp");
@@ -316,7 +336,8 @@
         }
         const subActive = Boolean(subIr);
         const applyLfStage = (sig, ear) => {
-          let out = fbFiltering ? sosFiltfiltAsh(sig, hpSos) : sosFilterAsh(sig, hpSos);
+          const wasmOut = typeof sosFilterMainWasm === "function" ? sosFilterMainWasm(sig, hpSos, fbFiltering) : null;
+          let out = wasmOut || (fbFiltering ? sosFiltfiltAsh(sig, hpSos) : sosFilterAsh(sig, hpSos));
           const subEar = subIr[ear];
           for (let i = 0; i < Math.min(out.length, subEar.length); i++) out[i] += subEar[i];
           return out;
@@ -354,9 +375,17 @@
         // Direction-tiled DF calibration over the replicated grid (all
         // workers busy even at res0); elevation-owner partition if the
         // tiled path is unavailable. Both paths are ash-core WASM.
+        const postGrid = ashPostGrid(spatialRes);
+        const neededEis = (() => {
+          const s = new Set();
+          for (const e of processElevs) s.add(Math.trunc((e + 60) / 5));
+          for (const e of postGrid.elevs) s.add(Math.trunc((e + 60) / 5));
+          if (captureDirs) for (const d of captureDirs) s.add(Math.trunc((clampNum(Number(d.elevDeg), -60, 60, 0) + 60) / 5));
+          return [...s];
+        })();
         let elevResults = null;
         try {
-          await workerSession.setGrid(grid);
+          await workerSession.setGrid(grid, neededEis);
           const tiled = await workerSession.dfCalibTiles(processElevs, dfProgress);
           if (tiled && !tiled.some((r) => !r)) elevResults = tiled;
         } catch (_) { elevResults = null; }
@@ -372,7 +401,7 @@
           if (s > 0) { numResultsAvg++; for (let b = 0; b < dfHalf; b++) avgDbAll[b] += res[b]; }
         }
         if (numResultsAvg > 0) for (let b = 0; b < dfHalf; b++) avgDbAll[b] /= numResultsAvg;
-        const sortedDb = Float64Array.from(avgDbAll).sort((x, y) => x - y);
+        const sortedDb = Float64Array.from(avgDbAll).sort();
         const medianDb = sortedDb[dfHalf >> 1];
         for (let b = 0; b < dfHalf; b++) avgDbAll[b] = Math.min(medianDb + 40.0, Math.max(medianDb - 20.0, avgDbAll[b]));
         const avgMagDf = new Float64Array(dfHalf);
@@ -408,21 +437,31 @@
         if (!pinnaFir || !elfFir) throw new Error("ASH EQ dataset missing (driver-ear/loudness FIR) — generation aborted (fail-closed).");
         for (const firPart of [roomTargetFir, pinnaFir, lfCompFir, elfFir]) {
           if (firPart && firPart.length > 1) {
-            const firPlan = convolveFftPlan(firPart, nextPowerOf2(eqFilter.length + firPart.length - 1));
-            eqFilter = convolveFftPlanned(eqFilter, firPlan);
+            const wasmConv = typeof convolveF32MainWasm === "function" ? convolveF32MainWasm(eqFilter, firPart) : null;
+            if (wasmConv) {
+              eqFilter = wasmConv;
+            } else {
+              const firPlan = convolveFftPlan(firPart, nextPowerOf2(eqFilter.length + firPart.length - 1));
+              eqFilter = convolveFftPlanned(eqFilter, firPlan);
+            }
           }
         }
 
         // ---- Apply EQ to true-stereo channels (upstream: convolve the
         // crop-length slice, crop to crop_samples)
         await updateProg(78, "Stage 6/6: Applying EQ chain & export scaling...");
-        const eqPlan = convolveFftPlan(eqFilter, nextPowerOf2(cropSamples + eqFilter.length - 1));
-        let tsEq = ts.map((ch) => {
-          const conv = convolveFftPlanned(ch.subarray(0, cropSamples), eqPlan);
-          const out = new Float64Array(cropSamples);
-          out.set(conv.subarray(0, Math.min(cropSamples, conv.length)));
-          return out;
-        });
+        let tsEq;
+        if (typeof convolveF32MainWasm === "function" && ashMainCoreState.ex) {
+          tsEq = ts.map((ch) => convolveF32MainWasm(ch.subarray(0, cropSamples), eqFilter, cropSamples));
+        } else {
+          const eqPlan = convolveFftPlan(eqFilter, nextPowerOf2(cropSamples + eqFilter.length - 1));
+          tsEq = ts.map((ch) => {
+            const conv = convolveFftPlanned(ch.subarray(0, cropSamples), eqPlan);
+            const out = new Float64Array(cropSamples);
+            out.set(conv.subarray(0, Math.min(cropSamples, conv.length)));
+            return out;
+          });
+        }
         // Legacy local-only room targets (not in upstream ROOM_TARGETS)
         const legacyEqBiquads = [];
         if (roomTarget === "bk1974") {
@@ -449,7 +488,6 @@
         // Upstream apply_eq_to_brirs zeroes every non-post direction in the
         // exported array; a speaker position outside the post grid therefore
         // exports as silence. Mirror that for the TS channels.
-        const postGrid = ashPostGrid(spatialRes);
         const inPostGrid = (elev, az) => postGrid.elevs.includes(elev) && postGrid.azims.includes(az);
         if (!inPostGrid(spkFl.elevDeg, flAzIdx)) { tsEq[0].fill(0); tsEq[1].fill(0); }
         if (!inPostGrid(spkFr.elevDeg, frAzIdx)) { tsEq[2].fill(0); tsEq[3].fill(0); }
@@ -481,6 +519,8 @@
         });
         if (exportFs !== fs) {
           finalChs = finalChs.map((ch) => {
+            const wasmRs = typeof resampleExactMainWasm === "function" ? resampleExactMainWasm(ch, fs, exportFs) : null;
+            if (wasmRs) return wasmRs;
             const rs = resampleSignalExactLenAsh(Float64Array.from(ch), fs, exportFs);
             const o = new Float32Array(rs.length);
             o.set(rs);

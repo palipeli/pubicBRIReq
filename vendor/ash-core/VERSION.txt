@@ -1,5 +1,5 @@
-ash-core WASM core (ASH BRIR synthesis, spectra, LUFS, spectrum shaping, parametric EQ, analyzer smoothing; ABI 2)
-source: native/ash-core/ (Rust, wasm32-unknown-unknown)
-variants: ash-core.wasm (scalar), ash-core-simd.wasm (+simd128)
-rustc: rustc 1.100.1 (20ddd0171 2026-11-25)
-built: 2026-12-21T13:30:56Z
+﻿ash-core WASM core (ASH BRIR synthesis, spectra, LUFS, spectrum shaping, parametric EQ, analyzer smoothing; ABI 2)
+source: native/ash-core/ (Rust, wasm32-unknown-unknown, rustfft 6.4 + realfft 3.5)
+variants: ash-core.wasm (scalar), ash-core-simd.wasm (+simd128, wasm_simd)
+rustc: rustc 1.99.1 (58cf8f9c3 2026-10-13)
+built: 2026-12-21T15:25:02Z

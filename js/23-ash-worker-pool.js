@@ -25,7 +25,7 @@ const ashWorkerPool = { recs: null, nextId: 1 };
 // worker round-trip would dominate the ~1 ms compute). The JS kernel in
 // js/04 is retained ONLY as bootstrap until this async load completes
 // (and if load fails); once ready, applyOctaveSmoothing delegates here.
-const ashMainCoreState = { ex: null, ready: null, failed: false };
+const ashMainCoreState = { ex: null, mod: null, ready: null, failed: false };
 function ashDetectMainSimd() {
   try {
     return WebAssembly.validate(new Uint8Array([
@@ -50,12 +50,26 @@ function initAshMainCore() {
         const url = new URL(`vendor/ash-core/${file}${qs}`, document.baseURI).href;
         const res = await fetch(url);
         if (!res.ok) throw new Error(`ash-core fetch failed (${res.status})`);
-        const bytes = await res.arrayBuffer();
-        const { instance } = await WebAssembly.instantiate(bytes, {});
+        let mod;
+        if (typeof WebAssembly.compileStreaming === "function") {
+          try { mod = await WebAssembly.compileStreaming(res.clone()); } catch (_) { mod = null; }
+        }
+        if (!mod) {
+          const bytes = await res.arrayBuffer();
+          mod = await WebAssembly.compile(bytes);
+        }
+        const instance = await WebAssembly.instantiate(mod, {});
         const ex = instance.exports;
         if (!ex || typeof ex.abi_version !== "function" || ex.abi_version() !== 2) throw new Error("ash-core ABI mismatch (want 2)");
         ex.init();
+        ashMainCoreState.mod = mod;
         ashMainCoreState.ex = ex;
+        // Share the compiled module with any already-spawned workers
+        if (ashWorkerPool.recs) {
+          for (const rec of ashWorkerPool.recs) {
+            if (!rec.failed) { try { rec.w.postMessage({ type: "initWasmModule", module: mod }); } catch (_) {} }
+          }
+        }
         return ex;
       } catch (err) {
         ashMainCoreState.failed = true;
@@ -65,6 +79,87 @@ function initAshMainCore() {
     })();
   }
   return ashMainCoreState.ready;
+}
+function convolveF32MainWasm(a, b, outLen) {
+  const ex = ashMainCoreState.ex;
+  if (!ex || typeof ex.convolve_f32 !== "function") return null;
+  const aLen = a.length, bLen = b.length;
+  const oLen = outLen != null ? outLen : (aLen + bLen - 1);
+  if (!aLen || !bLen || !oLen) return new Float64Array(oLen);
+  const aPtr = ex.alloc_bytes(aLen * 4);
+  const bPtr = ex.alloc_bytes(bLen * 4);
+  const oPtr = ex.alloc_bytes(oLen * 4);
+  try {
+    new Float32Array(ex.memory.buffer, aPtr, aLen).set(a);
+    new Float32Array(ex.memory.buffer, bPtr, bLen).set(b);
+    ex.convolve_f32(aPtr, aLen, bPtr, bLen, oPtr, oLen);
+    return Float64Array.from(new Float32Array(ex.memory.buffer, oPtr, oLen));
+  } finally {
+    try { ex.free_bytes(aPtr, aLen * 4); } catch (_) {}
+    try { ex.free_bytes(bPtr, bLen * 4); } catch (_) {}
+    try { ex.free_bytes(oPtr, oLen * 4); } catch (_) {}
+  }
+}
+function sosFilterMainWasm(arr, sosSections, zeroPhase) {
+  const ex = ashMainCoreState.ex;
+  if (!ex || !sosSections || !sosSections.length) return null;
+  const n = arr.length;
+  if (!n) return new Float64Array(0);
+  const sFlat = new Float64Array(sosSections.length * 5);
+  for (let i = 0; i < sosSections.length; i++) {
+    const s = sosSections[i];
+    sFlat[i * 5] = s.b0; sFlat[i * 5 + 1] = s.b1; sFlat[i * 5 + 2] = s.b2; sFlat[i * 5 + 3] = s.a1; sFlat[i * 5 + 4] = s.a2;
+  }
+  const dPtr = ex.alloc_bytes(n * 4);
+  const sPtr = ex.alloc_bytes(sFlat.byteLength);
+  try {
+    new Float32Array(ex.memory.buffer, dPtr, n).set(arr);
+    new Float64Array(ex.memory.buffer, sPtr, sFlat.length).set(sFlat);
+    if (zeroPhase) ex.sos_filtfilt_inplace(dPtr, n, sPtr, sosSections.length);
+    else ex.sos_filter_inplace(dPtr, n, sPtr, sosSections.length);
+    return Float64Array.from(new Float32Array(ex.memory.buffer, dPtr, n));
+  } finally {
+    try { ex.free_bytes(dPtr, n * 4); } catch (_) {}
+    try { ex.free_bytes(sPtr, sFlat.byteLength); } catch (_) {}
+  }
+}
+const _ashMainRsTapsCache = new Map();
+function resampleExactMainWasm(arr, srcFs, dstFs) {
+  const ex = ashMainCoreState.ex;
+  if (!ex || typeof ex.resample_poly !== "function" || srcFs === dstFs) return null;
+  let up = Math.round(dstFs), down = Math.round(srcFs);
+  const g = gcdAsh(up, down);
+  up = Math.trunc(up / g); down = Math.trunc(down / g);
+  if (up === 1 && down === 1) return Float32Array.from(arr);
+  const maxRate = Math.max(up, down);
+  const halfLen = 10 * maxRate;
+  const key = `${up}/${down}`;
+  let taps = _ashMainRsTapsCache.get(key);
+  if (!taps) {
+    const h = firwinKaiserLowpassAsh(2 * halfLen + 1, 1 / maxRate, 5.0);
+    for (let i = 0; i < h.length; i++) h[i] *= up;
+    taps = Float32Array.from(h);
+    _ashMainRsTapsCache.set(key, taps);
+  }
+  const nIn = arr.length;
+  const nOut = Math.floor((nIn * up) / down) + ((nIn * up) % down !== 0 ? 1 : 0);
+  const targetLen = roundHalfEven((nIn * dstFs) / srcFs);
+  const xPtr = ex.alloc_bytes(nIn * 4);
+  const tPtr = ex.alloc_bytes(taps.byteLength);
+  const oCap = Math.max(nOut, targetLen);
+  const oPtr = ex.alloc_bytes(oCap * 4);
+  try {
+    new Float32Array(ex.memory.buffer, xPtr, nIn).set(arr);
+    new Float32Array(ex.memory.buffer, tPtr, taps.length).set(taps);
+    ex.resample_poly(xPtr, nIn, tPtr, taps.length, up, down, halfLen, oPtr, nOut);
+    const out = new Float32Array(targetLen);
+    out.set(new Float32Array(ex.memory.buffer, oPtr, Math.min(nOut, targetLen)));
+    return out;
+  } finally {
+    try { ex.free_bytes(xPtr, nIn * 4); } catch (_) {}
+    try { ex.free_bytes(tPtr, taps.byteLength); } catch (_) {}
+    try { ex.free_bytes(oPtr, oCap * 4); } catch (_) {}
+  }
 }
 function applyOctaveSmoothingWasm(dbArr, octaves, domain = "power") {
   const ex = ashMainCoreState.ex;
@@ -163,6 +258,15 @@ function spawnAshWorker() {
   };
   w.onerror = (e) => rejectAll(new Error((e && e.message) || "ASH worker error"));
   w.onmessageerror = () => rejectAll(new Error("ASH worker message error"));
+  if (ashMainCoreState.mod) {
+    try { w.postMessage({ type: "initWasmModule", module: ashMainCoreState.mod }); } catch (_) {}
+  } else if (ashMainCoreState.ready) {
+    ashMainCoreState.ready.then(() => {
+      if (!rec.failed && ashMainCoreState.mod) {
+        try { w.postMessage({ type: "initWasmModule", module: ashMainCoreState.mod }); } catch (_) {}
+      }
+    }).catch(() => {});
+  }
   return rec;
 }
 function ensureAshWorkerRecords(limit) {
@@ -321,11 +425,11 @@ function createAshWorkerSession(maxWorkers) {
           return ashWorkerCall(rec, { type: "setSofaIrSubset", irFlat: subset, remap }, undefined, [subset.buffer, remap.buffer]);
         }));
       },
-      async buildRows(onProgress) {
+      async buildRows(onProgress, wantFlat = true) {
         const fracs = new Array(session.recs.length).fill(0);
         const weights = session.recs.map((_, wi) => session.elevsForWorker(wi).length);
         const total = ASH_GRID_ELEVS.length;
-        const results = await session.runOwned("buildRows", {}, (wi, frac, label) => {
+        const results = await session.runOwned("buildRows", { wantFlat }, (wi, frac, label) => {
           fracs[wi] = frac || 0;
           if (onProgress) {
             const done = fracs.reduce((acc, f, i) => acc + f * weights[i], 0);
@@ -338,8 +442,10 @@ function createAshWorkerSession(maxWorkers) {
           if (!res) return;
           const eis = session.elevsForWorker(wi);
           eis.forEach((ei, k) => {
-            const per = ASH_GRID_AZIMS.length * 2 * ASH_TOTAL_SAMPLES_HRIR;
-            segments.push({ ei, flat: res.flat.subarray(k * per, (k + 1) * per) });
+            if (res.flat) {
+              const per = ASH_GRID_AZIMS.length * 2 * ASH_TOTAL_SAMPLES_HRIR;
+              segments.push({ ei, flat: res.flat.subarray(k * per, (k + 1) * per) });
+            }
             nearestByEi.set(ei, res.nearestAll.subarray(k * ASH_GRID_AZIMS.length, (k + 1) * ASH_GRID_AZIMS.length));
           });
         });
@@ -397,6 +503,19 @@ function createAshWorkerSession(maxWorkers) {
       async smoothGaussianOctave(halfMag, fraction) {
         const n = halfMag.length;
         if (n <= 1) return Float64Array.from(halfMag);
+        const ex = ashMainCoreState.ex;
+        if (ex && typeof ex.smooth_gaussian_octave === "function") {
+          const dPtr = ex.alloc_bytes(n * 8);
+          const oPtr = ex.alloc_bytes(n * 4);
+          try {
+            new Float64Array(ex.memory.buffer, dPtr, n).set(halfMag);
+            ex.smooth_gaussian_octave(dPtr, n, fraction, oPtr);
+            return Float64Array.from(new Float32Array(ex.memory.buffer, oPtr, n));
+          } finally {
+            try { ex.free_bytes(dPtr, n * 8); } catch (_) {}
+            try { ex.free_bytes(oPtr, n * 4); } catch (_) {}
+          }
+        }
         const copy = Float64Array.from(halfMag);
         const res = await session.statelessCall({ type: "smoothGaussianOctave", fraction, halfMag: copy }, [copy.buffer]);
         if (!res || !res.smoothed || res.smoothed.length !== n) throw new Error("smoothGaussianOctave: bad result");
@@ -405,18 +524,59 @@ function createAshWorkerSession(maxWorkers) {
       async levelSpectrumEnds(halfMag, lowFreq, highFreq, nFft, fs, smoothWin = 1) {
         const n = halfMag.length;
         if (!n) return new Float64Array(0);
+        const ex = ashMainCoreState.ex;
+        if (ex && typeof ex.level_spectrum_ends === "function") {
+          const dPtr = ex.alloc_bytes(n * 8);
+          const oPtr = ex.alloc_bytes(n * 4);
+          try {
+            new Float64Array(ex.memory.buffer, dPtr, n).set(halfMag);
+            ex.level_spectrum_ends(dPtr, n, lowFreq, highFreq, nFft, fs, smoothWin, oPtr);
+            return Float64Array.from(new Float32Array(ex.memory.buffer, oPtr, n));
+          } finally {
+            try { ex.free_bytes(dPtr, n * 8); } catch (_) {}
+            try { ex.free_bytes(oPtr, n * 4); } catch (_) {}
+          }
+        }
         const copy = Float64Array.from(halfMag);
         const res = await session.statelessCall({ type: "levelSpectrumEnds", lowFreq, highFreq, nFft, fs, smoothWin, halfMag: copy }, [copy.buffer]);
         if (!res || !res.leveled || res.leveled.length !== n) throw new Error("levelSpectrumEnds: bad result");
         return res.leveled;
       },
       async buildMinPhaseFilter(halfMag, nFft, truncateLen, mode = "enhanced") {
+        const ex = ashMainCoreState.ex;
+        if (ex && typeof ex.build_min_phase_filter === "function") {
+          const n = halfMag.length;
+          const dPtr = ex.alloc_bytes(n * 8);
+          const oPtr = ex.alloc_bytes(truncateLen * 4);
+          try {
+            new Float64Array(ex.memory.buffer, dPtr, n).set(halfMag);
+            ex.build_min_phase_filter(dPtr, n, nFft, truncateLen, mode === "simple" ? 1 : 0, oPtr, truncateLen);
+            return Float64Array.from(new Float32Array(ex.memory.buffer, oPtr, truncateLen));
+          } finally {
+            try { ex.free_bytes(dPtr, n * 8); } catch (_) {}
+            try { ex.free_bytes(oPtr, truncateLen * 4); } catch (_) {}
+          }
+        }
         const copy = Float64Array.from(halfMag);
         const res = await session.statelessCall({ type: "buildMinPhaseFilter", nFft, truncateLen, mode, halfMag: copy }, [copy.buffer]);
         if (!res || !res.filter || res.filter.length !== truncateLen) throw new Error("buildMinPhaseFilter: bad result");
         return res.filter;
       },
       async rfftMagnitude(data, nFft) {
+        const ex = ashMainCoreState.ex;
+        if (ex && typeof ex.rfft_magnitude === "function") {
+          const n = data.length, outN = (nFft >> 1) + 1;
+          const dPtr = ex.alloc_bytes(n * 4);
+          const oPtr = ex.alloc_bytes(outN * 4);
+          try {
+            new Float32Array(ex.memory.buffer, dPtr, n).set(data);
+            ex.rfft_magnitude(dPtr, n, nFft, oPtr);
+            return Float64Array.from(new Float32Array(ex.memory.buffer, oPtr, outN));
+          } finally {
+            try { ex.free_bytes(dPtr, n * 4); } catch (_) {}
+            try { ex.free_bytes(oPtr, outN * 4); } catch (_) {}
+          }
+        }
         const copy = Float64Array.from(data);
         const res = await session.statelessCall({ type: "rfftMagnitude", nFft, data: copy }, [copy.buffer]);
         if (!res || !res.magnitude || res.magnitude.length !== (nFft >> 1) + 1) throw new Error("rfftMagnitude: bad result");
@@ -459,9 +619,13 @@ function createAshWorkerSession(maxWorkers) {
         return avgMag;
       },
       async alignSubBrir(subIr, brirSample, fCrossover, orderVar, nfft) {
+        const subFlat = new Float32Array(2 * nfft);
+        subFlat.set(subIr[0].subarray(0, Math.min(subIr[0].length, nfft)), 0);
+        subFlat.set(subIr[1].subarray(0, Math.min(subIr[1].length, nfft)), nfft);
+        const brirF32 = Float32Array.from(brirSample.subarray(0, Math.min(brirSample.length, nfft)));
         const res = await session.statelessCall({
-          type: "alignSubBrir", subIr, brirSample, fCrossover, orderVar, nFft: nfft,
-        });
+          type: "alignSubBrir", subFlat, brirSample: brirF32, fCrossover, orderVar, nFft: nfft,
+        }, [subFlat.buffer, brirF32.buffer]);
         if (!res || !Array.isArray(res.subIr) || res.subIr.length !== 2 ||
             res.subIr.some((ch) => !ch || ch.length !== nfft)) throw new Error("alignSubBrir: bad result");
         return res.subIr;
@@ -501,41 +665,137 @@ function createAshWorkerSession(maxWorkers) {
           outerGreater: res.outerGreater
         };
       },
+      // Contiguous azimuth shard per worker: worker wi owns [az0, az1) of 0..72.
+      // Guarantees each worker touches only 1-2 room sectors (4-7x less memory and
+      // 4-7x less redundant room FFT/EQ prep) with exact 72/W azimuth balance.
+      azRangeForWorker(wi) {
+        const W = session.recs.length;
+        const nAz = ASH_GRID_AZIMS.length;
+        const az0 = Math.floor((wi * nAz) / W);
+        const az1 = Math.floor(((wi + 1) * nAz) / W);
+        return [az0, az1];
+      },
+      ownerOfAz(aIdx) {
+        const W = session.recs.length;
+        const nAz = ASH_GRID_AZIMS.length;
+        return Math.min(W - 1, Math.floor((aIdx * W) / nAz));
+      },
       setRoom(payload) {
-        return session.broadcast("setRoom", payload);
+        const nFft = payload.nFft;
+        const W = session.recs.length;
+        let customFlat = null;
+        if (payload.customRoomChs && payload.customRoomChs.length) {
+          customFlat = new Float32Array(4 * nFft);
+          for (let c = 0; c < 4; c++) {
+            const ch = payload.customRoomChs[c] || payload.customRoomChs[0];
+            customFlat.set(ch.subarray(0, Math.min(ch.length, nFft)), c * nFft);
+          }
+        }
+        if (payload.sectorChs && payload.sectorChs.length && !customFlat) {
+          const nSec = payload.sectorChs.length;
+          session.azShardedRoom = true;
+          return Promise.all(session.recs.map((rec, wi) => {
+            const [az0, az1] = session.azRangeForWorker(wi);
+            const neededSet = new Set();
+            for (let a = az0; a < az1; a++) neededSet.add(ashRoomSectorIdx(a * 5, nSec));
+            const needed = [...neededSet].sort((x, y) => x - y);
+            const slotMap = new Int32Array(nSec).fill(-1);
+            const sectorFlat = new Float32Array(needed.length * 2 * nFft);
+            needed.forEach((secId, slot) => {
+              slotMap[secId] = slot;
+              const pair = payload.sectorChs[secId];
+              sectorFlat.set(pair[0].subarray(0, Math.min(pair[0].length, nFft)), (slot * 2) * nFft);
+              sectorFlat.set(pair[1].subarray(0, Math.min(pair[1].length, nFft)), (slot * 2 + 1) * nFft);
+            });
+            return ashWorkerCall(rec, {
+              type: "setRoom",
+              sectorFlat, nSec, nSlots: needed.length, slotMap, customFlat: null,
+              flAzDeg: payload.flAzDeg, frAzDeg: payload.frAzDeg, nFft
+            }, undefined, [sectorFlat.buffer, slotMap.buffer]);
+          }));
+        }
+        session.azShardedRoom = false;
+        let sectorFlat = null, nSec = 0;
+        if (payload.sectorChs && payload.sectorChs.length) {
+          nSec = payload.sectorChs.length;
+          sectorFlat = new Float32Array(nSec * 2 * nFft);
+          for (let s = 0; s < nSec; s++) {
+            const pair = payload.sectorChs[s];
+            sectorFlat.set(pair[0].subarray(0, Math.min(pair[0].length, nFft)), (s * 2) * nFft);
+            sectorFlat.set(pair[1].subarray(0, Math.min(pair[1].length, nFft)), (s * 2 + 1) * nFft);
+          }
+        }
+        return session.broadcast("setRoom", {
+          sectorFlat, nSec, customFlat,
+          flAzDeg: payload.flAzDeg, frAzDeg: payload.frAzDeg, nFft
+        });
       },
       setLf(payload) {
-        return session.broadcast("setLf", payload);
+        let subFlat = null;
+        if (payload.subActive && payload.subIr) {
+          const stride = payload.subIr[0].length;
+          subFlat = new Float32Array(2 * stride);
+          subFlat.set(payload.subIr[0], 0);
+          subFlat.set(payload.subIr[1], stride);
+        }
+        return session.broadcast("setLf", {
+          subFlat, hpSos: payload.hpSos, fbFiltering: payload.fbFiltering,
+          invAvgB: payload.invAvgB, subActive: payload.subActive
+        });
       },
-      // Replicate the assembled main-thread grid (post scale/symmetry) to
-      // every worker so DF calibration can tile by (elevation x azimuth
-      // range) across ALL workers instead of elevation-owner only — the
-      // owner partition leaves res0 (9 elevations over 7+ workers) at
-      // ~73% utilization. Tiles are read-only; failure leaves the owner
-      // path (dfCalib below) fully usable.
-      async setGrid(grid) {
-        const flat = new Float32Array(ASH_GRID_ELEVS.length * ASH_GRID_AZIMS.length * 2 * ASH_TOTAL_SAMPLES_HRIR);
-        let k = 0;
-        for (let ei = 0; ei < ASH_GRID_ELEVS.length; ei++) {
-          for (let az = 0; az < ASH_GRID_AZIMS.length; az++) {
-            flat.set(grid[ei][az].L, k); k += ASH_TOTAL_SAMPLES_HRIR;
-            flat.set(grid[ei][az].R, k); k += ASH_TOTAL_SAMPLES_HRIR;
+      // Replicate needed grid rows (or full grid if neededElevs is omitted)
+      // to every worker so DF calibration, postPeak, and capturePairs run on
+      // resident WASM grid cells without re-sending HRIR data.
+      async setGrid(grid, neededEis = null) {
+        const perElev = ASH_GRID_AZIMS.length * 2 * ASH_TOTAL_SAMPLES_HRIR;
+        if (Array.isArray(neededEis) && neededEis.length > 0 && neededEis.length < ASH_GRID_ELEVS.length) {
+          const eis = [...new Set(neededEis)].sort((a, b) => a - b);
+          const flat = new Float32Array(eis.length * perElev);
+          const srcFlat = grid && grid._flat;
+          for (let k = 0; k < eis.length; k++) {
+            const ei = eis[k];
+            if (srcFlat) {
+              flat.set(srcFlat.subarray(ei * perElev, (ei + 1) * perElev), k * perElev);
+            } else {
+              let off = k * perElev;
+              for (let az = 0; az < ASH_GRID_AZIMS.length; az++) {
+                flat.set(grid[ei][az].L, off); off += ASH_TOTAL_SAMPLES_HRIR;
+                flat.set(grid[ei][az].R, off); off += ASH_TOTAL_SAMPLES_HRIR;
+              }
+            }
+          }
+          await session.broadcast("setGrid", { flat, eis });
+          session.gridReplicated = true;
+          return;
+        }
+        let flat = grid && grid._flat;
+        if (!flat || flat.length !== ASH_GRID_ELEVS.length * perElev) {
+          flat = new Float32Array(ASH_GRID_ELEVS.length * perElev);
+          let k = 0;
+          for (let ei = 0; ei < ASH_GRID_ELEVS.length; ei++) {
+            for (let az = 0; az < ASH_GRID_AZIMS.length; az++) {
+              flat.set(grid[ei][az].L, k); k += ASH_TOTAL_SAMPLES_HRIR;
+              flat.set(grid[ei][az].R, k); k += ASH_TOTAL_SAMPLES_HRIR;
+            }
           }
         }
         await session.broadcast("setGrid", { flat });
+        session.gridReplicated = true;
       },
       async dfCalibTiles(elevDegs, onProgress) {
         const W = session.recs.length;
-        const chunkAz = Math.max(1, Math.ceil(ASH_GRID_AZIMS.length / W));
-        const tiles = [];
+        const byWorker = Array.from({ length: W }, () => []);
+        let totalTiles = 0;
         for (const elevDeg of elevDegs) {
           const ei = Math.trunc((elevDeg + 60) / 5);
-          for (let az0 = 0; az0 < ASH_GRID_AZIMS.length; az0 += chunkAz) {
-            tiles.push({ ei, elevDeg, az0, az1: Math.min(ASH_GRID_AZIMS.length, az0 + chunkAz) });
+          for (let wi = 0; wi < W; wi++) {
+            const [az0, az1] = session.azRangeForWorker(wi);
+            if (az1 > az0) {
+              byWorker[wi].push({ ei, elevDeg, az0, az1 });
+              totalTiles++;
+            }
           }
         }
-        const byWorker = Array.from({ length: W }, () => []);
-        tiles.forEach((tile, i) => byWorker[i % W].push(tile));
         const fracs = new Array(W).fill(0);
         const results = await Promise.all(session.recs.map((rec, wi) => {
           const wt = byWorker[wi];
@@ -544,7 +804,7 @@ function createAshWorkerSession(maxWorkers) {
             fracs[wi] = frac || 0;
             if (onProgress) {
               const done = byWorker.reduce((acc, t, w2) => acc + t.length * fracs[w2], 0);
-              onProgress(done / Math.max(1, tiles.length), label);
+              onProgress(done / Math.max(1, totalTiles), label);
             }
           });
         }));
@@ -602,10 +862,10 @@ function createAshWorkerSession(maxWorkers) {
       setEq(payload) {
         return session.broadcast("setEq", payload);
       },
-      // Post-peak work is partitioned into many small direction batches
-      // (not per-elevation): the combined result is a max, which is exact
-      // under any partitioning, so finer batches stay bit-identical while
-      // keeping all workers busy even when elevations are few (res0: 5).
+      // Post-peak work: when the full grid is resident in every worker (after
+      // setGrid), send ONLY tiny Int32Array [ei, aIdx] direction indices (500x
+      // less IPC than sending Float64 HRIR cells). Falls back to postPeakBatch
+      // only if setGrid did not run.
       async postPeak(postGrid, grid, onProgress) {
         const dirs = [];
         for (const elevDeg of postGrid.elevs) {
@@ -613,6 +873,28 @@ function createAshWorkerSession(maxWorkers) {
           for (const azDeg of postGrid.azims) dirs.push({ ei, azDeg, aIdx: Math.trunc(azDeg / 5) });
         }
         const W = session.recs.length;
+        if (session.gridReplicated) {
+          const buckets = Array.from({ length: W }, () => []);
+          for (const d of dirs) buckets[session.ownerOfAz(d.aIdx)].push(d);
+          let doneDirs = 0;
+          const results = await Promise.all(buckets.map((bucket, wi) => {
+            if (!bucket.length) return Promise.resolve(null);
+            const packed = new Int32Array(bucket.length * 2);
+            for (let k = 0; k < bucket.length; k++) {
+              packed[k * 2] = bucket[k].ei;
+              packed[k * 2 + 1] = bucket[k].aIdx;
+            }
+            return ashWorkerCall(session.recs[wi], { type: "postPeakGridDirs", dirs: packed, count: bucket.length }, undefined, [packed.buffer])
+              .then((res) => {
+                doneDirs += bucket.length;
+                if (onProgress) onProgress(doneDirs / Math.max(1, dirs.length), "Stage 6/6: Computing export peak over post grid...");
+                return res;
+              });
+          }));
+          let peak = 0;
+          for (const res of results) if (res && isFinite(res.peak)) peak = Math.max(peak, res.peak);
+          return peak;
+        }
         const targetBatches = Math.max(W, W * 6);
         const chunkSize = Math.max(1, Math.ceil(dirs.length / targetBatches));
         const batches = [];
@@ -642,7 +924,12 @@ function createAshWorkerSession(maxWorkers) {
         try {
           const W = session.recs.length;
           const buckets = Array.from({ length: W }, () => []);
-          items.forEach((item, idx) => buckets[session.ownerOfElev(item.ei)].push({ idx, item }));
+          items.forEach((item, idx) => {
+            const wi = (session.gridReplicated && session.azShardedRoom)
+              ? session.ownerOfAz(Math.trunc(((item.azDeg % 360) + 360) % 360 / 5))
+              : session.ownerOfElev(item.ei);
+            buckets[wi].push({ idx, item });
+          });
           const results = await Promise.all(session.recs.map((rec, wi) => {
             const bucket = buckets[wi];
             if (!bucket.length) return Promise.resolve(null);
@@ -715,14 +1002,19 @@ async function computeIntegratedLufsInWorker(channels, fs) {
 async function buildAshHrirGridDatasetWorker(src, opts, session) {
   const dfNf = 65536, dfHalf = (dfNf >> 1) + 1;
   const assembleGrid = (segments) => {
-    const grid = ASH_GRID_ELEVS.map(() => ASH_GRID_AZIMS.map(() => ({ L: new Float64Array(ASH_TOTAL_SAMPLES_HRIR), R: new Float64Array(ASH_TOTAL_SAMPLES_HRIR) })));
+    const perElev = ASH_GRID_AZIMS.length * 2 * ASH_TOTAL_SAMPLES_HRIR;
+    const flat = new Float32Array(ASH_GRID_ELEVS.length * perElev);
     for (const seg of segments) {
-      for (let a = 0; a < ASH_GRID_AZIMS.length; a++) {
-        const base = a * 2 * ASH_TOTAL_SAMPLES_HRIR;
-        grid[seg.ei][a].L.set(seg.flat.subarray(base, base + ASH_TOTAL_SAMPLES_HRIR));
-        grid[seg.ei][a].R.set(seg.flat.subarray(base + ASH_TOTAL_SAMPLES_HRIR, base + 2 * ASH_TOTAL_SAMPLES_HRIR));
-      }
+      flat.set(seg.flat, seg.ei * perElev);
     }
+    const grid = ASH_GRID_ELEVS.map((_, ei) => ASH_GRID_AZIMS.map((__, a) => {
+      const base = ei * perElev + a * 2 * ASH_TOTAL_SAMPLES_HRIR;
+      return {
+        L: flat.subarray(base, base + ASH_TOTAL_SAMPLES_HRIR),
+        R: flat.subarray(base + ASH_TOTAL_SAMPLES_HRIR, base + 2 * ASH_TOTAL_SAMPLES_HRIR)
+      };
+    }));
+    grid._flat = flat;
     return grid;
   };
 
@@ -730,7 +1022,7 @@ async function buildAshHrirGridDatasetWorker(src, opts, session) {
   await session.initSofa(src, opts);
   const built = await session.buildRows((frac, label) => {
     if (opts.onProgress) return opts.onProgress(frac, label);
-  });
+  }, Boolean(opts.preprocessed));
   const nearestIndices = [];
   for (let ei = 0; ei < ASH_GRID_ELEVS.length; ei++) {
     const rowNearest = built.nearestByEi.get(ei);
