@@ -105,7 +105,7 @@ function ashInitWasm(precompiledMod) {
           instance = await WebAssembly.instantiate(ashWasmState.externalMod, {});
         } else {
           const file = ashDetectSimd() ? "ash-core-simd.wasm" : "ash-core.wasm";
-          const url = new URL(`../vendor/ash-core/${file}`, self.location.href).href;
+          const url = new URL(`../vendor/ash-core/${file}${_ashWorkerSfx}`, self.location.href).href;
           const res = await fetch(url);
           if (!res.ok) throw new Error(`ash-core fetch failed (${res.status})`);
           const bytes = await res.arrayBuffer();

@@ -812,7 +812,7 @@
               cacheId: `mushra:${mushraState.stimulusSetId || 0}:${mushraBrirDesc.id}`
             }
           : null;
-        try { nextBranch = await tryBuildWorkletBranch(ctx, mushraOverride || upmixPreset, wkSource); } catch (_) { nextBranch = null; }
+        try { nextBranch = await tryBuildWorkletBranch(ctx, mushraOverride || upmixPreset, wkSource, { bypassBrir: upmix71On }); } catch (_) { nextBranch = null; }
         if (seq !== audioEngine.rebuildSeq) {
           if (nextBranch?.workletNode) { try { nextBranch.workletNode.close(); } catch (_) {} }
           return;

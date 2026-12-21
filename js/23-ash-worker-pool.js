@@ -678,7 +678,7 @@ function createAshWorkerSession(maxWorkers) {
       ownerOfAz(aIdx) {
         const W = session.recs.length;
         const nAz = ASH_GRID_AZIMS.length;
-        return Math.min(W - 1, Math.floor((aIdx * W) / nAz));
+        return Math.min(W - 1, Math.floor(((aIdx + 1) * W - 1) / nAz));
       },
       setRoom(payload) {
         const nFft = payload.nFft;
@@ -1129,14 +1129,15 @@ function prefetchAshEqSub() {
 // synthesis, without holding the full pool resident for users who may
 // never generate. Sessions top the pool up to the full target on demand.
 function prewarmAshWorkers() {
-  initAshMainCore();
   prefetchAshEqSub();
-  try {
-    if (typeof Worker === "undefined") return;
-    const recs = ensureAshWorkerRecords(2);
-    for (const rec of recs) ashWorkerCall(rec, { type: "ping" }).catch(() => {});
-    scheduleAshPoolTeardown(); // don't hold even the warm pair indefinitely
-  } catch (_) {}
+  initAshMainCore().finally(() => {
+    try {
+      if (typeof Worker === "undefined") return;
+      const recs = ensureAshWorkerRecords(2);
+      for (const rec of recs) ashWorkerCall(rec, { type: "ping" }).catch(() => {});
+      scheduleAshPoolTeardown(); // don't hold even the warm pair indefinitely
+    } catch (_) {}
+  });
 }
 if (typeof requestIdleCallback === "function") requestIdleCallback(() => prewarmAshWorkers(), { timeout: 4000 });
 else setTimeout(prewarmAshWorkers, 1000);

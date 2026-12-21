@@ -17,6 +17,14 @@
     let workletModulePromise = null;
     let workletModuleError = null;
     const effetuneIrEtaCache = new Map();
+    const effetuneRawChIds = new WeakMap();
+    let effetuneNextRawChId = 1;
+    function getEffetuneRawChId(rawChs) {
+      if (!rawChs || typeof rawChs !== "object") return 0;
+      let id = effetuneRawChIds.get(rawChs);
+      if (!id) { id = effetuneNextRawChId++; effetuneRawChIds.set(rawChs, id); }
+      return id;
+    }
 
     function detectWasmSimd() {
       try {
@@ -71,8 +79,10 @@
       const chain = [];
       let sectionOn = true;
       let hasIr = false;
+      let hasAnyIrStage = false;
       const irParams = (typeof getEffeTuneIrStageParams === "function") ? getEffeTuneIrStageParams(preset) : null;
       preset.pipeline.forEach((stage, idx) => {
+        if (stage.name === "IR Reverb") hasAnyIrStage = true;
         if (stage.name === "Section") { sectionOn = stage.enabled !== false; return; }
         if (!stage.enabled || !sectionOn || EFFETUNE_SKIP_STAGES.has(stage.name)) return;
         const p = stage.parameters || {};
@@ -129,6 +139,34 @@
         }
       });
       if (chain.some((e) => e.type === "__unsupported__")) return null;
+      // Match js/12 buildDspBranch: when a BRIR is loaded and the preset has
+      // no IR Reverb stage at all (e.g. fresh load + ASH BRIR + EQ draw / Auto EQ),
+      // append an implicit true-stereo IRReverb stage at the end. An explicit
+      // disabled IR Reverb stage keeps the BRIR bypassed.
+      if (hasBrir && !hasIr && !hasAnyIrStage) {
+        const ltOverride = (typeof loadLivePrefs === "function") ? parseInt(loadLivePrefs().irLatency, 10) : NaN;
+        const wetFrac = Math.max(0, Math.min(1, (typeof state !== "undefined" && isFinite(state.dwPercent) ? state.dwPercent : 100) / 100.0));
+        const wetDb = wetFrac <= 1e-6 ? -96 : 20 * Math.log10(wetFrac);
+        const dryFrac = 1.0 - wetFrac;
+        const dryEnabled = dryFrac > 1e-6;
+        const dryDb = dryEnabled ? 20 * Math.log10(dryFrac) : -96;
+        chain.push({
+          id: "implicit-brir",
+          type: "IRReverb",
+          channel: "all",
+          assets: { impulseResponse: "app-brir" },
+          parameters: {
+            channelMode: "automatic",
+            latency: [0, 128, 256, 512, 1024].includes(ltOverride) ? ltOverride : 1024,
+            convolutionRate: "full",
+            wetLevel: wetDb,
+            dryEnabled,
+            dryLevel: dryDb,
+            preDelay: 0
+          }
+        });
+        hasIr = true;
+      }
       return { doc: { version: 1, chain }, hasIr };
     }
 
@@ -141,9 +179,10 @@
       const irParams = (typeof getEffeTuneIrStageParams === "function") ? getEffeTuneIrStageParams(source?.presetObj || null) : null;
       const srcFs = source?.srcFs || state.sampleRate || 48000;
       const prepKey = irParams ? `${irParams.dc ? 1 : 0}|${irParams.co}|${irParams.dt}|${irParams.tr}` : "default";
+      const rawId = getEffetuneRawChId(rawChs);
       const cacheKey = source?.cacheId
-        ? `${source.cacheId}|${srcFs}|${ctxRate}|${state.brirTimeWindow}|${prepKey}`
-        : [state.brirFileName, srcFs, ctxRate, state.channelOrder, state.brirTimeWindow, prepKey].join("|");
+        ? `${source.cacheId}|${rawId}|${srcFs}|${ctxRate}|${state.brirTimeWindow}|${prepKey}`
+        : [rawId, state.brirFileName, srcFs, ctxRate, state.channelOrder, state.brirTimeWindow, prepKey].join("|");
       const hit = effetuneIrEtaCache.get(cacheKey);
       if (hit) return hit;
       const idxLR = state.channelOrder === "LL_LR_RL_RR" ? 1 : 2;
@@ -231,6 +270,7 @@
     async function tryPatchWorkletBranch(ctx) {
       const branch = audioEngine.activeBranch;
       if (!branch?.workletNode || !branch.chainDoc) return false;
+      if (branch.brirRawRef !== (state.brirRawChannels || null)) return false;
       const converted = pipelineToEffetuneChain(state.preset || null, !!state.brirLoaded);
       if (!converted) return false;
       const patch = diffEffetuneChainParams(branch.chainDoc, converted.doc);
@@ -248,7 +288,7 @@
 
     // Returns a branch-shaped object for rebuildAudioDspChain, or null to fall
     // back to buildDspBranch. Never throws.
-    async function tryBuildWorkletBranch(ctx, presetOverride = null, source = null) {
+    async function tryBuildWorkletBranch(ctx, presetOverride = null, source = null, opts = null) {
       const fallback = (reason) => {
         setEngineInfo({ kind: "webaudio", version: EFFETUNE_DSP_VERSION, reason: String(reason).slice(0, 90) });
         return null;
@@ -262,7 +302,8 @@
         return fallback("APO overlay not in WASM engine");
       }
       const preset = presetOverride || state.preset;
-      const converted = pipelineToEffetuneChain(preset, !!(source?.channels || state.brirLoaded));
+      const hasBrir = !(opts && opts.bypassBrir) && !!(source?.channels || state.brirLoaded);
+      const converted = pipelineToEffetuneChain(preset, hasBrir);
       if (!converted) return fallback("unsupported preset stage");
       let mod;
       try {
@@ -299,6 +340,7 @@
           liveWetGain: null,
           liveDryGain: null,
           workletNode: node,
+          brirRawRef: source?.channels || state.brirRawChannels || null,
           chainDoc: structuredClone(converted.doc),
           summaryText: `Live DSP [EffeTune WASM]: ${converted.doc.chain.length} effects`
         };
