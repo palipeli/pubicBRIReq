@@ -209,18 +209,29 @@
     }
 
     function syncAllScrubbersUI(frac, duration) {
+      // Only the visible tab's scrubber matters; writing hidden nodes on every
+      // timeupdate feeds the Tailwind MutationObserver for nothing. Switching
+      // tabs resyncs immediately in js/ui-tabs.js.
+      const tab = window.__uiActiveTab || "analyze";
+      if (tab !== "analyze" && tab !== "mushra") return;
       const pctStr = `${(frac * 100).toFixed(2)}%`;
       const valStr = String(Math.round(frac * 1000));
       const curStr = formatTimeMMSS(frac * duration);
-      document.getElementById("audioScrubFill").style.width = pctStr;
-      document.getElementById("audioScrubber").value = valStr;
-      document.getElementById("audioCurrentTime").textContent = curStr;
-      const mFill = document.getElementById("mushraScrubFill");
-      if (mFill) mFill.style.width = pctStr;
-      const mScrub = document.getElementById("mushraScrubber");
-      if (mScrub) mScrub.value = valStr;
-      const mCur = document.getElementById("mushraCurrentTime");
-      if (mCur) mCur.textContent = curStr;
+      if (tab === "analyze") {
+        const fill = document.getElementById("audioScrubFill");
+        if (fill && fill.style.width !== pctStr) fill.style.width = pctStr;
+        const scrub = document.getElementById("audioScrubber");
+        if (scrub && scrub.value !== valStr) scrub.value = valStr;
+        const cur = document.getElementById("audioCurrentTime");
+        if (cur && cur.textContent !== curStr) cur.textContent = curStr;
+      } else {
+        const mFill = document.getElementById("mushraScrubFill");
+        if (mFill && mFill.style.width !== pctStr) mFill.style.width = pctStr;
+        const mScrub = document.getElementById("mushraScrubber");
+        if (mScrub && mScrub.value !== valStr) mScrub.value = valStr;
+        const mCur = document.getElementById("mushraCurrentTime");
+        if (mCur && mCur.textContent !== curStr) mCur.textContent = curStr;
+      }
     }
 
     function syncLoopButtonsUI() {

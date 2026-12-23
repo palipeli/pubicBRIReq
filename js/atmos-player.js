@@ -20,7 +20,7 @@
      * changed from either tab). Layouts are the upstream WASM speaker presets
      * 5.1 / 7.1 / 5.1.4 / 7.1.4 (codes 0..3).
      * ============================================================================ */
-    const ATMOS_ASSET_V = "20261223-8";
+    const ATMOS_ASSET_V = "20261223-13";
     const ATMOS_SPEAKERS = ["FL", "FR", "C", "LFE", "SL", "SR", "RL", "RR", "TFL", "TFR", "TBL", "TBR"];
     // Canonical slot for every channel label OpenJOC can emit (its own names
     // FC/Ls/Rs/Lb/Rb plus this app's C/SL/SR/RL/RR aliases).
@@ -1313,8 +1313,12 @@
       const origToast = window.showToast;
       const origPersist = window.persistGeneratedBrir;
       let capture = null;
+      // Record (don't display) inner error toasts: synthesis failures are
+      // caught inside synthesizeAsh4chBrir and reported only via showToast,
+      // so without this the caller sees a generic "no capture" message.
+      let innerErrorToast = "";
       try { undoSuppressPoll = true; } catch (_) {}
-      window.showToast = () => {};
+      window.showToast = (msg, type) => { if (type === "error") innerErrorToast = String(msg); };
       if (typeof origPersist === "function") window.persistGeneratedBrir = () => {};
       try {
         const ctxRate = atmosCtx?.sampleRate || 48000;
@@ -1341,7 +1345,9 @@
           onProgress: (frac, label) => { if (onStatus) onStatus(frac, label || "Synthesizing…"); }
         });
         if (!capture || !Array.isArray(capture.pairs) || capture.pairs.length < captureDirs.length) {
-          throw new Error("ASH synthesis produced no Atmos capture (check listener/room fetch above).");
+          throw new Error(innerErrorToast
+            ? `ASH synthesis failed: ${innerErrorToast}`
+            : "ASH synthesis produced no Atmos capture (check listener/room fetch above).");
         }
       } finally {
         for (const k of STATE_KEYS) state[k] = savedState[k];
@@ -1951,6 +1957,10 @@
       atmosStopToken++; // a pending stop teardown must not cut this session
       clearTimeout(atmosIdleTimer);
       atmosIdleTimer = null;
+      // Explicit play supersedes an idle auto-suspend; resume before any await
+      // so the initiating user gesture still applies.
+      if (typeof resumeAutoSuspendedContext === "function") resumeAutoSuspendedContext();
+      if (typeof liveRoutingState !== "undefined") liveRoutingState.lastActivityTs = performance.now();
       if (atmosLoadedKey !== entry.key) { loadAtmosFile(entry.file, { autoplay: true }); return; }
       try {
         await ensureAtmosCtx();

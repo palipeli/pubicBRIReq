@@ -626,6 +626,13 @@
         showToast(`BRIR ready: ${finalChs[0].length.toLocaleString()} samples @ ${exportFs} Hz (${elapsedSec}s).`, "success");
         return captureResult;
       } catch (err) {
+        // Capture callers (Atmos/VS sets) consume `pairs` out-of-band: a
+        // failure in post-capture steps (worker spectra, graph refresh)
+        // must not discard a completed capture.
+        if (captureResult) {
+          console.warn("ASH synthesis post-capture step failed; returning capture:", err);
+          return captureResult;
+        }
         console.error("ASH synthesis failed:", err);
         showToast(`ASH synthesis failed: ${err.message || err}`, "error");
       } finally {

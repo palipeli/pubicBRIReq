@@ -615,6 +615,9 @@ struct Scratch {
 struct Engine {
     sample_rate: f64,
     ops: Vec<Op>,
+    /// Routed-channel staging, reused across process calls. Normal channel
+    /// specs take the direct buffer path; this covers the rare remapping case.
+    scratch: Scratch,
 }
 
 static mut ENGINE: Option<Engine> = None;
@@ -752,24 +755,27 @@ pub extern "C" fn reset() {
 }
 
 /// `in_ptr` / `out_ptr`: 2 channels x MAX_FRAMES f32, channel-major,
-/// deinterleaved (channel stride = MAX_FRAMES).
+/// deinterleaved (channel stride = MAX_FRAMES). May be the same buffer
+/// (in-place processing: the worklet reuses its input staging for output).
 #[no_mangle]
 pub unsafe extern "C" fn process(in_ptr: *const f32, out_ptr: *mut f32, frames: u32) {
     let frames = (frames as usize).min(MAX_FRAMES);
     if frames == 0 {
         return;
     }
-    let mut buf = [0.0f32; MAX_CHANNELS * MAX_FRAMES];
-    let src = core::slice::from_raw_parts(in_ptr, MAX_CHANNELS * MAX_FRAMES);
-    buf.copy_from_slice(src);
+    let n = MAX_CHANNELS * MAX_FRAMES;
+    // In-place callers pass the same staging pointer: skip the copy entirely.
+    // ptr::copy still handles distinct/overlapping buffers (memmove).
+    if in_ptr != out_ptr {
+        core::ptr::copy(in_ptr, out_ptr, n);
+    }
+    let dst = core::slice::from_raw_parts_mut(out_ptr, n);
     if let Some(engine) = engine() {
-        let mut scratch = Scratch { audio: [0.0; MAX_CHANNELS * MAX_FRAMES] };
-        for op in &mut engine.ops {
-            op.process(&mut buf, MAX_CHANNELS, frames, &mut scratch, engine.sample_rate);
+        let Engine { ops, scratch, sample_rate } = engine;
+        for op in ops {
+            op.process(dst, MAX_CHANNELS, frames, scratch, *sample_rate);
         }
     }
-    let dst = core::slice::from_raw_parts_mut(out_ptr, MAX_CHANNELS * MAX_FRAMES);
-    dst.copy_from_slice(&buf);
 }
 
 // ---------------------------------------------------------------------------
@@ -862,7 +868,11 @@ fn parse_program(bytes: &[u8]) -> Option<Engine> {
         }
     }
     unsafe { IR_STAGING = Vec::new() };
-    Some(Engine { sample_rate, ops })
+    Some(Engine {
+        sample_rate,
+        ops,
+        scratch: Scratch { audio: [0.0; MAX_CHANNELS * MAX_FRAMES] },
+    })
 }
 
 impl<'a> Reader<'a> {
@@ -1244,15 +1254,23 @@ impl Op {
     ) {
         let spec = self.channel_spec();
         let (first, count) = routed_channels(spec, total_channels);
-        // Gather routed channels into the scratch buffer.
-        for c in 0..count {
-            let src = (first + c) * MAX_FRAMES;
-            let dst = c * MAX_FRAMES;
-            scratch.audio[dst..dst + frames].copy_from_slice(&buf[src..src + frames]);
-        }
+        // The routed channels already sit contiguously in `buf` with the same
+        // MAX_FRAMES stride for all-channel and normal single/pair routes.
+        // Process them there; only an out-of-range pair remapping needs scratch.
+        let direct = count > 0 && first + count <= total_channels;
+        let audio: &mut [f32] = if direct {
+            &mut buf[first * MAX_FRAMES..(first + count) * MAX_FRAMES]
+        } else {
+            for c in 0..count {
+                let src = (first + c) * MAX_FRAMES;
+                let dst = c * MAX_FRAMES;
+                scratch.audio[dst..dst + frames].copy_from_slice(&buf[src..src + frames]);
+            }
+            &mut scratch.audio[..count * MAX_FRAMES]
+        };
         let consumed = match self {
             Op::Volume { gain, .. } => {
-                let a = &mut scratch.audio;
+                let a = &mut *audio;
                 for f in 0..frames {
                     let g = gain.advance();
                     for c in 0..count {
@@ -1266,7 +1284,7 @@ impl Op {
                 if count < 2 {
                     false
                 } else {
-                    let a = &mut scratch.audio;
+                    let a = &mut *audio;
                     for f in 0..frames {
                         let cur = gain.advance();
                         let lg = if cur <= 0.0 { 1.0 } else { 1.0 - cur };
@@ -1284,7 +1302,7 @@ impl Op {
                 if count < 2 {
                     false
                 } else {
-                    let a = &mut scratch.audio;
+                    let a = &mut *audio;
                     let (l, r) = a.split_at_mut(MAX_FRAMES);
                     for f in 0..frames {
                         let g = gain.advance();
@@ -1299,18 +1317,18 @@ impl Op {
                 }
             }
             Op::Tilt { op, .. } => {
-                op.process(&mut scratch.audio, count, frames);
+                op.process(audio, count, frames);
                 true
             }
             Op::Peq { op, .. } => {
-                op.process(&mut scratch.audio, count, frames, fs);
+                op.process(audio, count, frames, fs);
                 true
             }
             Op::Crossfeed { op, .. } => {
                 if count != 2 {
                     false
                 } else {
-                    op.process(&mut scratch.audio, frames);
+                    op.process(audio, frames);
                     true
                 }
             }
@@ -1318,32 +1336,32 @@ impl Op {
                 if count != 2 {
                     false
                 } else {
-                    op.process(&mut scratch.audio, frames, fs);
+                    op.process(audio, frames, fs);
                     true
                 }
             }
             Op::Mute { .. } => {
-                for v in scratch.audio[..count * MAX_FRAMES].iter_mut() {
+                for v in audio.iter_mut() {
                     *v = 0.0;
                 }
                 true
             }
             Op::Polarity { .. } => {
-                for v in scratch.audio[..count * MAX_FRAMES].iter_mut() {
+                for v in audio.iter_mut() {
                     *v = -*v;
                 }
                 true
             }
             Op::Delay { op, .. } => {
-                op.process(&mut scratch.audio, count, frames, fs, false);
+                op.process(audio, count, frames, fs, false);
                 true
             }
             Op::TimeAlign { op, .. } => {
-                op.process(&mut scratch.audio, count, frames, fs, true);
+                op.process(audio, count, frames, fs, true);
                 true
             }
             Op::HiPass { ramp, states, .. } | Op::LoPass { ramp, states, .. } => {
-                let a = &mut scratch.audio;
+                let a = &mut *audio;
                 for c in 0..count {
                     let st = &mut states[c];
                     for f in 0..frames {
@@ -1357,11 +1375,11 @@ impl Op {
                 true
             }
             Op::Ir { op, .. } => {
-                op.process(&mut scratch.audio, count, frames);
+                op.process(audio, count, frames);
                 true
             }
         };
-        if consumed {
+        if consumed && !direct {
             for c in 0..count {
                 let dst = (first + c) * MAX_FRAMES;
                 let src = c * MAX_FRAMES;

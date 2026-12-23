@@ -14,6 +14,7 @@
      * Set window.__forceWebAudioEngine = true to force the fallback path.
      */
     const BRIQ_ABI_VERSION = 1;
+    const BRIQ_ASSET_V = "20261223-13";
     let briqModulePromise = null;
     let briqModuleError = null;
     const briqProcessorModules = new WeakMap();
@@ -48,13 +49,13 @@
       if (!briqModulePromise) {
         briqModulePromise = (async () => {
           const simd = detectWasmSimd();
-          const wasmUrl = new URL(simd ? "vendor/briq/briq-simd.wasm" : "vendor/briq/briq.wasm", document.baseURI).href;
+          const wasmUrl = new URL(`${simd ? "vendor/briq/briq-simd.wasm" : "vendor/briq/briq.wasm"}?v=${BRIQ_ASSET_V}`, document.baseURI).href;
           const resp = await fetch(wasmUrl);
           if (!resp.ok) throw new Error(`briq wasm fetch failed: ${resp.status}`);
           return {
             wasmBytes: await resp.arrayBuffer(),
             simd,
-            processorUrl: new URL("js/briq-processor.js", document.baseURI).href
+            processorUrl: new URL(`js/briq-processor.js?v=${BRIQ_ASSET_V}`, document.baseURI).href
           };
         })().catch((err) => {
           briqModuleError = err;
@@ -380,6 +381,9 @@
         this._closed = true;
         try { this.port.postMessage({ type: "close" }); } catch (_) {}
         try { this.disconnect(); } catch (_) {}
+        // Drop the port handler so closed nodes do not retain their JS wrapper
+        // and message listener across DSP rebuilds (leak probe: +1 listener/rebuild).
+        try { this.port.onmessage = null; } catch (_) {}
       }
     }
 

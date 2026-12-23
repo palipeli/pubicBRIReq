@@ -11,7 +11,7 @@
      * gain_adjust 0.6237: front 0.62, side 0.44, rear 0.31, center 0.44;
      * sides/rears are pure difference signals; SUB row silent).
      * ============================================================================ */
-    const UPMIX71_ASSET_V = "20261222-22";
+    const UPMIX71_ASSET_V = "20261223-13";
     const UPMIX71_SPEAKERS = ["FL", "FR", "C", "LFE", "SL", "SR", "RL", "RR"];
     const UPMIX71_DEFAULTS = {
       FL:  { gainDb: 0.0, muted: false, azimuthDeg: -30, elevationDeg: 0 },
@@ -1472,6 +1472,15 @@
       migrateUpmix71State();
       const slotCount = opts?.slotCount || 8;
       const spkCount = opts?.spkCount || 8;
+      // The core caps paths at 65536 taps (MAXTAPS) but load_ir keeps the
+      // uploaded stride, so an oversized set would misalign every path
+      // after the first (path p read at p*65536 instead of p*taps).
+      // Fail fast so callers fall back to the mirror stage (VS already
+      // guards via wantWasm; Atmos relies on this throw).
+      const tapsWord = params128 ? Number(params128[82]) || 0 : 0;
+      if (tapsWord > 65536) {
+        throw new Error(`upmix71 WASM stage: IR taps ${tapsWord} exceed core limit 65536 (mirror fallback required)`);
+      }
       const variant = opts?.variant || (state.upmix71.efficientCore && !opts?.forceStandard ? "512" : "128");
       if (!window.AudioWorkletNode || !window.isSecureContext || !ctx.audioWorklet) {
         throw new Error("AudioWorklet unavailable (needs secure context)");
@@ -2300,6 +2309,10 @@
         return;
       }
       if (!upmix71McBuffer) { showToast("Load a multichannel file first.", "warn"); return; }
+      // Explicit transport play supersedes an idle auto-suspend; resume before
+      // any await so the user gesture still applies.
+      if (typeof resumeAutoSuspendedContext === "function") resumeAutoSuspendedContext();
+      liveRoutingState.lastActivityTs = performance.now();
       if (!state.upmix71.enabled) {
         const ok = await setUpmix71Enabled(true);
         if (!ok) return;
@@ -2307,6 +2320,7 @@
       stopUpmix71McTransport();
       const ctx = audioEngine.ctx;
       if (!ctx || !upmix71Stage) { showToast("Surround stage not ready.", "warn"); return; }
+      if (ctx.state === "suspended") await ctx.resume().catch(() => {});
       const src = ctx.createBufferSource();
       src.buffer = upmix71McBuffer;
       src.loop = true;

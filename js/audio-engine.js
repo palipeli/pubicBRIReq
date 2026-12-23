@@ -45,6 +45,18 @@
 
     const audioEl = document.getElementById("dspAudioElement");
 
+    // Meter numeric readouts update in place via a CSS custom property; the
+    // visible text is painted by ::after. Rewriting textContent replaced a
+    // text node 10x/s, which made the Tailwind CDN MutationObserver rescan the
+    // whole document on every update (~70 ms/s on the Live tab).
+    function setMeterReadoutText(el, txt) {
+      if (!el) return;
+      const val = `"${txt}"`;
+      if (el.__meterReadout === val) return;
+      el.__meterReadout = val;
+      el.style.setProperty("--db", val);
+    }
+
     function formatTimeMMSS(sec) {
       if (!isFinite(sec) || sec < 0) return "00:00";
       const total = Math.floor(sec);
@@ -929,15 +941,15 @@
           barL.style.transform = `scaleX(${pctL / 100})`;
           barR.style.transform = `scaleX(${pctR / 100})`;
           if (writeMeterText) {
-            dbL.textContent = dbfsL <= -90 ? "-∞" : dbfsL.toFixed(1);
-            dbR.textContent = dbfsR <= -90 ? "-∞" : dbfsR.toFixed(1);
+            setMeterReadoutText(dbL, dbfsL <= -90 ? "-∞" : dbfsL.toFixed(1));
+            setMeterReadoutText(dbR, dbfsR <= -90 ? "-∞" : dbfsR.toFixed(1));
           }
         } else if (meterTab === "live") {
           if (liveBarL) liveBarL.style.transform = `scaleX(${pctL / 100})`;
           if (liveBarR) liveBarR.style.transform = `scaleX(${pctR / 100})`;
           if (writeMeterText) {
-            if (liveDbL) liveDbL.textContent = dbfsL <= -90 ? "-∞" : dbfsL.toFixed(1);
-            if (liveDbR) liveDbR.textContent = dbfsR <= -90 ? "-∞" : dbfsR.toFixed(1);
+            setMeterReadoutText(liveDbL, dbfsL <= -90 ? "-∞" : dbfsL.toFixed(1));
+            setMeterReadoutText(liveDbR, dbfsR <= -90 ? "-∞" : dbfsR.toFixed(1));
           }
         }
 

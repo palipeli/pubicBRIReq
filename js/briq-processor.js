@@ -65,6 +65,9 @@ class BriqProcessor extends AudioWorkletProcessor {
       const status = ex.load_program(msg.program.length);
       if (status !== 0) throw new Error(`briq load_program failed (${status})`);
       this.mem = new Float32Array(ex.memory.buffer);
+      // Cached 128-frame staging views (refreshed only if the heap grows).
+      this.slotL = this.mem.subarray(this.inPtr >> 2, (this.inPtr >> 2) + 128);
+      this.slotR = this.mem.subarray((this.inPtr >> 2) + 128, (this.inPtr >> 2) + 256);
       this.ready = true;
       this.port.postMessage({ type: "ready", latencySamples: ex.latency_samples() });
     } catch (err) {
@@ -89,24 +92,36 @@ class BriqProcessor extends AudioWorkletProcessor {
       // (no allocation happens after load, so this is a rare branch).
       if (this.mem.buffer !== this.core.memory.buffer) {
         this.mem = new Float32Array(this.core.memory.buffer);
+        this.slotL = this.mem.subarray(this.inPtr >> 2, (this.inPtr >> 2) + 128);
+        this.slotR = this.mem.subarray((this.inPtr >> 2) + 128, (this.inPtr >> 2) + 256);
       }
       const mem = this.mem;
+      const inBase = this.inPtr >> 2;
       // Hosts may render any quantum size (Chrome uses 128..512 frames
       // depending on rate/latencyHint); the core processes up to 128 frames
       // per call and keeps state across calls.
       for (let off = 0; off < frames; off += 128) {
         const n = Math.min(128, frames - off);
         for (let c = 0; c < 2; c++) {
-          const base = (this.inPtr >> 2) + c * 128;
+          const base = inBase + c * 128;
           const src = input[c];
-          if (src) mem.set(src.subarray(off, off + n), base);
-          else mem.fill(0, base, base + n);
+          if (src) {
+            // Common 128-frame quantum: copy the whole channel with no
+            // per-block subarray allocation.
+            if (off === 0 && src.length === n) mem.set(src, base);
+            else mem.set(src.subarray(off, off + n), base);
+          } else {
+            mem.fill(0, base, base + n);
+          }
           if (n < 128) mem.fill(0, base + n, base + 128);
         }
-        this.core.process(this.inPtr, this.outPtr, n);
+        // In-place: the core may reuse the input staging for output, so no
+        // second WASM staging buffer is read back.
+        this.core.process(this.inPtr, this.inPtr, n);
         for (let c = 0; c < output.length; c++) {
-          const base = (this.outPtr >> 2) + c * 128;
-          output[c].set(mem.subarray(base, base + n), off);
+          const slot = c === 0 ? this.slotL : c === 1 ? this.slotR : null;
+          if (!slot) continue;
+          output[c].set(n === 128 ? slot : slot.subarray(0, n), off);
         }
       }
     } catch (_) {

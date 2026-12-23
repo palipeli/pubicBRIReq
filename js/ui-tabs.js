@@ -227,6 +227,13 @@
         const slotGridEl = document.getElementById("slotGrid");
         if (slotGridEl) slotGridEl.classList.toggle("hidden", id !== "analyze");
         try { localStorage.setItem(LS_KEY, id); } catch (_) {}
+        const resyncScrubber = () => {
+          if ((id === "analyze" || id === "mushra") && typeof syncAllScrubbersUI === "function"
+            && typeof audioEl !== "undefined" && isFinite(audioEl.duration) && audioEl.duration > 0) {
+            const frac = Math.max(0, Math.min(1, audioEl.currentTime / audioEl.duration));
+            syncAllScrubbersUI(frac, audioEl.duration);
+          }
+        };
         if (switched) {
           // Restore the incoming tab's saved scroll offset (0 = top on first
           // visit). Queued before chip-click scrollIntoView rAFs, which are
@@ -234,13 +241,17 @@
           const restoreY = tabScrollY[id] || 0;
           requestAnimationFrame(() => {
             window.scrollTo(0, restoreY);
+            resyncScrubber();
             if (id === "analyze" && typeof renderCanvas === "function") renderCanvas();
           });
         } else if (id === "analyze") {
           // Canvas was sized at min-clamp while hidden; redraw at true size.
           requestAnimationFrame(() => {
+            resyncScrubber();
             if (typeof renderCanvas === "function") renderCanvas();
           });
+        } else {
+          resyncScrubber();
         }
       }
 

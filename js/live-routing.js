@@ -988,7 +988,11 @@
         if (dbEl && ts - (liveRoutingState.lastMeterTextTs || 0) >= 100) {
           liveRoutingState.lastMeterTextTs = ts;
           const db = peak > 1e-6 ? 20.0 * Math.log10(peak) : -96;
-          dbEl.textContent = `in ${db <= -90 ? "-∞" : db.toFixed(1) + " dBFS"}`;
+          if (typeof setMeterReadoutText === "function") {
+            setMeterReadoutText(dbEl, `in ${db <= -90 ? "-∞" : db.toFixed(1) + " dBFS"}`);
+          } else {
+            dbEl.textContent = `in ${db <= -90 ? "-∞" : db.toFixed(1) + " dBFS"}`;
+          }
         }
       };
       liveRoutingState.meterRafId = requestAnimationFrame(tick);
@@ -1021,7 +1025,10 @@
       liveRoutingState.gainNode = null;
       liveRoutingState.analyser = null;
       const dbEl = liveEl("liveInputDb");
-      if (dbEl) dbEl.textContent = "in -∞ dBFS";
+      if (dbEl) {
+        if (typeof setMeterReadoutText === "function") setMeterReadoutText(dbEl, "in -∞ dBFS");
+        else dbEl.textContent = "in -∞ dBFS";
+      }
       if (ctx && gainNode) {
         try { gainNode.gain.setTargetAtTime(0, ctx.currentTime, 0.015); } catch (_) {}
         setTimeout(() => {
@@ -1177,16 +1184,48 @@
       } catch (_) { liveRoutingState.wakeLock = null; }
     }
 
+    // Idle context suspension is on by default (the checkbox only opts out).
+    function isIdleSuspendEnabled() {
+      return loadLivePrefs().suspendIdle !== false;
+    }
+
+    // Every producer that needs the shared AudioContext running. Used by both
+    // periodic and hidden-tab suspension, and re-checked after suspend() resolves
+    // so a racing play/Atmos start is resumed instead of marked suspended.
+    function isAudioRuntimeBusy() {
+      if (liveRoutingState.active || liveRoutingState.wantActive) return true;
+      if (!audioEl.paused) return true;
+      try {
+        if (window.__atmosPlayer?.state?.().playing) return true;
+      } catch (_) {}
+      try {
+        if (typeof upmix71McSourceNode !== "undefined" && upmix71McSourceNode) return true;
+      } catch (_) {}
+      return false;
+    }
+
+    const IDLE_SUSPEND_MS = 15000;
+
     function maybeAutoSuspendContext() {
+      // Track last activity while any producer runs, so stopping playback or
+      // Atmos gets the full grace period instead of suspending on the next tick.
+      if (isAudioRuntimeBusy()) {
+        if (liveRoutingState.autoSuspended) resumeAutoSuspendedContext();
+        liveRoutingState.lastActivityTs = performance.now();
+        return;
+      }
       const ctx = audioEngine.ctx;
-      if (!ctx || ctx.state !== "running" || !loadLivePrefs().suspendIdle) return;
-      if (liveRoutingState.active || !audioEl.paused) return;
-      if (performance.now() - (liveRoutingState.lastActivityTs || 0) < 60000) return;
+      if (!ctx || ctx.state !== "running" || !isIdleSuspendEnabled()) return;
+      if (performance.now() - (liveRoutingState.lastActivityTs || 0) < IDLE_SUSPEND_MS) return;
       ctx.suspend().then(() => {
         // Conditions may have changed while suspend() was in flight
-        // (live started / playback began): undo instead of flagging.
-        if (liveRoutingState.active || !audioEl.paused) ctx.resume().catch(() => {});
-        else liveRoutingState.autoSuspended = true;
+        // (live started / playback / Atmos began): undo instead of flagging.
+        if (isAudioRuntimeBusy()) {
+          liveRoutingState.autoSuspended = false;
+          ctx.resume().catch(() => {});
+        } else {
+          liveRoutingState.autoSuspended = true;
+        }
       }).catch(() => {});
     }
 
@@ -1432,30 +1471,34 @@
     }
 
     function refreshLiveControlLabels() {
+      // Called every second while the Live tab is visible: skip unchanged DOM
+      // writes so the Tailwind MutationObserver does not rescan for no reason.
+      const setText = (el, txt) => { if (el && el.textContent !== txt) el.textContent = txt; };
+      const setClass = (el, cls) => { if (el && el.className !== cls) el.className = cls; };
       const volLabel = liveEl("liveOutVolLabel");
-      if (volLabel) {
-        volLabel.textContent = audioEngine.muted
-          ? "MUTE"
-          : `${audioEngine.outputGainDb >= 0 ? "+" : ""}${audioEngine.outputGainDb.toFixed(1)} dB`;
-      }
+      setText(volLabel, audioEngine.muted
+        ? "MUTE"
+        : `${audioEngine.outputGainDb >= 0 ? "+" : ""}${audioEngine.outputGainDb.toFixed(1)} dB`);
       const volSlider = liveEl("liveOutVolSlider");
-      if (volSlider && document.activeElement !== volSlider) volSlider.value = String(audioEngine.outputGainDb);
-      const muteBtn = liveEl("liveMuteBtn");
-      if (muteBtn) muteBtn.textContent = audioEngine.muted ? "Unmute" : "Mute";
+      if (volSlider && document.activeElement !== volSlider) {
+        const val = String(audioEngine.outputGainDb);
+        if (volSlider.value !== val) volSlider.value = val;
+      }
+      setText(liveEl("liveMuteBtn"), audioEngine.muted ? "Unmute" : "Mute");
       const dspLbl = liveEl("liveDspToggleLabel");
       const dspDot = liveEl("liveDspToggleDot");
       const dspBtn = liveEl("liveDspToggleBtn");
-      if (dspLbl) dspLbl.textContent = audioEngine.dspActive ? "DSP: ACTIVE (A/B)" : "DSP: BYPASSED (DRY)";
-      if (dspDot) dspDot.className = "w-2 h-2 rounded-full " + (audioEngine.dspActive
+      setText(dspLbl, audioEngine.dspActive ? "DSP: ACTIVE (A/B)" : "DSP: BYPASSED (DRY)");
+      setClass(dspDot, "w-2 h-2 rounded-full " + (audioEngine.dspActive
         ? "bg-emerald-300 shadow-[0_0_8px_rgba(110,231,183,0.9)]"
-        : "bg-amber-300");
-      if (dspBtn) dspBtn.className = "lg-btn px-3 py-1.5 text-xs font-semibold flex items-center gap-1.5 " + (audioEngine.dspActive ? "lg-btn-emerald" : "lg-btn-amber");
+        : "bg-amber-300"));
+      setClass(dspBtn, "lg-btn px-3 py-1.5 text-xs font-semibold flex items-center gap-1.5 " + (audioEngine.dspActive ? "lg-btn-emerald" : "lg-btn-amber"));
       const limBtn = liveEl("liveLimiterBtn");
       if (limBtn) {
-        limBtn.textContent = audioEngine.limiterEnabled ? "Limiter: ON" : "Limiter: OFF";
-        limBtn.className = audioEngine.limiterEnabled
+        setText(limBtn, audioEngine.limiterEnabled ? "Limiter: ON" : "Limiter: OFF");
+        setClass(limBtn, audioEngine.limiterEnabled
           ? "lg-btn lg-btn-indigo px-3 py-1.5 text-xs font-mono"
-          : "lg-btn px-3 py-1.5 text-xs font-mono text-slate-300";
+          : "lg-btn px-3 py-1.5 text-xs font-mono text-slate-300");
       }
     }
 
@@ -1470,7 +1513,7 @@
       if (rateSel && [60, 30, 10].includes(parseInt(prefs.meterFps, 10))) rateSel.value = String(prefs.meterFps);
       if (saverChk) saverChk.checked = !!prefs.powerSaver;
       if (awakeChk) awakeChk.checked = !!prefs.keepAwake;
-      if (suspendChk) suspendChk.checked = !!prefs.suspendIdle;
+      if (suspendChk) suspendChk.checked = isIdleSuspendEnabled();
       liveRoutingState.lastActivityTs = performance.now();
 
       try {
@@ -1515,11 +1558,13 @@
       audioEl.addEventListener("pause", () => { liveRoutingState.lastActivityTs = performance.now(); });
       document.addEventListener("visibilitychange", () => {
         if (document.visibilityState === "hidden") {
-          if (loadLivePrefs().suspendIdle && !liveRoutingState.active && audioEl.paused && audioEngine.ctx?.state === "running") {
+          if (isIdleSuspendEnabled() && !isAudioRuntimeBusy() && audioEngine.ctx?.state === "running") {
             const ctxNow = audioEngine.ctx;
             ctxNow.suspend().then(() => {
-              if (document.visibilityState !== "hidden" || liveRoutingState.active || !audioEl.paused) ctxNow.resume().catch(() => {});
-              else liveRoutingState.autoSuspended = true;
+              if (document.visibilityState !== "hidden" || isAudioRuntimeBusy()) {
+                liveRoutingState.autoSuspended = false;
+                ctxNow.resume().catch(() => {});
+              } else liveRoutingState.autoSuspended = true;
             }).catch(() => {});
           }
         } else {
