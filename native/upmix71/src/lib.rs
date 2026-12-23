@@ -43,6 +43,8 @@ const PARAM_LFE: usize = 91; // 5: RBJ LP b0 b1 b2 a1 a2 for speaker 3 (Enhanced
 static mut PARAMS: [f32; PARAM_WORDS] = [0.0; PARAM_WORDS];
 static mut STAGING: [f32; 10 * MAXF] = [0.0; 10 * MAXF];
 static mut IR_STAGING: Vec<f32> = Vec::new();
+/// Staged binaural IR set for the non-realtime peak estimator (16 * taps f32).
+static mut PEAK_IR: Vec<f32> = Vec::new();
 
 fn read_params() -> [f32; PARAM_WORDS] {
     unsafe { core::ptr::addr_of!(PARAMS).read() }
@@ -430,6 +432,91 @@ pub extern "C" fn process(in_base: usize, out_l: usize, out_r: usize, frames: i3
         let dv = e.dither(exact);
         outp_r[i] = raw * pre + dv;
     }
+}
+
+/// Reserve the peak estimator's own IR buffer and return its pointer.
+///
+/// Separate from `ir_reserve` on purpose: estimating the peak while a BRIR is
+/// loaded must not overwrite the live IR staging area.
+#[no_mangle]
+pub extern "C" fn peak_ir_reserve(samples: u32) -> *mut f32 {
+    unsafe {
+        PEAK_IR = vec![0.0; samples as usize];
+        PEAK_IR.as_mut_ptr()
+    }
+}
+
+/// Peak level (dB) of the binaural IR set for one display layout.
+///
+/// Mirrors the upstream `est_peak_gain_from_dir` estimator behind
+/// `computeUpmix71PeakDbFromIr` in `js/upmix71.js`: per ear the 8 speaker IRs
+/// are summed with their channel gains, one real FFT of at least 65 536 points
+/// is taken, the magnitude is levelled at the band ends (level_spectrum_ends)
+/// and its maximum converted to dB; the ears are combined by max and the result
+/// rounded half-even to one decimal.
+///
+/// Contract: the caller stages `16 * taps` interleaved IR samples
+/// ([speaker][ear][tap]) with `ir_reserve`, writes 16 linear channel weights at
+/// the start of the staging block, and passes taps, sample rate and band limits.
+/// Returns -120.0 when the inputs are missing.
+#[no_mangle]
+pub extern "C" fn peak_db_from_ir(taps: u32, rate: f32, lo_hz: f32, hi_hz: f32) -> f32 {
+    let taps = taps as usize;
+    let staged = unsafe { core::ptr::addr_of!(PEAK_IR).as_ref() }.map(Vec::as_slice).unwrap_or(&[]);
+    let weights = unsafe { core::ptr::addr_of!(STAGING).as_ref() }.map(|s| &s[..16]).unwrap_or(&[0.0; 16]);
+    if taps == 0 || staged.len() < 16 * taps || rate <= 0.0 {
+        return -120.0;
+    }
+
+    let n_fft = (2 * taps).next_power_of_two().max(65536);
+    let half = n_fft / 2 + 1;
+    let mut planner = realfft::RealFftPlanner::<f32>::new();
+    let r2c = planner.plan_fft_forward(n_fft);
+    let mut input = r2c.make_input_vec();
+    let mut output = r2c.make_output_vec();
+
+    let mut peak_db = -120.0f32;
+    for ear in 0..2 {
+        input.fill(0.0);
+        for spk in 0..8 {
+            let w = weights[spk * 2 + ear];
+            if w == 0.0 {
+                continue;
+            }
+            let base = (spk * 2 + ear) * taps;
+            for i in 0..taps {
+                input[i] += staged[base + i] * w;
+            }
+        }
+        if r2c.process(&mut input, &mut output).is_err() {
+            return -120.0;
+        }
+        let bin_hz = rate / n_fft as f32;
+        let lo_bin = (lo_hz / bin_hz).floor().max(0.0) as usize;
+        let hi_bin = ((hi_hz / bin_hz).floor() as usize).min(half - 1);
+        let mut mx = 0.0f32;
+        for b in 0..half {
+            // outside the band, the edge bin's value is used
+            let bb = if b < lo_bin { lo_bin } else if b >= hi_bin { hi_bin.saturating_sub(1).max(lo_bin) } else { b };
+            let mag = output[bb].norm();
+            if mag > mx {
+                mx = mag;
+            }
+        }
+        if mx > 0.0 {
+            peak_db = peak_db.max(20.0 * mx.log10());
+        }
+    }
+
+    // upstream rounds to one decimal, half to even
+    let scaled = peak_db * 10.0;
+    let floor = scaled.floor();
+    let rounded = if (scaled - floor - 0.5).abs() < 1e-6 {
+        if (floor as i64) & 1 == 0 { floor } else { floor + 1.0 }
+    } else {
+        scaled.round()
+    };
+    rounded / 10.0
 }
 
 #[cfg(test)]

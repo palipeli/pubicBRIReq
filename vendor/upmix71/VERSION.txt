@@ -2,4 +2,4 @@ upmix71 WASM cores (experimental virtual-7.1 upmix + binaural fold, ABI 5)
 source: native/upmix71/ (Rust, rustfft/realfft, wasm32-unknown-unknown)
 variants: upmix71.wasm (PART=128 scalar), upmix71-128simd.wasm (PART=128 +simd128), upmix71-512.wasm (PART=512 +simd128)
 rustc: rustc 1.100.1 (20ddd0171 2026-11-25)
-built: 2026-12-22T06:08:22Z
+built: 2026-12-22T18:34:24Z

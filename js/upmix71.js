@@ -11,7 +11,7 @@
      * gain_adjust 0.6237: front 0.62, side 0.44, rear 0.31, center 0.44;
      * sides/rears are pure difference signals; SUB row silent).
      * ============================================================================ */
-    const UPMIX71_ASSET_V = "20261222-2";
+    const UPMIX71_ASSET_V = "20261223-1";
     const UPMIX71_SPEAKERS = ["FL", "FR", "C", "LFE", "SL", "SR", "RL", "RR"];
     const UPMIX71_DEFAULTS = {
       FL:  { gainDb: 0.0, muted: false, azimuthDeg: -30, elevationDeg: 0 },
@@ -215,16 +215,59 @@
     // AUTO_GAIN_METHODS). Display layouts "2.0"/"5.1"/"7.1" gate speakers
     // upstream-style (5.1 display keeps RL/RR, zeroes SL/SR).
     let upmix71PeakCache = null;
+    // Main-thread upmix71 core for one-shot estimators (peak). One instance,
+    // fetched+instantiated once at boot; the worklet keeps its own copy.
+    let upmix71CoreEx = null;
+    let upmix71CorePromise = null;
+    function ensureUpmix71Core() {
+      if (upmix71CoreEx) return Promise.resolve(upmix71CoreEx);
+      if (!upmix71CorePromise) {
+        upmix71CorePromise = (async () => {
+          try {
+            const bytes = await upmix71FetchWasmBytes("128");
+            const { instance } = await WebAssembly.instantiate(bytes, {});
+            const ex = instance.exports;
+            if (!ex || typeof ex.peak_ir_reserve !== "function" || typeof ex.peak_db_from_ir !== "function") return null;
+            upmix71CoreEx = ex;
+            return ex;
+          } catch (_) {
+            return null;
+          }
+        })();
+      }
+      return upmix71CorePromise;
+    }
     function computeUpmix71PeakDbFromIr(layout, freqMode = "all") {
       const ir = upmix71IrCache;
       if (!ir || !ir.floats || !ir.taps) return null;
       if (!String(ir.key || "").startsWith("brir:")) return null; // estimator is BRIR-set based (upstream)
       const cfg = state.upmix71;
+      const forcePath = typeof window !== "undefined" ? window.__forceUpmix71PeakPath : null;
       const gainsKey = UPMIX71_SPEAKERS.map((id) => `${id}:${cfg.channels[id].gainDb}:${cfg.channels[id].muted ? 1 : 0}`).join(",") + `|${layout}|${freqMode}`;
-      const key = `${ir.key}|${gainsKey}`;
+      const key = `${ir.key}|${gainsKey}${forcePath ? `|force:${forcePath}` : ""}`;
       if (upmix71PeakCache && upmix71PeakCache.key === key) return upmix71PeakCache.db;
       const range = freqMode === "low" ? [10, 120] : freqMode === "mid" ? [800, 1200] : [10, 19000];
       const taps = ir.taps, rate = ir.rate || 48000;
+      const ex = forcePath === "js" ? null : upmix71CoreEx;
+      if (ex) {
+        try {
+          const ptr = ex.peak_ir_reserve(16 * taps);
+          const heap = new Float32Array(ex.memory.buffer);
+          heap.set(ir.floats.subarray(0, 16 * taps), ptr >> 2);
+          const weights = new Float32Array(16);
+          for (let s = 0; s < 8; s++) {
+            const w = upmix71SpeakerGainLin(cfg, s, layout);
+            weights[s * 2] = w;
+            weights[s * 2 + 1] = w;
+          }
+          heap.set(weights, ex.staging_ptr() >> 2);
+          const db = ex.peak_db_from_ir(taps, rate, range[0], range[1]);
+          if (isFinite(db)) {
+            upmix71PeakCache = { key, db };
+            return db;
+          }
+        } catch (_) {}
+      }
       const nFft = Math.max(65536, nextPowerOf2(2 * taps));
       const half = (nFft >> 1) + 1;
       let peakDb = -120;
@@ -2509,10 +2552,16 @@
       upmix71InitPanel();
     }
 
+    // Warm the estimator core at boot (resolved once). Failures stay silent
+    // and leave the JS peak path in charge.
+    try { ensureUpmix71Core(); } catch (_) {}
+
     // Test/debug hooks (window.__forceWebAudioEngine precedent).
     window.__upmix71 = {
       signedToAshAzimuth: upmix71SignedToAshAzimuth,
       peakDb: computeUpmix71PeakDb,
+      ensureCore: ensureUpmix71Core,
+      coreReady: () => !!upmix71CoreEx,
       computeMatrix: computeUpmix71Matrix,
       computeRouting: computeUpmix71Routing,
       routingInfo() {
