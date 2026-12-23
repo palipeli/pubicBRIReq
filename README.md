@@ -47,6 +47,8 @@ The speedups above are contributions to the project by **tempora** (the 1.0.0 op
 - **Idle memory**: one-shot parsers and generation data are released instead of held — h5wasm is torn down after each SOFA parse (~30 MiB in heap snapshots), listener/room IRs are dropped to descriptors after synthesis and startup auto-load (reloaded from the parsed cache on demand), surround grid/BRIR-set data builds only on intent and drops on disable, the main-thread ash-core initializes lazily at first synthesis and drops its instance after each session, the CTF reference matrix is unpinned once staged into workers, the EffeTune loader's cached wasm bytes are cleared after live node creation (compiled module retained; ~5 MB), undo history keeps only the newest channel sets resident (older ones reload from their IDB blobs), and room sector data reloads on demand. Progress/meter DOM writes are throttled to ~10 fps and the live FFT redraw to 20 fps so the main thread stays calm during generation and routing.
 - **Off the main thread**: spectrum shaping, room-band normalization, sub-BRIR alignment, CTF reference averaging and parametric fitting run in the worker pool; the analyzer's octave smoothing runs in a main-thread WASM instance.
 
+The upmix71 virtual-surround peak estimator (`computeUpmix71PeakDbFromIr`) was ported to the Rust/WASM core by **Shubham Mahajan** ([@imshubhamsocial](https://github.com/imshubhamsocial)), with an independent JS oracle test and the original JS path retained as fallback.
+
 ## Quick start
 
 No build step, no bundler, no install:
@@ -173,6 +175,7 @@ ASH-Toolset synthesis follows upstream by Shanon Pearce; SOFA/HRTF data via
 [sofacoustics.org](https://sofacoustics.org) and the ASH catalog labs; DSP
 semantics from EffeTune; speaker targets after Olive, Toole/Floyd and Harman.
 Performance optimization contributions by **tempora**.
+upmix71 peak-estimator WASM port by **Shubham Mahajan** ([@imshubhamsocial](https://github.com/imshubhamsocial)).
 UI/theming adapted from [palipeli/pubicStaticBlog](https://github.com/palipeli/pubicStaticBlog).
 Link-preview image: `media/social-card.png`.
 
