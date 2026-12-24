@@ -928,6 +928,425 @@ pub extern "C" fn eval_biquad_grid_db_freqs(
     analyzer::eval_biquad_grid_db_freqs(c, freqs, fs, out, accumulate != 0);
 }
 
+/// Main-corrections optimizer evaluation over the sub-grid (one call per
+/// candidate; replaces the JS band loop + per-band WASM evals).
+/// locked/target/weights/freqs: f64[n]; bands: f64[4*n_bands] laid out
+/// [freq, gain, q, type_code]; is1k: i32[n] 0/1 mask (ignored unless
+/// use_anchor != 0); out: f64[4] = [loss, outCount, maxErrIdx, maxErrSigned].
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn fit_eval_bands(
+    locked_ptr: usize,
+    target_ptr: usize,
+    weight_ptr: usize,
+    freq_ptr: usize,
+    fs: f64,
+    n: i32,
+    band_ptr: usize,
+    n_bands: i32,
+    is1k_ptr: usize,
+    use_anchor: i32,
+    n1k: f64,
+    out_ptr: usize,
+) -> i32 {
+    let nn = n32(n);
+    let nb = n32(n_bands);
+    if nn == 0 || locked_ptr == 0 || target_ptr == 0 || weight_ptr == 0 || freq_ptr == 0 || band_ptr == 0 || out_ptr == 0 {
+        return 0;
+    }
+    let locked = unsafe { sl_f64_c(locked_ptr, nn) };
+    let target = unsafe { sl_f64_c(target_ptr, nn) };
+    let weights = unsafe { sl_f64_c(weight_ptr, nn) };
+    let freqs = unsafe { sl_f64_c(freq_ptr, nn) };
+    let bands = unsafe { sl_f64_c(band_ptr, nb * 4) };
+    let is1k: &[i32] = if is1k_ptr == 0 { &[] } else { unsafe { sl_i32_c(is1k_ptr, nn) } };
+    let out = unsafe { sl_f64(out_ptr, 4) };
+    let res = analyzer::fit_eval_bands(locked, target, weights, freqs, fs, bands, is1k, use_anchor != 0, n1k);
+    out.copy_from_slice(&res);
+    1
+}
+
+/// Full RBJ design (js/dsp-utilities.js computeBiquadCoeffs):
+/// type_code 0=pk 1=ls 2=hs 3=lp 4=hp 5=bp 6=notch 7=ap (else identity).
+/// out: f64[5] = [b0,b1,b2,a1,a2].
+#[no_mangle]
+pub extern "C" fn design_biquad(type_code: i32, f0: f64, gain_db: f64, q: f64, fs: f64, out_ptr: usize) -> i32 {
+    if out_ptr == 0 {
+        return 0;
+    }
+    let out = unsafe { sl_f64(out_ptr, 5) };
+    out.copy_from_slice(&analyzer::design_biquad_rbj(type_code, f0, gain_db, q, fs));
+    1
+}
+
+/// First-order bilinear shelf design: out f64[3] = [b0, b1, a1].
+#[no_mangle]
+pub extern "C" fn first_order_shelf(fc: f64, gain_db: f64, fs: f64, out_ptr: usize) -> i32 {
+    if out_ptr == 0 {
+        return 0;
+    }
+    let out = unsafe { sl_f64(out_ptr, 3) };
+    out.copy_from_slice(&analyzer::first_order_shelf(fc, gain_db, fs));
+    1
+}
+
+/// PCHIP batch eval (js/dsp-utilities.js createLogPchipInterpolator):
+/// freqs/dbs are the raw point arrays (filter/sort/dedup inside),
+/// queries are linear frequencies, out f64[nq].
+#[no_mangle]
+pub extern "C" fn pchip_eval_batch(
+    freq_ptr: usize,
+    db_ptr: usize,
+    n_pts: i32,
+    query_ptr: usize,
+    n_q: i32,
+    out_ptr: usize,
+) -> i32 {
+    let np = n32(n_pts);
+    let nq = n32(n_q);
+    if freq_ptr == 0 || db_ptr == 0 || query_ptr == 0 || out_ptr == 0 {
+        return 0;
+    }
+    let freqs = unsafe { sl_f64_c(freq_ptr, np) };
+    let dbs = unsafe { sl_f64_c(db_ptr, np) };
+    let queries = unsafe { sl_f64_c(query_ptr, nq) };
+    let out = unsafe { sl_f64(out_ptr, nq) };
+    analyzer::pchip_eval_batch(freqs, dbs, queries, out);
+    1
+}
+
+/// Coordinate-descent optimizer (js/main-corrections.js
+/// optimizeCoordinateDescent): bands f64[4*n] mutated in place,
+/// out f64[4] = best [loss, outCount, maxErrIdx, maxErrSigned].
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn fit_optimize(
+    locked_ptr: usize,
+    target_ptr: usize,
+    weight_ptr: usize,
+    freq_ptr: usize,
+    fs: f64,
+    n: i32,
+    band_ptr: usize,
+    n_bands: i32,
+    is1k_ptr: usize,
+    use_anchor: i32,
+    n1k: f64,
+    passes: i32,
+    out_ptr: usize,
+) -> i32 {
+    let nn = n32(n);
+    let nb = n32(n_bands);
+    if nn == 0 || locked_ptr == 0 || target_ptr == 0 || weight_ptr == 0 || freq_ptr == 0 || band_ptr == 0 || out_ptr == 0 {
+        return 0;
+    }
+    let locked = unsafe { sl_f64_c(locked_ptr, nn) };
+    let target = unsafe { sl_f64_c(target_ptr, nn) };
+    let weights = unsafe { sl_f64_c(weight_ptr, nn) };
+    let freqs = unsafe { sl_f64_c(freq_ptr, nn) };
+    let bands = unsafe { sl_f64(band_ptr, nb * 4) };
+    let is1k: &[i32] = if is1k_ptr == 0 { &[] } else { unsafe { sl_i32_c(is1k_ptr, nn) } };
+    let out = unsafe { sl_f64(out_ptr, 4) };
+    let mut ev = analyzer::FitEval::new(locked, target, weights, freqs, fs, is1k, use_anchor != 0, n1k);
+    let res = analyzer::fit_optimize(&mut ev, bands, n32(passes));
+    out.copy_from_slice(&res);
+    1
+}
+
+/// WAV header probe (js/brir-fft-and-parsers.js `parseWavBuffer` header
+/// semantics). meta_out: f64[8] = [sampleRate, numChannels, numFrames,
+/// audioFormat, bitsPerSample, dataOffset, frameBytes, bytesPerSample].
+/// Returns analyzer::WAV_OK (0) or a WAV_ERR_* code.
+#[no_mangle]
+pub extern "C" fn wav_info(data_ptr: usize, data_len: i32, meta_out: usize) -> i32 {
+    let n = n32(data_len);
+    if data_ptr == 0 || meta_out == 0 {
+        return analyzer::WAV_ERR_TOO_SMALL;
+    }
+    let data = unsafe { core::slice::from_raw_parts(data_ptr as *const u8, n) };
+    let meta = unsafe { sl_f64(meta_out, 8) };
+    analyzer::wav_info(data, meta)
+}
+
+/// WAV planar decode into out f32[channels*frames]
+/// (see analyzer::wav_decode; format_code from analyzer::format_code).
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn wav_decode(
+    data_ptr: usize,
+    data_len: i32,
+    out_ptr: usize,
+    frames: i32,
+    channels: i32,
+    data_offset: i32,
+    frame_bytes: i32,
+    bytes_per_sample: i32,
+    format_code: i32,
+) -> i32 {
+    let n = n32(data_len);
+    let fr = n32(frames);
+    let ch = n32(channels);
+    if data_ptr == 0 || out_ptr == 0 || ch == 0 {
+        return 0;
+    }
+    let data = unsafe { core::slice::from_raw_parts(data_ptr as *const u8, n) };
+    let out = unsafe { sl_f32(out_ptr, ch * fr) };
+    analyzer::wav_decode(
+        data,
+        out,
+        fr,
+        ch,
+        n32(data_offset),
+        n32(frame_bytes),
+        n32(bytes_per_sample),
+        format_code,
+    );
+    1
+}
+
+/// Maps (audioFormat, bitsPerSample) to a wav_decode format code, or -1
+/// when unsupported (mirrors the JS decode-branch set).
+#[no_mangle]
+pub extern "C" fn wav_format_code(audio_format: i32, bits: i32) -> i32 {
+    analyzer::format_code(audio_format.max(0) as u32, bits.max(0) as u32).unwrap_or(-1)
+}
+
+/// 4-channel WAV encode (js/ash-synthesis.js `encode4chWavBuffer` bytes).
+/// in_ptr: f32[4*frames] channel-major; out_ptr: u8[capacity].
+/// Returns total bytes written, 0 on invalid arguments/short buffer.
+#[no_mangle]
+pub extern "C" fn wav_encode_4ch(
+    in_ptr: usize,
+    frames: i32,
+    sample_rate: i32,
+    is_float: i32,
+    clamp_unit: i32,
+    out_ptr: usize,
+    out_cap: i32,
+) -> i32 {
+    let fr = n32(frames);
+    if in_ptr == 0 || out_ptr == 0 || fr == 0 {
+        return 0;
+    }
+    let input = unsafe { sl_f32_c(in_ptr, 4 * fr) };
+    let out = unsafe { core::slice::from_raw_parts_mut(out_ptr as *mut u8, n32(out_cap)) };
+    analyzer::wav_encode_4ch(input, fr, sample_rate.max(0) as u32, is_float != 0, clamp_unit != 0, out) as i32
+}
+
+/// Single-point first-order shelf magnitude dB
+/// (js/dsp-utilities.js evalFirstOrderIirMagDb).
+#[no_mangle]
+pub extern "C" fn eval_first_order_db(b0: f64, b1: f64, a1: f64, f: f64, fs: f64) -> f64 {
+    analyzer::eval_first_order_db(b0, b1, a1, f, fs)
+}
+
+/// Complex biquad response on a grid (js/upmix71.js LFE complex loop):
+/// out_re/out_im/out_mag_sq f64[n], coeffs f64[5].
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn eval_biquad_complex_freqs(
+    coeff_ptr: usize,
+    freq_ptr: usize,
+    fs: f64,
+    n: i32,
+    re_ptr: usize,
+    im_ptr: usize,
+    magsq_ptr: usize,
+) -> i32 {
+    let nn = n32(n);
+    if coeff_ptr == 0 || freq_ptr == 0 || re_ptr == 0 || im_ptr == 0 || magsq_ptr == 0 {
+        return 0;
+    }
+    let c = unsafe { sl_f64_c(coeff_ptr, 5) };
+    let freqs = unsafe { sl_f64_c(freq_ptr, nn) };
+    let out_re = unsafe { sl_f64(re_ptr, nn) };
+    let out_im = unsafe { sl_f64(im_ptr, nn) };
+    let out_ms = unsafe { sl_f64(magsq_ptr, nn) };
+    analyzer::eval_biquad_complex_freqs(c, freqs, fs, out_re, out_im, out_ms);
+    1
+}
+
+/// Cached-curve refit descent (js/main-corrections.js refitBands):
+/// curves f64[n_bands*n_pts] and bands f64[4*n_bands] mutated in place;
+/// indices i32[] (empty = all); out f64[2] = [rmse, maxAbs].
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn fit_refit(
+    curves_ptr: usize,
+    target_ptr: usize,
+    band_ptr: usize,
+    n_bands: i32,
+    n_pts: i32,
+    idx_ptr: usize,
+    n_idx: i32,
+    passes: i32,
+    fs: f64,
+    cos_ptr: usize,
+    sin_ptr: usize,
+    cos2_ptr: usize,
+    sin2_ptr: usize,
+    out_ptr: usize,
+) -> i32 {
+    let nb = n32(n_bands);
+    let np = n32(n_pts);
+    if curves_ptr == 0 || target_ptr == 0 || band_ptr == 0 || cos_ptr == 0 || sin_ptr == 0 || cos2_ptr == 0 || sin2_ptr == 0 || out_ptr == 0 || np == 0 {
+        return 0;
+    }
+    let curves = unsafe { sl_f64(curves_ptr, nb * np) };
+    let target = unsafe { sl_f64_c(target_ptr, np) };
+    let bands = unsafe { sl_f64(band_ptr, nb * 4) };
+    let indices: &[i32] = if idx_ptr == 0 || n_idx <= 0 { &[] } else { unsafe { sl_i32_c(idx_ptr, n32(n_idx)) } };
+    let cos_w = unsafe { sl_f64_c(cos_ptr, np) };
+    let sin_w = unsafe { sl_f64_c(sin_ptr, np) };
+    let cos2_w = unsafe { sl_f64_c(cos2_ptr, np) };
+    let sin2_w = unsafe { sl_f64_c(sin2_ptr, np) };
+    let out = unsafe { sl_f64(out_ptr, 2) };
+    let res = analyzer::fit_refit(curves, target, bands, indices, n32(passes), fs, cos_w, sin_w, cos2_w, sin2_w);
+    out.copy_from_slice(&res);
+    1
+}
+
+/// DF-average stage 1 (js/ash-synthesis.js): results f64[n_res*half],
+/// out_avg_mag f64[half]. Returns used count (0 on bad args via out len).
+#[no_mangle]
+pub extern "C" fn df_average(results_ptr: usize, n_res: i32, half: i32, out_ptr: usize) -> i32 {
+    let nr = n32(n_res);
+    let h = n32(half);
+    if results_ptr == 0 || out_ptr == 0 || h == 0 {
+        return 0;
+    }
+    let results = unsafe { sl_f64_c(results_ptr, nr * h) };
+    let out = unsafe { sl_f64(out_ptr, h) };
+    analyzer::df_average(results, nr, h, out) as i32
+}
+
+/// DF-average stage 2 (invert): sm_df f64[half]; ctf_adj/retain_db f64[half]
+/// or null; out_inv f64[half].
+#[no_mangle]
+pub extern "C" fn df_invert(
+    sm_ptr: usize,
+    ctf_adj_ptr: usize,
+    retain_ptr: usize,
+    half: i32,
+    calib_factor_up: f64,
+    out_ptr: usize,
+) -> i32 {
+    let h = n32(half);
+    if sm_ptr == 0 || out_ptr == 0 || h == 0 {
+        return 0;
+    }
+    let sm = unsafe { sl_f64_c(sm_ptr, h) };
+    let adj: &[f64] = if ctf_adj_ptr == 0 { &[] } else { unsafe { sl_f64_c(ctf_adj_ptr, h) } };
+    let ret: &[f64] = if retain_ptr == 0 { &[] } else { unsafe { sl_f64_c(retain_ptr, h) } };
+    let out = unsafe { sl_f64(out_ptr, h) };
+    analyzer::df_invert(sm, adj, ret, calib_factor_up, out);
+    1
+}
+
+/// Crop abs-normalize: sig f64[n] -> out_abs f64[n]; returns peak (f64 boxed
+/// via out_peak[0]).
+#[no_mangle]
+pub extern "C" fn crop_abs_normalize(sig_ptr: usize, n: i32, out_ptr: usize, peak_out: usize) -> i32 {
+    let nn = n32(n);
+    if sig_ptr == 0 || out_ptr == 0 || peak_out == 0 {
+        return 0;
+    }
+    let sig = unsafe { sl_f64_c(sig_ptr, nn) };
+    let out = unsafe { sl_f64(out_ptr, nn) };
+    let pk = analyzer::crop_abs_normalize(sig, out);
+    let po = unsafe { sl_f64(peak_out, 1) };
+    po[0] = pk;
+    1
+}
+
+/// In-place f64 scaling over WASM-staged buffers (LF division loops).
+#[no_mangle]
+pub extern "C" fn scale_f64_inplace(ptr: usize, n: i32, scale: f64) -> i32 {
+    if ptr == 0 {
+        return 0;
+    }
+    let data = unsafe { sl_f64(ptr, n32(n)) };
+    analyzer::scale_f64_inplace(data, scale);
+    1
+}
+
+/// In-place f64 division (LF-division loops; division rounding kept).
+#[no_mangle]
+pub extern "C" fn div_f64_inplace(ptr: usize, n: i32, divisor: f64) -> i32 {
+    if ptr == 0 {
+        return 0;
+    }
+    let data = unsafe { sl_f64(ptr, n32(n)) };
+    for v in data.iter_mut() {
+        *v /= divisor;
+    }
+    1
+}
+
+/// Export scaling f64 -> f32.
+#[no_mangle]
+pub extern "C" fn scale_to_f32(src_ptr: usize, n: i32, scale: f64, out_ptr: usize) -> i32 {
+    let nn = n32(n);
+    if src_ptr == 0 || out_ptr == 0 {
+        return 0;
+    }
+    let src = unsafe { sl_f64_c(src_ptr, nn) };
+    let out = unsafe { sl_f32(out_ptr, nn) };
+    analyzer::scale_to_f32(src, scale, out);
+    1
+}
+
+/// Room fade/delay in place on an f32 channel (fade win f64[nFft]).
+#[no_mangle]
+pub extern "C" fn fade_delay_inplace(ch_ptr: usize, n: i32, fade_ptr: usize, fade_len: i32, delay: i32) -> i32 {
+    let nn = n32(n);
+    if ch_ptr == 0 || fade_ptr == 0 {
+        return 0;
+    }
+    let ch = unsafe { sl_f32(ch_ptr, nn) };
+    let fade = unsafe { sl_f64_c(fade_ptr, n32(fade_len)) };
+    analyzer::fade_delay_inplace(ch, fade, n32(delay));
+    1
+}
+
+/// NPY header probe (js/ash-toolset.js parseNpyArrayBuffer): meta f64[16]
+/// = [major, dataOffset, dtypeCode, nElems, nDims, descrLen, shape...],
+/// descr_out receives the descr bytes. Returns analyzer::NPY_* codes.
+#[no_mangle]
+pub extern "C" fn npy_info(data_ptr: usize, data_len: i32, meta_out: usize, descr_out: usize, descr_cap: i32) -> i32 {
+    let n = n32(data_len);
+    if data_ptr == 0 || meta_out == 0 {
+        return analyzer::NPY_ERR_MAGIC;
+    }
+    let data = unsafe { core::slice::from_raw_parts(data_ptr as *const u8, n) };
+    let meta = unsafe { sl_f64(meta_out, 16) };
+    let descr = if descr_out == 0 {
+        &mut []
+    } else {
+        unsafe { core::slice::from_raw_parts_mut(descr_out as *mut u8, n32(descr_cap)) }
+    };
+    analyzer::npy_info(data, meta, descr)
+}
+
+/// NPY payload decode: kind 4 -> out f32[n], kind 8 -> out f64[n].
+#[no_mangle]
+pub extern "C" fn npy_decode(data_ptr: usize, data_len: i32, data_offset: i32, kind: i32, out_ptr: usize, n_out: i32) -> i32 {
+    let n = n32(data_len);
+    let no = n32(n_out);
+    if data_ptr == 0 || out_ptr == 0 {
+        return 0;
+    }
+    let data = unsafe { core::slice::from_raw_parts(data_ptr as *const u8, n) };
+    if kind == 8 {
+        let out = unsafe { sl_f64(out_ptr, no) };
+        analyzer::npy_decode_f64(data, n32(data_offset), out);
+    } else {
+        let out = unsafe { sl_f32(out_ptr, no) };
+        analyzer::npy_decode_f32(data, n32(data_offset), out);
+    }
+    1
+}
+
 /// Tilt cascade: coeffs f64[7*3] = [b0,b1,a1] per shelf, plus scalar trim dB.
 /// Writes (not accumulates) the full cascade dB curve into out f64[n].
 #[no_mangle]

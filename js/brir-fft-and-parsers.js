@@ -78,145 +78,23 @@
       return out;
     }
 
-    function parseWavBuffer(arrayBuffer) {
-      const view = new DataView(arrayBuffer);
-      if (view.byteLength < 44) {
-        throw new Error("File is too small to be a valid RIFF WAV.");
-      }
-
-      const readFourCC = (offset) =>
-        String.fromCharCode(
-          view.getUint8(offset),
-          view.getUint8(offset + 1),
-          view.getUint8(offset + 2),
-          view.getUint8(offset + 3)
-        );
-
-      if (readFourCC(0) !== "RIFF" || readFourCC(8) !== "WAVE") {
-        throw new Error("Invalid RIFF/WAVE header.");
-      }
-
-      let offset = 12;
-      let audioFormat = 1;
-      let numChannels = 0;
-      let sampleRate = 48000;
-      let bitsPerSample = 16;
-      let blockAlign = 0;
-      let dataOffset = -1;
-      let dataSize = 0;
-
-      while (offset + 8 <= view.byteLength) {
-        const chunkId = readFourCC(offset);
-        const chunkSize = view.getUint32(offset + 4, true);
-        const chunkBody = offset + 8;
-
-        if (chunkId === "fmt " && chunkSize >= 16) {
-          audioFormat = view.getUint16(chunkBody, true);
-          numChannels = view.getUint16(chunkBody + 2, true);
-          sampleRate = view.getUint32(chunkBody + 4, true);
-          blockAlign = view.getUint16(chunkBody + 12, true);
-          bitsPerSample = view.getUint16(chunkBody + 14, true);
-
-          if (audioFormat === 0xfffe && chunkSize >= 40) {
-            const subFormatCode = view.getUint16(chunkBody + 24, true);
-            audioFormat = subFormatCode;
-          }
-        } else if (chunkId === "data") {
-          dataOffset = chunkBody;
-          dataSize = Math.min(chunkSize, view.byteLength - chunkBody);
-          break;
-        }
-
-        offset = chunkBody + chunkSize + (chunkSize & 1);
-      }
-
-      if (dataOffset < 0 || numChannels < 1) {
-        throw new Error("Missing audio data or fmt chunk in WAV file.");
-      }
-
-      const bytesPerSample = Math.max(1, bitsPerSample >> 3);
-      const frameBytes = blockAlign > 0 ? blockAlign : numChannels * bytesPerSample;
-      const numFrames = Math.floor(dataSize / frameBytes);
-      const channels = Array.from({ length: numChannels }, () => new Float64Array(numFrames));
-
-      // Decode fast paths first (typed views / specialized loop produce the
-      // exact same sample values as the generic DataView loop below).
-      let decoded = false;
-      const hostIsLE = new Uint8Array(new Uint16Array([0x0100]).buffer)[0] === 0;
-      if (hostIsLE && frameBytes === numChannels * bytesPerSample) {
-        if (audioFormat === 3 && bitsPerSample === 32 && dataOffset % 4 === 0) {
-          const v = new Float32Array(arrayBuffer, dataOffset, numFrames * numChannels);
-          for (let c = 0; c < numChannels; c++) for (let f = 0; f < numFrames; f++) channels[c][f] = v[f * numChannels + c];
-          decoded = true;
-        } else if (audioFormat === 3 && bitsPerSample === 64 && dataOffset % 8 === 0) {
-          const v = new Float64Array(arrayBuffer, dataOffset, numFrames * numChannels);
-          for (let c = 0; c < numChannels; c++) for (let f = 0; f < numFrames; f++) channels[c][f] = v[f * numChannels + c];
-          decoded = true;
-        } else if (audioFormat === 1 && bitsPerSample === 16 && dataOffset % 2 === 0) {
-          const v = new Int16Array(arrayBuffer, dataOffset, numFrames * numChannels);
-          for (let c = 0; c < numChannels; c++) for (let f = 0; f < numFrames; f++) channels[c][f] = v[f * numChannels + c] / 32768.0;
-          decoded = true;
-        } else if (audioFormat === 1 && bitsPerSample === 32 && dataOffset % 4 === 0) {
-          const v = new Int32Array(arrayBuffer, dataOffset, numFrames * numChannels);
-          for (let c = 0; c < numChannels; c++) for (let f = 0; f < numFrames; f++) channels[c][f] = v[f * numChannels + c] / 2147483648.0;
-          decoded = true;
-        }
-      }
-      if (!decoded && audioFormat === 1 && bitsPerSample === 24) {
-        const bytes = new Uint8Array(arrayBuffer);
-        for (let f = 0; f < numFrames; f++) {
-          const framePtr = dataOffset + f * frameBytes;
-          for (let c = 0; c < numChannels; c++) {
-            const ptr = framePtr + c * bytesPerSample;
-            const b2raw = bytes[ptr + 2];
-            const b2 = b2raw >= 128 ? b2raw - 256 : b2raw;
-            const val = (b2 << 16) | (bytes[ptr + 1] << 8) | bytes[ptr];
-            channels[c][f] = val / 8388608.0;
-          }
-        }
-        decoded = true;
-      }
-      if (!decoded) {
-        for (let f = 0; f < numFrames; f++) {
-          const framePtr = dataOffset + f * frameBytes;
-          for (let c = 0; c < numChannels; c++) {
-            const ptr = framePtr + c * bytesPerSample;
-            let sample = 0.0;
-            if (audioFormat === 3 && bitsPerSample === 32) {
-              sample = view.getFloat32(ptr, true);
-            } else if (audioFormat === 3 && bitsPerSample === 64) {
-              sample = view.getFloat64(ptr, true);
-            } else if (audioFormat === 1 && bitsPerSample === 16) {
-              sample = view.getInt16(ptr, true) / 32768.0;
-            } else if (audioFormat === 1 && bitsPerSample === 24) {
-              const b0 = view.getUint8(ptr);
-              const b1 = view.getUint8(ptr + 1);
-              const b2 = view.getInt8(ptr + 2);
-              const val = (b2 << 16) | (b1 << 8) | b0;
-              sample = val / 8388608.0;
-            } else if (audioFormat === 1 && bitsPerSample === 32) {
-              sample = view.getInt32(ptr, true) / 2147483648.0;
-            } else if (audioFormat === 1 && bitsPerSample === 8) {
-              sample = (view.getUint8(ptr) - 128) / 128.0;
-            } else {
-              throw new Error(`Unsupported WAV encoding: format=${audioFormat}, bits=${bitsPerSample}`);
-            }
-            channels[c][f] = sample;
-          }
-        }
-      }
-
+    // WAV decoding lives in ash-core (wav_info/wav_decode, js/ash-worker-pool.js
+    // decodeWavMainWasm); this wrapper only maps decoded channels to the
+    // app's 4ch layout. Async because the main-thread core loads async
+    // (disk-cached after first fetch); all call sites are in async flows.
+    async function parseWavBuffer(arrayBuffer) {
+      const decoded = await decodeWavMainWasm(arrayBuffer);
+      const { sampleRate, numChannels, numFrames, channels } = decoded;
       let fourCh;
       if (numChannels >= 4) {
         fourCh = [channels[0], channels[1], channels[2], channels[3]];
       } else if (numChannels === 2) {
-        fourCh = [channels[0], new Float64Array(numFrames), new Float64Array(numFrames), channels[1]];
+        fourCh = [channels[0], new Float32Array(numFrames), new Float32Array(numFrames), channels[1]];
         showToast("2ch stereo WAV detected; mapped to ipsilateral LL/RR with zero cross-terms.", "warn");
       } else {
-        fourCh = [channels[0], new Float64Array(numFrames), new Float64Array(numFrames), new Float64Array(channels[0])];
+        fourCh = [channels[0], new Float32Array(numFrames), new Float32Array(numFrames), new Float32Array(channels[0])];
         showToast("1ch mono WAV detected; duplicated to LL/RR.", "warn");
       }
-
       return { sampleRate, numChannels, numFrames, fourCh };
     }
 

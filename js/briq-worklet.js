@@ -243,6 +243,70 @@
       audioEngine.engineInfo = info;
     }
 
+    // Program compilation in the briq core itself (compile_program export;
+    // byte-identical to the former js/briq-program.js, gated by
+    // tests/briq-compiler.mjs). Uses a cached main-thread instance built
+    // from the same module bytes the worklet fetches.
+    let briqCompilePromise = null;
+    function getBriqCompileExports() {
+      if (!briqCompilePromise) {
+        briqCompilePromise = (async () => {
+          const mod = await loadBriqModule();
+          const { instance } = await WebAssembly.instantiate(mod.wasmBytes, {});
+          const ex = instance.exports;
+          if (!ex || typeof ex.compile_program !== "function" || typeof ex.alloc_bytes !== "function") {
+            throw new Error("briq compile_program unavailable");
+          }
+          return ex;
+        })();
+      }
+      return briqCompilePromise;
+    }
+    async function compileBriqProgramRust(chainDoc, programOpts = {}) {
+      const ex = await getBriqCompileExports();
+      const json = new TextEncoder().encode(JSON.stringify(chainDoc));
+      const sampleRate = programOpts.sampleRate ?? 48000;
+      const irChannels = programOpts.irChannels ?? 0;
+      const irFrames = programOpts.irFrames ?? 0;
+      const topologyIn = programOpts.topology ?? -1;
+      let docPtr = 0, metaPtr = 0, outPtr = 0, opsPtr = 0, need = 0, opCount = 0;
+      try {
+        docPtr = ex.alloc_bytes(Math.max(8, json.byteLength));
+        new Uint8Array(ex.memory.buffer, docPtr, json.byteLength).set(json);
+        metaPtr = ex.alloc_bytes(40);
+        need = ex.compile_program(docPtr, json.byteLength, sampleRate, irChannels, irFrames, topologyIn, 0, 0, 0, 0, metaPtr);
+        if (!(need >= 0)) return null;
+        const meta = new Float64Array(ex.memory.buffer, metaPtr, 5);
+        const [oc, paramCount, irPresent, latency, topology] = meta;
+        opCount = oc;
+        outPtr = ex.alloc_bytes(Math.max(8, need));
+        opsPtr = ex.alloc_bytes(Math.max(8, opCount * 16));
+        const got = ex.compile_program(docPtr, json.byteLength, sampleRate, irChannels, irFrames, topologyIn, outPtr, need, opsPtr, opCount * 4, metaPtr);
+        if (!(got >= 0)) return null;
+        const outBytes = new Uint8Array(ex.memory.buffer, outPtr, got).slice();
+        const w = new Uint32Array(ex.memory.buffer, opsPtr, opCount * 4);
+        const ops = [];
+        for (let i = 0; i < opCount; i++) {
+          ops.push({ kind: w[i * 4], ch: w[i * 4 + 1] | 0, paramOfs: w[i * 4 + 2], paramCount: w[i * 4 + 3] });
+        }
+        const dv = new DataView(outBytes.buffer, outBytes.byteOffset, outBytes.byteLength);
+        const params = new Float64Array(paramCount);
+        const pOff = 48 + opCount * 32;
+        for (let i = 0; i < paramCount; i++) params[i] = dv.getFloat64(pOff + i * 8, true);
+        return {
+          bytes: outBytes,
+          ops,
+          params,
+          ir: irPresent ? { channels: irChannels, frames: irFrames, latency: latency | 0, topology: topology | 0 } : null
+        };
+      } finally {
+        try { if (docPtr) ex.free_bytes(docPtr, Math.max(8, json.byteLength)); } catch (_) {}
+        try { if (metaPtr) ex.free_bytes(metaPtr, 40); } catch (_) {}
+        try { if (outPtr) ex.free_bytes(outPtr, Math.max(8, need)); } catch (_) {}
+        try { if (opsPtr) ex.free_bytes(opsPtr, Math.max(8, opCount * 16)); } catch (_) {}
+      }
+    }
+
     // Params that cannot stream-update: a change requires node recreation.
     const BRIQ_REBUILD_PARAMS = {
       IRReverb: new Set(["channelMode", "latency", "convolutionRate"])
@@ -278,7 +342,7 @@
         if (!globalThis.AudioWorkletNode) throw new Error("AudioWorkletNode unavailable");
         const mod = await loadBriqModule();
         await addBriqProcessorModule(ctx, mod.processorUrl);
-        const program = BriqProgram.compileBriqProgram(chainDoc, programOpts);
+        const program = await compileBriqProgramRust(chainDoc, programOpts);
         if (!program) throw new Error("briq program compile failed");
         const node = new BriqNode(ctx);
         node._chainDoc = structuredClone(chainDoc);
@@ -343,7 +407,7 @@
         const fx = doc.chain.find((e) => e.id === effectId);
         if (!fx) throw new Error(`unknown effect id: ${effectId}`);
         fx.parameters[name] = value;
-        const next = BriqProgram.compileBriqProgram(doc, this._programOpts);
+        const next = await compileBriqProgramRust(doc, this._programOpts);
         if (!next || next.ops.length !== this._program.ops.length) throw new Error("briq recompile failed");
         const oldParams = this._program.params;
         if (!this._pendingPatches) this._pendingPatches = new Map();
@@ -441,7 +505,19 @@
         });
         const postGain = ctx.createGain();
         postGain.gain.value = 0.0;
-        node.connect(postGain);
+        // MUSHRA LUFS match gain (opts.matchGainDb): separate node before
+        // postGain so the caller's 0->1 fade ramp on branch.output (the
+        // postGain) does not clobber it. Mirror-branch parity.
+        let matchGain = null;
+        const matchDb = opts && isFinite(opts.matchGainDb) ? Number(opts.matchGainDb) : 0.0;
+        if (Math.abs(matchDb) > 1e-4) {
+          matchGain = ctx.createGain();
+          matchGain.gain.value = Math.pow(10.0, matchDb / 20.0);
+          node.connect(matchGain);
+          matchGain.connect(postGain);
+        } else {
+          node.connect(postGain);
+        }
         const latencySamples = node.latencySamples || 0;
         setEngineInfo({
           kind: "worklet",
@@ -455,16 +531,18 @@
         return {
           input: node,
           output: postGain,
-          nodes: [node, postGain],
+          nodes: matchGain ? [node, matchGain, postGain] : [node, postGain],
           patch: {},
           liveWetGain: null,
           liveDryGain: null,
           workletNode: node,
           brirRawRef: source?.channels || state.brirRawChannels || null,
           chainDoc: structuredClone(converted.doc),
-          summaryText: `Live DSP [briq WASM]: ${converted.doc.chain.length} effects`,
+          summaryText: `Live DSP [briq WASM]: ${converted.doc.chain.length} effects`
+            + (matchGain ? ` · LUFS ${matchDb >= 0 ? "+" : ""}${matchDb.toFixed(2)}dB` : ""),
           dispose() {
             try { node.close(); } catch (_) {}
+            try { matchGain?.disconnect(); } catch (_) {}
             try { postGain.disconnect(); } catch (_) {}
           }
         };

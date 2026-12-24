@@ -26,6 +26,7 @@
 //! IR samples are uploaded separately into `ir_ptr` (channel-major f32)
 //! BEFORE `load_program` is called.
 
+mod compiler;
 mod convolver;
 
 use convolver::{Convolver, Path};
@@ -64,6 +65,25 @@ static mut STAGING_IN: [f32; MAX_CHANNELS * MAX_FRAMES] = [0.0; MAX_CHANNELS * M
 /// Host staging for patch_params values (f64-aligned, 2 KiB).
 static mut PATCHBUF: [f64; 256] = [0.0; 256];
 static mut STAGING_OUT: [f32; MAX_CHANNELS * MAX_FRAMES] = [0.0; MAX_CHANNELS * MAX_FRAMES];
+
+#[no_mangle]
+pub extern "C" fn alloc_bytes(n: i32) -> usize {
+    let words = (n.max(0) as usize).div_ceil(8);
+    let mut v = vec![0u64; words.max(1)];
+    let ptr = v.as_mut_ptr() as usize;
+    std::mem::forget(v);
+    ptr
+}
+
+#[no_mangle]
+pub extern "C" fn free_bytes(ptr: usize, n: i32) {
+    if ptr == 0 {
+        return;
+    }
+    let words = (n.max(0) as usize).div_ceil(8).max(1);
+    let v: Vec<u64> = unsafe { Vec::from_raw_parts(ptr as *mut u64, words, words) };
+    drop(v);
+}
 
 #[no_mangle]
 pub extern "C" fn abi_version() -> u32 {
@@ -164,6 +184,25 @@ fn biquad_df1(x: f64, c: &Coefs, s: &mut BState) -> f64 {
     y
 }
 
+/// Silence-skip threshold for DF1 state magnitudes (f64 audio path).
+/// Below this, a biquad's ring-down output is < ~1e-11 absolute
+/// (-220 dBFS): flushing the state to zero is inaudible by orders of
+/// magnitude and stops denormal-adjacent decay from costing real time.
+const SILENCE_STATE_EPS: f64 = 1e-12;
+
+#[inline(always)]
+fn state_is_silent(s: &BState) -> bool {
+    s.x1.abs() < SILENCE_STATE_EPS
+        && s.x2.abs() < SILENCE_STATE_EPS
+        && s.y1.abs() < SILENCE_STATE_EPS
+        && s.y2.abs() < SILENCE_STATE_EPS
+}
+
+#[inline]
+fn block_all_zero(a: &[f32]) -> bool {
+    a.iter().all(|&v| v == 0.0)
+}
+
 /// Runs one band over one or two channels. Steady state (no coefficient
 /// ramp pending) uses the fixed target coefficients with no per-sample math,
 /// matching upstream's filterBandLanes fast path.
@@ -174,7 +213,16 @@ fn filter_lanes(l: &mut [f32], r: Option<&mut [f32]>, ramp: &Ramp, sl: &mut BSta
     let mut st_l = *sl;
     if let Some(r) = r {
         let mut st_r = *sr;
-        if ramp.remaining == 0 {
+        if ramp.remaining == 0
+            && state_is_silent(&st_l)
+            && state_is_silent(&st_r)
+            && block_all_zero(l)
+            && block_all_zero(r)
+        {
+            // Silent block, decayed state: output stays the zero input.
+            st_l = BState::default();
+            st_r = BState::default();
+        } else if ramp.remaining == 0 {
             let co = ramp.target;
             for (lv, rv) in l.iter_mut().zip(r.iter_mut()) {
                 let yl = biquad_df1(*lv as f64, &co, &mut st_l);
@@ -192,6 +240,8 @@ fn filter_lanes(l: &mut [f32], r: Option<&mut [f32]>, ramp: &Ramp, sl: &mut BSta
             }
         }
         *sr = st_r;
+    } else if ramp.remaining == 0 && state_is_silent(&st_l) && block_all_zero(l) {
+        st_l = BState::default();
     } else if ramp.remaining == 0 {
         let co = ramp.target;
         for lv in l.iter_mut() {
@@ -749,6 +799,63 @@ pub extern "C" fn reset() {
     for op in &mut engine.ops {
         op.reset();
     }
+}
+
+/// Compiles a Chain-v1 JSON document into briq program bytes
+/// (js/briq-program.js replacement; gated byte-identical).
+/// doc_ptr/doc_len: UTF-8 JSON. topology_in < 0 = derive from ir_channels.
+/// meta_out (f64[5]): [op_count, param_count, ir_present, latency, topology].
+/// ops_out (u32[n_ops*4]): kind, channel_spec, param_ofs, param_count each.
+/// Returns total program bytes needed (write happens when buffers fit),
+/// or -1 when the JS compiler would return null.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn compile_program(
+    doc_ptr: *const u8,
+    doc_len: u32,
+    sample_rate: f64,
+    ir_channels: i32,
+    ir_frames: i32,
+    topology_in: i32,
+    out_ptr: *mut u8,
+    out_cap: u32,
+    ops_ptr: *mut u32,
+    ops_cap_words: u32,
+    meta_ptr: *mut f64,
+) -> i32 {
+    if doc_ptr.is_null() || meta_ptr.is_null() {
+        return -1;
+    }
+    let doc = core::slice::from_raw_parts(doc_ptr, doc_len as usize);
+    let Some(compiled) = compiler::compile_program(doc, sample_rate, ir_channels, ir_frames, topology_in) else {
+        return -1;
+    };
+    // Recover header fields for meta (latency at word 8, topology word 10).
+    let words: Vec<u32> = compiled
+        .bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    let ir_present = words[5] as f64;
+    let latency = words[8] as f64;
+    let topology = words[10] as f64;
+    let meta = core::slice::from_raw_parts_mut(meta_ptr, 5);
+    meta[0] = compiled.ops.len() as f64;
+    meta[1] = compiled.params.len() as f64;
+    meta[2] = ir_present;
+    meta[3] = latency;
+    meta[4] = topology;
+    if !ops_ptr.is_null() && (ops_cap_words as usize) >= compiled.ops.len() * 4 {
+        let ops_out = core::slice::from_raw_parts_mut(ops_ptr, compiled.ops.len() * 4);
+        for (i, op) in compiled.ops.iter().enumerate() {
+            ops_out[i * 4..i * 4 + 4].copy_from_slice(op);
+        }
+    }
+    if !out_ptr.is_null() && (out_cap as usize) >= compiled.bytes.len() {
+        let out = core::slice::from_raw_parts_mut(out_ptr, compiled.bytes.len());
+        out.copy_from_slice(&compiled.bytes);
+    }
+    compiled.bytes.len() as i32
 }
 
 /// `in_ptr` / `out_ptr`: 2 channels x MAX_FRAMES f32, channel-major,
@@ -1420,6 +1527,25 @@ impl TiltOp {
     }
 
     fn process(&mut self, audio: &mut [f32], channels: usize, frames: usize) {
+        // Silence fast path (steady state only): decayed states + silent
+        // blocks -> flush states, output stays the zero input. No ramp is
+        // pending, so coefficient timing is unaffected.
+        if self.low.remaining == 0 && self.high.remaining == 0 {
+            let (lo, hi) = self.states.split_at(MAX_CHANNELS);
+            let all_silent = (0..channels).all(|c| {
+                state_is_silent(&lo[c])
+                    && state_is_silent(&hi[c])
+                    && block_all_zero(&audio[c * MAX_FRAMES..c * MAX_FRAMES + frames])
+            });
+            if all_silent {
+                let (lo, hi) = self.states.split_at_mut(MAX_CHANNELS);
+                for c in 0..channels {
+                    lo[c] = BState::default();
+                    hi[c] = BState::default();
+                }
+                return;
+            }
+        }
         // Upstream steps the coefficients before filtering each frame while a
         // transition is active, and keeps per-lane DF1 state.
         for c in 0..channels {

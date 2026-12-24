@@ -118,7 +118,7 @@
       if (typeof persistSlotFiles === "function") persistSlotFiles("brir", files);
       try {
         const buf = await files[0].arrayBuffer();
-        const parsed = parseWavBuffer(buf);
+        const parsed = await parseWavBuffer(buf);
         state.sampleRate = parsed.sampleRate;
         state.brirNumChannels = parsed.numChannels;
         state.brirLengthSamples = parsed.numFrames;

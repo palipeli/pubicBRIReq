@@ -1,0 +1,5 @@
+app-core WASM core (undo hash, live-routing decisions, MUSHRA bias math, share-link base64url; ABI 1)
+source: native/app-core/ (Rust, wasm32-unknown-unknown)
+variants: app-core.wasm (scalar)
+rustc: rustc 1.100.1 (20ddd0171 2026-11-25)
+built: 2026-12-24T02:10:46Z

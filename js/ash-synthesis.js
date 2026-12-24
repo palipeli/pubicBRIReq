@@ -223,12 +223,8 @@
         const fadeWin = buildAshFadeWindow(nFft, fadeStartMs, fs);
         const erDelaySmp = Math.trunc((earlyReflDelayMs / 1000) * fs);
         const applyFadeDelayInPlace = (ch) => {
-          for (let i = nFft - 1; i >= erDelaySmp; i--) {
-            const srcIdx = i - erDelaySmp;
-            ch[i] = ch[srcIdx] * (srcIdx < fadeWin.length ? fadeWin[srcIdx] : 0);
-          }
-          ch.fill(0, 0, Math.min(erDelaySmp, nFft));
-          return ch;
+          if (typeof fadeDelayWasm === "function" && fadeDelayWasm(ch, fadeWin, erDelaySmp)) return ch;
+          throw new Error("ash-core unavailable (room fade/delay)");
         };
         let sectorChs = null; // [nSec][2] of Float64Array(nFft), ASH NPY rooms
         let customRoomChs = null; // [4] for custom WAV/SOFA rooms (documented deviation)
@@ -237,7 +233,8 @@
           if (room.sectors && room.sectors.length) {
             sectorChs = room.sectors.map((pair) => pair.map((ch) => {
               const a = new Float32Array(nFft);
-              const srcArr = ch.length && room.fs && room.fs !== fs ? resamplePolyAsh(ch, room.fs, fs) : ch;
+              const srcArr = ch.length && room.fs && room.fs !== fs ? resampleExactMainWasm(ch, room.fs, fs) : ch;
+              if (!srcArr) throw new Error("ash-core unavailable (room resample)");
               a.set(srcArr.subarray(0, Math.min(srcArr.length, nFft)));
               return a;
             }));
@@ -247,7 +244,7 @@
             customRoomChs = [0, 1, 2, 3].map((c) => {
               const a = new Float32Array(nFft);
               const srcRaw = room.channels[c] || room.channels[0];
-              const srcArr = srcRaw.length && room.fs && room.fs !== fs ? resamplePolyAsh(srcRaw, room.fs, fs) : srcRaw;
+              const srcArr = srcRaw.length && room.fs && room.fs !== fs ? resampleExactMainWasm(srcRaw, room.fs, fs) : srcRaw;
               a.set(srcArr.subarray(0, Math.min(srcArr.length, nFft)));
               return a;
             });
@@ -264,7 +261,7 @@
                 const raw = new Float64Array(rs.irLen);
                 const base = (idx * rs.nReceivers + recIdx) * rs.irLen;
                 for (let i = 0; i < rs.irLen; i++) raw[i] = Number(rs.irFlat[base + i]) || 0;
-                return rs.fs !== fs ? resamplePolyAsh(raw, rs.fs, fs) : raw;
+                return rs.fs !== fs ? resampleExactMainWasm(raw, rs.fs, fs) : raw;
               });
             };
             const fl = pickPair(spkFl.azDeg);
@@ -335,7 +332,13 @@
           let sumB = 0, cntB = 0;
           for (let b = fb0; b < fb1 && b < magB.length; b++) { sumB += magB[b]; cntB++; }
           avgMagB = cntB ? sumB / cntB : 0;
-          if (avgMagB > 0) for (let c = 0; c < 4; c++) for (let i = 0; i < nFft; i++) ts[c][i] /= avgMagB;
+          if (avgMagB > 0) {
+            for (let c = 0; c < 4; c++) {
+              if (typeof divF64InplaceWasm !== "function" || !divF64InplaceWasm(ts[c], avgMagB)) {
+                throw new Error("ash-core unavailable (LF division)");
+              }
+            }
+          }
         }
         const invAvgB = avgMagB > 0 ? 1.0 / avgMagB : 1.0;
 
@@ -352,13 +355,16 @@
             subIr[1].set(subChs[1].subarray(0, avail));
             await updateProg(46, "Stage 5/6: Aligning LF-extension BRIR...");
             subIr = await workerSession.alignSubBrir(subIr, lfSamplePre, lfXover, orderCrossover, nFft);
-            const lpSos = designButterworthSosAsh(lfXover, fs, fbFiltering ? Math.max(1, Math.trunc(orderCrossover / 2)) : orderCrossover, "lp");
+            const lpSos = designButterworthMainWasm(lfXover, fs, fbFiltering ? Math.max(1, Math.trunc(orderCrossover / 2)) : orderCrossover, false);
+            if (!lpSos) throw new Error("ash-core unavailable (Butterworth design)");
             for (let c = 0; c < 2; c++) {
               const wasmFiltered = typeof sosFilterMainWasm === "function" ? sosFilterMainWasm(subIr[c], lpSos, fbFiltering) : null;
-              subIr[c] = wasmFiltered || (fbFiltering ? sosFiltfiltAsh(subIr[c], lpSos) : sosFilterAsh(subIr[c], lpSos));
+              if (!wasmFiltered) throw new Error("ash-core unavailable (LF SOS filter)");
+              subIr[c] = wasmFiltered;
               for (let i = 0; i < nFft; i++) subIr[c][i] *= fadeWin[i];
             }
-            hpSos = designButterworthSosAsh(lfXover, fs, fbFiltering ? Math.max(1, Math.trunc(orderCrossover / 2)) : orderCrossover, "hp");
+            hpSos = designButterworthMainWasm(lfXover, fs, fbFiltering ? Math.max(1, Math.trunc(orderCrossover / 2)) : orderCrossover, true);
+            if (!hpSos) throw new Error("ash-core unavailable (Butterworth design)");
           } else {
             throw new Error(`ASH LF-extension dataset unavailable for ${lfExt} — generation aborted (fail-closed).`);
           }
@@ -366,7 +372,8 @@
         const subActive = Boolean(subIr);
         const applyLfStage = (sig, ear) => {
           const wasmOut = typeof sosFilterMainWasm === "function" ? sosFilterMainWasm(sig, hpSos, fbFiltering) : null;
-          let out = wasmOut || (fbFiltering ? sosFiltfiltAsh(sig, hpSos) : sosFilterAsh(sig, hpSos));
+          if (!wasmOut) throw new Error("ash-core unavailable (LF SOS filter)");
+          let out = wasmOut;
           const subEar = subIr[ear];
           for (let i = 0; i < Math.min(out.length, subEar.length); i++) out[i] += subEar[i];
           return out;
@@ -375,17 +382,18 @@
         // Upstream crop sample: post-LF elev0/az30 LL (divided), not ts[0].
         const cropSampleSig = (() => {
           const s = new Float64Array(lfSamplePre);
-          if (avgMagB > 0) for (let i = 0; i < s.length; i++) s[i] /= avgMagB;
+          if (avgMagB > 0 && (typeof divF64InplaceWasm !== "function" || !divF64InplaceWasm(s, avgMagB))) {
+            throw new Error("ash-core unavailable (LF division)");
+          }
           return subActive ? applyLfStage(s, 0) : s;
         })();
 
         // ---- Crop length from the post-LF LL sample (upstream order)
         let cropSamples;
         {
-          const sampleAbs = new Float64Array(cropSampleSig.length);
-          let pk = 0;
-          for (let i = 0; i < sampleAbs.length; i++) { const a = Math.abs(cropSampleSig[i]); sampleAbs[i] = a; if (a > pk) pk = a; }
-          if (pk > 0) for (let i = 0; i < sampleAbs.length; i++) sampleAbs[i] /= pk * 2.0;
+          const cropNorm = (typeof cropAbsNormalizeWasm === "function") ? cropAbsNormalizeWasm(cropSampleSig) : null;
+          if (!cropNorm) throw new Error("ash-core unavailable (crop normalize)");
+          const sampleAbs = cropNorm.abs;
           cropSamples = getCropIndexRelativeAsh(sampleAbs, tailCropDb, 8000, 100);
           let outMax = measRt60Ms <= 0 ? 512 : measRt60Ms <= 400 ? 33075 : measRt60Ms <= 1250 ? 64500 : measRt60Ms <= 1500 ? 99225 : 127890;
           if (outMax > nFft) outMax = Math.max(nFft, 4000);
@@ -422,38 +430,28 @@
           elevResults = await workerSession.dfCalib(processElevs, dfProgress);
           if (!elevResults || elevResults.some((r) => !r)) throw new Error("ASH DF calibration failed in worker");
         }
-        const avgDbAll = new Float64Array(dfHalf);
-        let numResultsAvg = 0;
-        for (const res of elevResults) {
-          let s = 0;
-          for (let b = 0; b < dfHalf; b++) s += Math.abs(res[b]);
-          if (s > 0) { numResultsAvg++; for (let b = 0; b < dfHalf; b++) avgDbAll[b] += res[b]; }
-        }
-        if (numResultsAvg > 0) for (let b = 0; b < dfHalf; b++) avgDbAll[b] /= numResultsAvg;
-        const sortedDb = Float64Array.from(avgDbAll).sort();
-        const medianDb = sortedDb[dfHalf >> 1];
-        for (let b = 0; b < dfHalf; b++) avgDbAll[b] = Math.min(medianDb + 40.0, Math.max(medianDb - 20.0, avgDbAll[b]));
-        const avgMagDf = new Float64Array(dfHalf);
-        for (let b = 0; b < dfHalf; b++) avgMagDf[b] = db2mag(avgDbAll[b]);
+        const dfAvg = (typeof dfAverageWasm === "function") ? dfAverageWasm(elevResults, dfHalf) : null;
+        if (!dfAvg) throw new Error("ash-core unavailable (DF average)");
+        const avgMagDf = dfAvg.avgMagDf;
         const flattenedDf = await workerSession.levelSpectrumEnds(avgMagDf, calibLowHz, calibHighHz, dfNf, fs, 0);
         const lvlDfW = await workerSession.smoothGaussianOctave(flattenedDf, 12);
         const smDf = await workerSession.smoothGaussianOctave(lvlDfW, calibSmoothN);
         const ctf = built.ctf;
-        if (ctf && ctf.adjDb) {
-          for (let b = 0; b < dfHalf; b++) smDf[b] = db2mag(mag2db(smDf[b]) + ctf.adjDb[b] * 0.8);
-        }
         const calibFactorUp = Math.max(0.05, calibFactor);
-        const invDf = new Float64Array(dfHalf);
-        for (let b = 0; b < dfHalf; b++) invDf[b] = db2mag(-mag2db(smDf[b]) * calibFactorUp);
         // HRIR CTF reversal modes (upstream hrtf_df_cal_mode)
+        let retainDb = null;
         if (hrtfDfCalMode === "Retain Diffuse-field" || hrtfDfCalMode === "Retain and level spectrum ends") {
           const ctfDb = hrtfDfCalMode === "Retain Diffuse-field" ? (ctf && ctf.plainDb) : (ctf && ctf.leDb);
           if (ctfDb) {
-            for (let b = 0; b < dfHalf; b++) invDf[b] = db2mag(mag2db(invDf[b]) + ctfDb[b]);
+            retainDb = ctfDb;
           } else {
             showToast("CTF retain mode needs a SOFA-built HRIR dataset (precompiled NPY has no CTF); using Enable Calibration.", "warn");
           }
         }
+        const invDf = (typeof dfInvertWasm === "function")
+          ? dfInvertWasm(smDf, (ctf && ctf.adjDb) || null, retainDb, calibFactorUp)
+          : null;
+        if (!invDf) throw new Error("ash-core unavailable (DF invert)");
         const isParametricCalib = calibMethod.includes("Parametric");
         const calibModeUp = calibMethod.includes("Simple") ? "simple" : "enhanced";
         let eqFilter = isParametricCalib
@@ -467,30 +465,18 @@
         for (const firPart of [roomTargetFir, pinnaFir, lfCompFir, elfFir]) {
           if (firPart && firPart.length > 1) {
             const wasmConv = typeof convolveF32MainWasm === "function" ? convolveF32MainWasm(eqFilter, firPart) : null;
-            if (wasmConv) {
-              eqFilter = wasmConv;
-            } else {
-              const firPlan = convolveFftPlan(firPart, nextPowerOf2(eqFilter.length + firPart.length - 1));
-              eqFilter = convolveFftPlanned(eqFilter, firPlan);
-            }
+            if (!wasmConv) throw new Error("ash-core unavailable (EQ FIR convolution)");
+            eqFilter = wasmConv;
           }
         }
 
         // ---- Apply EQ to true-stereo channels (upstream: convolve the
         // crop-length slice, crop to crop_samples)
         await updateProg(78, "Stage 6/6: Applying EQ chain & export scaling...");
-        let tsEq;
-        if (typeof convolveF32MainWasm === "function" && ashMainCoreState.ex) {
-          tsEq = ts.map((ch) => convolveF32MainWasm(ch.subarray(0, cropSamples), eqFilter, cropSamples));
-        } else {
-          const eqPlan = convolveFftPlan(eqFilter, nextPowerOf2(cropSamples + eqFilter.length - 1));
-          tsEq = ts.map((ch) => {
-            const conv = convolveFftPlanned(ch.subarray(0, cropSamples), eqPlan);
-            const out = new Float64Array(cropSamples);
-            out.set(conv.subarray(0, Math.min(cropSamples, conv.length)));
-            return out;
-          });
+        if (typeof convolveF32MainWasm !== "function" || !ashMainCoreState.ex) {
+          throw new Error("ash-core unavailable (EQ convolution)");
         }
+        const tsEq = ts.map((ch) => convolveF32MainWasm(ch.subarray(0, cropSamples), eqFilter, cropSamples));
         // Legacy local-only room targets (not in upstream ROOM_TARGETS)
         const legacyEqBiquads = [];
         if (roomTarget === "bk1974") {
@@ -502,13 +488,9 @@
         }
         const applyLegacyEq = (data) => {
           if (!legacyEqBiquads.length) return data;
-          const tmp = new Float32Array(data.length);
-          let cur = data;
-          for (const bq of legacyEqBiquads) {
-            applyBiquadBuffer(cur, tmp, bq);
-            cur = Float64Array.from(tmp);
-          }
-          return cur;
+          const filtered = (typeof sosFilterMainWasm === "function") ? sosFilterMainWasm(data, legacyEqBiquads, false) : null;
+          if (!filtered) throw new Error("ash-core unavailable (legacy EQ)");
+          return filtered;
         };
         if (legacyEqBiquads.length > 0) {
           for (let c = 0; c < 4; c++) tsEq[c] = applyLegacyEq(tsEq[c]);
@@ -541,19 +523,15 @@
         const exportScale = reductionGain / peakGlobal;
         const pairGains = [db2mag(spkFl.gainDb), db2mag(spkFl.gainDb), db2mag(spkFr.gainDb), db2mag(spkFr.gainDb)];
         let finalChs = tsEq.map((ch, c) => {
-          const o = new Float32Array(cropSamples);
-          const s = exportScale * pairGains[c];
-          for (let i = 0; i < cropSamples; i++) o[i] = ch[i] * s;
+          const o = (typeof scaleToF32Wasm === "function") ? scaleToF32Wasm(ch.subarray(0, cropSamples), exportScale * pairGains[c]) : null;
+          if (!o) throw new Error("ash-core unavailable (export scaling)");
           return o;
         });
         if (exportFs !== fs) {
           finalChs = finalChs.map((ch) => {
             const wasmRs = typeof resampleExactMainWasm === "function" ? resampleExactMainWasm(ch, fs, exportFs) : null;
-            if (wasmRs) return wasmRs;
-            const rs = resampleSignalExactLenAsh(Float64Array.from(ch), fs, exportFs);
-            const o = new Float32Array(rs.length);
-            o.set(rs);
-            return o;
+            if (!wasmRs) throw new Error("ash-core unavailable (export resample)");
+            return wasmRs;
           });
         }
 
@@ -643,60 +621,17 @@
 
     // Shared 4ch WAV encoder. clampToUnit preserves the historical download
     // behavior; the MUSHRA synth cache passes false for an exact roundtrip.
-    function encode4chWavBuffer(channels, sampleRate, bitFormat = "32f", clampToUnit = true) {
+    // WAV encoding lives in ash-core (wav_encode_4ch via
+    // encode4chWavMainWasm, js/ash-worker-pool.js) — byte-identical output
+    // to the former JS loop (gated by tests/ash-wav.mjs). Async: the
+    // main-thread core loads async; all call sites are in async flows.
+    async function encode4chWavBuffer(channels, sampleRate, bitFormat = "32f", clampToUnit = true) {
       if (!channels || channels.length < 4 || !channels[0]?.length) return null;
-
-      const numFrames = channels[0].length;
-      const numChannels = 4;
-      const isFloat = bitFormat === "32f";
-      const bitsPerSample = isFloat ? 32 : 24;
-      const bytesPerSample = bitsPerSample >> 3;
-      const blockAlign = numChannels * bytesPerSample;
-      const dataSize = numFrames * blockAlign;
-      const buffer = new ArrayBuffer(44 + dataSize);
-      const view = new DataView(buffer);
-
-      const writeStr = (off, str) => {
-        for (let i = 0; i < str.length; i++) view.setUint8(off + i, str.charCodeAt(i));
-      };
-
-      writeStr(0, "RIFF");
-      view.setUint32(4, 36 + dataSize, true);
-      writeStr(8, "WAVE");
-      writeStr(12, "fmt ");
-      view.setUint32(16, 16, true);
-      view.setUint16(20, isFloat ? 3 : 1, true); // 3 = IEEE Float, 1 = PCM
-      view.setUint16(22, numChannels, true);
-      view.setUint32(24, sampleRate, true);
-      view.setUint32(28, sampleRate * blockAlign, true);
-      view.setUint16(32, blockAlign, true);
-      view.setUint16(34, bitsPerSample, true);
-      writeStr(36, "data");
-      view.setUint32(40, dataSize, true);
-
-      let ptr = 44;
-      for (let f = 0; f < numFrames; f++) {
-        for (let c = 0; c < 4; c++) {
-          const rawVal = channels[c][f] || 0.0;
-          const val = clampToUnit ? Math.max(-1.0, Math.min(1.0, rawVal)) : rawVal;
-          if (isFloat) {
-            view.setFloat32(ptr, val, true);
-            ptr += 4;
-          } else {
-            const iv = Math.round(val * 8388607.0);
-            view.setUint8(ptr, iv & 0xff);
-            view.setUint8(ptr + 1, (iv >> 8) & 0xff);
-            view.setUint8(ptr + 2, (iv >> 16) & 0xff);
-            ptr += 3;
-          }
-        }
-      }
-
-      return buffer;
+      return encode4chWavMainWasm(channels, sampleRate, bitFormat === "32f", clampToUnit);
     }
 
-    function encode4chWavAndDownload(channels, sampleRate, fileName, bitFormat = "32f") {
-      const buffer = encode4chWavBuffer(channels, sampleRate, bitFormat, true);
+    async function encode4chWavAndDownload(channels, sampleRate, fileName, bitFormat = "32f") {
+      const buffer = await encode4chWavBuffer(channels, sampleRate, bitFormat, true);
       if (!buffer) {
         showToast("No 4-channel BRIR loaded or synthesized to export.", "warn");
         return;
@@ -787,7 +722,7 @@
           ashState.loadedRoomIr = { name: file.name, fs: sofa.fs, rt60: 0.4, sofa };
           document.getElementById("ashRoomStatusPill").textContent = `Custom SOFA (${sofa.nMeasurements} pts)`;
         } else {
-          const wav = parseWavBuffer(buf);
+          const wav = await parseWavBuffer(buf);
           ashState.loadedRoomIr = { name: file.name, fs: wav.sampleRate, rt60: wav.numFrames / wav.sampleRate, channels: wav.fourCh };
           document.getElementById("ashRoomStatusPill").textContent = `Custom WAV (${wav.numFrames} smp)`;
         }
@@ -854,7 +789,7 @@
       const file = e.target.files?.[0];
       if (!file) return;
       try {
-        const npy = parseNpyArrayBuffer(await file.arrayBuffer());
+        const npy = await parseNpyArrayBuffer(await file.arrayBuffer());
         const rowLen = npy.shape[npy.shape.length - 1];
         const vals = npy.values.length > rowLen && npy.shape.length > 1 ? npy.values.subarray(0, rowLen) : npy.values;
         ashState.userRoomTargetFir = Float64Array.from(vals, Number);
@@ -874,7 +809,7 @@
       const file = e.target.files?.[0];
       if (!file) return;
       try {
-        const npy = parseNpyArrayBuffer(await file.arrayBuffer());
+        const npy = await parseNpyArrayBuffer(await file.arrayBuffer());
         const perCh = npy.shape[npy.shape.length - 1];
         let chs;
         if (npy.shape.length >= 2 && npy.values.length >= 2 * perCh) {
@@ -904,6 +839,6 @@
         await synthesizeAsh4chBrir();
       }
       const fmt = document.getElementById("ashExportBitDepthSelect").value;
-      encode4chWavAndDownload(state.brirRawChannels, state.sampleRate, state.brirFileName || "ASH_True_Stereo_4ch.wav", fmt);
+      await encode4chWavAndDownload(state.brirRawChannels, state.sampleRate, state.brirFileName || "ASH_True_Stereo_4ch.wav", fmt);
     });
 

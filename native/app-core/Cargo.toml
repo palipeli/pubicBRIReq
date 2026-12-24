@@ -1,0 +1,18 @@
+[package]
+name = "app-core"
+version = "1.0.0"
+edition = "2021"
+description = "MyBRIR app-logic core (WASM): undo hashing, live-routing decisions, MUSHRA bias math, share-link codec"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+base64 = "0.22"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

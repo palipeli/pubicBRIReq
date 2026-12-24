@@ -2,4 +2,4 @@ ash-core WASM core (ASH BRIR synthesis, spectra, LUFS, spectrum shaping, paramet
 source: native/ash-core/ (Rust, wasm32-unknown-unknown)
 variants: ash-core.wasm (scalar), ash-core-simd.wasm (+simd128)
 rustc: rustc 1.100.1 (20ddd0171 2026-11-25)
-built: 2026-12-22T06:26:40Z
+built: 2026-12-24T02:26:54Z

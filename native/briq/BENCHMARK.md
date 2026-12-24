@@ -20,6 +20,15 @@ Run-to-run variance on the full chain is +/-5 ms, so the realtime figures are
 at parity; the zero-latency IR path is ~2.4x faster, PEQ is faster, and node
 creation is ~10x faster.
 
+Silent-input renders (same harness, zero-filled source; silence fast paths
+skip convolver stages whose retained windows are all zero and flush decayed
+PEQ/tilt biquad state below 1e-12): full chain 59.6 -> ~19 ms, IR-only
+26.2 -> ~10 ms, IR latency-0 57.6 -> ~11 ms per 5 s. Signal renders
+unchanged. Direct `process()` quanta (Node): signal 28.1 us vs steady-state
+silence 6.5 us. A chain-level quiescence early-out was measured and
+rejected (~0.15 pt of one core; convolver ring/dry-delay drain makes it
+risky for negligible gain).
+
 ## Whole-process CPU (tests/process-usage.py, 12 s playback, 3-run medians)
 
 Same scenario (factory preset + reference BRIR, template track playing) in

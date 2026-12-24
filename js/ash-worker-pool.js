@@ -157,6 +157,99 @@ function warmAshCoreModule() {
   } catch (_) {}
   return p;
 }
+function showToast(message, type = "info") {
+  const container = document.getElementById("toastContainer");
+  if (!container) return;
+  const styles = {
+    success: "bg-emerald-500/20 border-emerald-300/45 text-emerald-100",
+    error: "bg-rose-500/22 border-rose-300/45 text-rose-100",
+    warn: "bg-amber-500/22 border-amber-300/45 text-amber-100",
+    info: "bg-sky-500/18 border-sky-300/40 text-sky-100"
+  };
+  const el = document.createElement("div");
+  el.className = `pointer-events-auto lg-pill px-4 py-2.5 text-xs font-medium shadow-2xl transition-all duration-300 max-w-sm ${styles[type] || styles.info}`;
+  el.style.transform = "translateY(10px) scale(0.96)";
+  el.style.opacity = "0";
+  el.textContent = message;
+  container.appendChild(el);
+  requestAnimationFrame(() => {
+    el.style.opacity = "1";
+    el.style.transform = "translateY(0) scale(1)";
+  });
+  setTimeout(() => {
+    el.style.opacity = "0";
+    el.style.transform = "translateY(8px) scale(0.96)";
+    setTimeout(() => el.remove(), 260);
+  }, 3600);
+}
+
+// Returns true once per `ms` window — callers await a UI yield when it
+// fires, keeping meters/progress responsive during long synchronous loops.
+// Scheduling only: does not affect any computed values.
+// DSP design/evaluation delegates (formerly js/dsp-utilities.js, deleted
+// with the boot gate: ash-core is awaited before first use).
+function computeBiquadCoeffs(type, f0, gainDb, q, fs) {
+  const t = (type || "pk").toLowerCase();
+  if (RBJ_TYPE_CODE_MAP[t] !== undefined) {
+    const wc = designBiquadWasm(RBJ_TYPE_CODE_MAP[t], f0, gainDb, q, fs);
+    if (wc) return wc;
+  }
+  throw new Error("ash-core unavailable (biquad design)");
+}
+function computeFirstOrderShelfCoeffs(fc, gainDb, fs) {
+  const wc = firstOrderShelfWasm(fc, gainDb, fs);
+  if (wc) return wc;
+  throw new Error("ash-core unavailable (first-order shelf design)");
+}
+function evalFirstOrderIirMagDb(c, f, fs) {
+  const w = evalFirstOrderDbWasm(c.b0, c.b1, c.a1, f, fs);
+  if (w !== null && w !== undefined) return w;
+  throw new Error("ash-core unavailable (first-order evaluation)");
+}
+function createLogPchipInterpolator(rawPoints) {
+  if (!rawPoints || !rawPoints.length) return () => 0.0;
+  return function evalAt(freq) {
+    const r = evalPchipBatchWasm(rawPoints, [freq]);
+    if (r) return r[0];
+    throw new Error("ash-core unavailable (PCHIP evaluation)");
+  };
+}
+function evalTiltEqGridDb(f0, sl, fs) {
+  const out = new Float64Array(GRID_SIZE);
+  if (Math.abs(sl) <= 1e-6) return out;
+  const pivot = Math.max(1.0, Number(f0) || 1000.0);
+  const shelfFreqs = [28, 79, 224, 632, 1789, 5060, 14310];
+  const shelfGainDb = Math.max(-24, Math.min(24, 1.5 * sl));
+  const shelves = shelfFreqs.map((fc) => computeFirstOrderShelfCoeffs(fc, shelfGainDb, fs));
+  let cascade1kDb = 0.0;
+  for (const s of shelves) cascade1kDb += evalFirstOrderIirMagDb(s, 1000.0, fs);
+  const target1kDb = sl * Math.log2(1000.0 / pivot);
+  const trimDb = Math.max(-36, Math.min(36, target1kDb - cascade1kDb));
+  const coeffFlat = new Float64Array(shelves.length * 3);
+  shelves.forEach((s, i) => { coeffFlat[i * 3] = s.b0; coeffFlat[i * 3 + 1] = s.b1; coeffFlat[i * 3 + 2] = s.a1; });
+  if (evalTiltGridDbWasm(coeffFlat, trimDb, freqGrid, fs, out)) return out;
+  throw new Error("ash-core unavailable (tilt grid evaluation)");
+}
+function evalCrossfeedGridDb(lv, dl, lf, fs) {
+  const out = new Float64Array(GRID_SIZE);
+  const xGain = Math.pow(10.0, (lv ?? -7.8) / 20.0);
+  const fc = Math.max(20, Math.min(fs * 0.48, lf ?? 634));
+  const K = Math.tan((Math.PI * fc) / fs);
+  const b0 = K / (1.0 + K);
+  const a1 = (K - 1.0) / (1.0 + K);
+  if (evalCrossfeedGridDbWasm(xGain * xGain, b0, a1, freqGrid, fs, out)) return out;
+  throw new Error("ash-core unavailable (crossfeed grid evaluation)");
+}
+function makeUiYieldTimer(ms = 12) {
+  let nextAt = performance.now() + ms;
+  return () => {
+    const now = performance.now();
+    if (now < nextAt) return false;
+    nextAt = now + ms;
+    return true;
+  };
+}
+
 function convolveF32MainWasm(a, b, outLen) {
   const ex = ashMainCoreState.ex;
   if (!ex || typeof ex.convolve_f32 !== "function") return null;
@@ -177,6 +270,7 @@ function convolveF32MainWasm(a, b, outLen) {
     try { ex.free_bytes(oPtr, oLen * 4); } catch (_) {}
   }
 }
+
 function sosFilterMainWasm(arr, sosSections, zeroPhase) {
   const ex = ashMainCoreState.ex;
   if (!ex || !sosSections || !sosSections.length) return null;
@@ -200,7 +294,13 @@ function sosFilterMainWasm(arr, sosSections, zeroPhase) {
     try { ex.free_bytes(sPtr, sFlat.byteLength); } catch (_) {}
   }
 }
+
 const _ashMainRsTapsCache = new Map();
+function gcdAsh(a, b) {
+  a = Math.abs(a); b = Math.abs(b);
+  while (b !== 0) { const t = a % b; a = b; b = t; }
+  return a || 1;
+}
 function resampleExactMainWasm(arr, srcFs, dstFs) {
   const ex = ashMainCoreState.ex;
   if (!ex || typeof ex.resample_poly !== "function" || srcFs === dstFs) return null;
@@ -213,7 +313,8 @@ function resampleExactMainWasm(arr, srcFs, dstFs) {
   const key = `${up}/${down}`;
   let taps = _ashMainRsTapsCache.get(key);
   if (!taps) {
-    const h = firwinKaiserLowpassAsh(2 * halfLen + 1, 1 / maxRate, 5.0);
+    const h = kaiserLowpassMainWasm(2 * halfLen + 1, 1 / maxRate, 5.0);
+    if (!h) return null;
     for (let i = 0; i < h.length; i++) h[i] *= up;
     taps = Float32Array.from(h);
     _ashMainRsTapsCache.set(key, taps);
@@ -238,6 +339,7 @@ function resampleExactMainWasm(arr, srcFs, dstFs) {
     try { ex.free_bytes(oPtr, oCap * 4); } catch (_) {}
   }
 }
+
 function applyOctaveSmoothingWasm(dbArr, octaves, domain = "power") {
   const ex = ashMainCoreState.ex;
   if (!ex || typeof ex.octave_smoothing !== "function") return null;
@@ -372,6 +474,544 @@ function evalCrossfeedGridDbWasm(xGainSq, b0, a1, freqs, fs, out) {
     out.set(new Float64Array(ex.memory.buffer, oPtr, n));
     return true;
   } catch (_) { return false; }
+}
+// Main-corrections optimizer evaluation (js/main-corrections.js
+// evaluateBands): one WASM call per candidate replaces the per-band eval
+// loop + JS accumulation. Returns {loss, outCount, maxErrIdx,
+// maxErrSigned} or null (JS fallback). bandsFlat: [f, g, q, typeCode]*n
+// with typeCode 0=pk, 1=ls, 2=hs.
+function fitEvalBandsWasm(lockedAvg, bMid, freqWeight, freqsSub, fs, bandsFlat, is1kMask, useAnchor, n1k) {
+  const ex = ashMainCoreState.ex;
+  if (!ex || typeof ex.fit_eval_bands !== "function") return null;
+  try {
+    const n = lockedAvg.length;
+    const stageF64 = (name, arr) => {
+      const ptr = ashScratchSlot(ex, name, Math.max(8, arr.length * 8));
+      new Float64Array(ex.memory.buffer, ptr, arr.length).set(arr);
+      return ptr;
+    };
+    const lPtr = stageF64("fitLocked", lockedAvg);
+    const tPtr = stageF64("fitTarget", bMid);
+    const wPtr = stageF64("fitWeight", freqWeight);
+    const fPtr = ashFreqPtr(ex, freqsSub);
+    const bPtr = stageF64("fitBands", bandsFlat);
+    let mPtr = 0;
+    if (useAnchor) {
+      mPtr = ashScratchSlot(ex, "fitMask", n * 4);
+      new Int32Array(ex.memory.buffer, mPtr, n).set(is1kMask);
+    }
+    const oPtr = ashScratchSlot(ex, "fitOut", 32);
+    const ok = ex.fit_eval_bands(lPtr, tPtr, wPtr, fPtr, fs, n, bPtr, bandsFlat.length / 4, mPtr, useAnchor ? 1 : 0, n1k, oPtr);
+    if (!ok) return null;
+    const out = new Float64Array(ex.memory.buffer, oPtr, 4);
+    return { loss: out[0], outCount: out[1], maxErrIdx: out[2], maxErrSigned: out[3] };
+  } catch (_) { return null; }
+}
+// WAV decode (ash-core wav_info/wav_decode; js/brir-fft-and-parsers.js
+// parseWavBuffer semantics, identical error messages). Throws on any
+// failure (no JS decode fallback — ash-core is mandatory; its module is
+// disk-cached after first load). Returns flat planar f32 channels.
+async function decodeWavMainWasm(arrayBuffer) {
+  const ex = await initAshMainCore();
+  if (!ex || typeof ex.wav_info !== "function" || typeof ex.wav_decode !== "function") {
+    throw new Error("ash-core unavailable for WAV decode");
+  }
+  const bytes = new Uint8Array(arrayBuffer);
+  let inPtr = 0, metaPtr = 0, outPtr = 0, outBytes = 0;
+  const freeAll = () => {
+    try { if (inPtr) ex.free_bytes(inPtr, Math.max(8, bytes.byteLength)); } catch (_) {}
+    try { if (metaPtr) ex.free_bytes(metaPtr, 64); } catch (_) {}
+    try { if (outPtr) ex.free_bytes(outPtr, outBytes); } catch (_) {}
+  };
+  try {
+    inPtr = ex.alloc_bytes(Math.max(8, bytes.byteLength));
+    new Uint8Array(ex.memory.buffer, inPtr, bytes.byteLength).set(bytes);
+    metaPtr = ex.alloc_bytes(64);
+    const rc = ex.wav_info(inPtr, bytes.byteLength, metaPtr);
+    const meta = new Float64Array(ex.memory.buffer, metaPtr, 8);
+    const [sampleRate, numChannels, numFrames, audioFormat, bitsPerSample, dataOffset, frameBytes, bytesPerSample] = meta;
+    if (rc === 1) throw new Error("File is too small to be a valid RIFF WAV.");
+    if (rc === 2) throw new Error("Invalid RIFF/WAVE header.");
+    if (rc === 3) throw new Error("Missing audio data or fmt chunk in WAV file.");
+    if (rc !== 0) throw new Error(`Unsupported WAV encoding: format=${audioFormat}, bits=${bitsPerSample}`);
+    const code = ex.wav_format_code(audioFormat, bitsPerSample);
+    if (code < 0 && numFrames > 0) throw new Error(`Unsupported WAV encoding: format=${audioFormat}, bits=${bitsPerSample}`);
+    outBytes = Math.max(8, numChannels * numFrames * 4);
+    outPtr = ex.alloc_bytes(outBytes);
+    ex.wav_decode(inPtr, bytes.byteLength, outPtr, numFrames, numChannels, dataOffset, frameBytes, bytesPerSample, code);
+    const mem = ex.memory.buffer;
+    const channels = [];
+    for (let c = 0; c < numChannels; c++) {
+      channels.push(Float32Array.from(new Float32Array(mem, outPtr + c * numFrames * 4, numFrames)));
+    }
+    return { sampleRate, numChannels, numFrames, channels };
+  } finally {
+    freeAll();
+  }
+}
+// 4ch WAV encode (ash-core wav_encode_4ch; byte-identical to the former
+// JS encoder). Returns an ArrayBuffer or null when unavailable.
+async function encode4chWavMainWasm(channels, sampleRate, isFloat, clampToUnit) {
+  const ex = await initAshMainCore();
+  if (!ex || typeof ex.wav_encode_4ch !== "function" || !channels || channels.length < 4 || !channels[0]?.length) return null;
+  const frames = channels[0].length;
+  const cap = 44 + frames * (isFloat ? 16 : 12);
+  let inPtr = 0, outPtr = 0;
+  try {
+    inPtr = ex.alloc_bytes(16 * frames);
+    const flat = new Float32Array(ex.memory.buffer, inPtr, 4 * frames);
+    for (let c = 0; c < 4; c++) flat.set(channels[c].subarray(0, frames), c * frames);
+    outPtr = ex.alloc_bytes(cap);
+    const n = ex.wav_encode_4ch(inPtr, frames, sampleRate, isFloat ? 1 : 0, clampToUnit ? 1 : 0, outPtr, cap);
+    if (!(n > 0)) return null;
+    return new Uint8Array(ex.memory.buffer, outPtr, n).slice().buffer;
+  } catch (_) {
+    return null;
+  } finally {
+    try { if (inPtr) ex.free_bytes(inPtr, 16 * frames); } catch (_) {}
+    try { if (outPtr) ex.free_bytes(outPtr, cap); } catch (_) {}
+  }
+}
+// RBJ design (ash-core design_biquad; js/dsp-utilities.js
+// computeBiquadCoeffs semantics incl. clamps/defaults). Returns
+// {b0,b1,b2,a1,a2} or null (JS fallback).
+function designBiquadWasm(typeCode, f0, gainDb, q, fs) {
+  const ex = ashMainCoreState.ex;
+  if (!ex || typeof ex.design_biquad !== "function") return null;
+  try {
+    const oPtr = ashScratchSlot(ex, "rbjOut", 40);
+    if (!ex.design_biquad(typeCode, Number(f0) || 0, Number(gainDb) || 0, Number(q) || 0, fs, oPtr)) return null;
+    const o = new Float64Array(ex.memory.buffer, oPtr, 5);
+    return { b0: o[0], b1: o[1], b2: o[2], a1: o[3], a2: o[4] };
+  } catch (_) { return null; }
+}
+function firstOrderShelfWasm(fc, gainDb, fs) {
+  const ex = ashMainCoreState.ex;
+  if (!ex || typeof ex.first_order_shelf !== "function") return null;
+  try {
+    const oPtr = ashScratchSlot(ex, "shelfOut", 24);
+    if (!ex.first_order_shelf(Number(fc) || 0, Number(gainDb) || 0, fs, oPtr)) return null;
+    const o = new Float64Array(ex.memory.buffer, oPtr, 3);
+    return { b0: o[0], b1: o[1], a1: o[2] };
+  } catch (_) { return null; }
+}
+// PCHIP batch eval over query freqs (ash-core pchip_eval_batch mirrors
+// createLogPchipInterpolator incl. filter/sort/dedup). Null -> JS fallback.
+function evalPchipBatchWasm(points, queries) {
+  const ex = ashMainCoreState.ex;
+  if (!ex || typeof ex.pchip_eval_batch !== "function" || !points || !points.length || !queries?.length) return null;
+  try {
+    const n = points.length;
+    const pf = new Float64Array(n), pdb = new Float64Array(n);
+    for (let i = 0; i < n; i++) { pf[i] = points[i].f; pdb[i] = points[i].db; }
+    const stage = (name, arr) => {
+      const ptr = ashScratchSlot(ex, name, Math.max(8, arr.length * 8));
+      new Float64Array(ex.memory.buffer, ptr, arr.length).set(arr);
+      return ptr;
+    };
+    const fPtr = stage("pchipF", pf), dPtr = stage("pchipDb", pdb), qPtr = stage("pchipQ", queries);
+    const oPtr = ashScratchSlot(ex, "pchipO", Math.max(8, queries.length * 8));
+    if (!ex.pchip_eval_batch(fPtr, dPtr, n, qPtr, queries.length, oPtr)) return null;
+    return Float64Array.from(new Float64Array(ex.memory.buffer, oPtr, queries.length));
+  } catch (_) { return null; }
+}
+// Full coordinate descent in ash-core (fit_optimize; identical candidate
+// order/acceptance to js/main-corrections.js). bandsFlat [f,g,q,typeCode]*n
+// is copied in/out; returns metrics {loss,outCount,maxErrIdx,maxErrSigned}
+// or null (JS fallback).
+function fitOptimizeWasm(lockedAvg, bMid, freqWeight, freqsSub, fs, bandsFlat, is1kMask, useAnchor, n1k, passes) {
+  const ex = ashMainCoreState.ex;
+  if (!ex || typeof ex.fit_optimize !== "function") return null;
+  try {
+    const n = lockedAvg.length;
+    const stageF64 = (name, arr) => {
+      const ptr = ashScratchSlot(ex, name, Math.max(8, arr.length * 8));
+      new Float64Array(ex.memory.buffer, ptr, arr.length).set(arr);
+      return ptr;
+    };
+    const lPtr = stageF64("fitLocked", lockedAvg);
+    const tPtr = stageF64("fitTarget", bMid);
+    const wPtr = stageF64("fitWeight", freqWeight);
+    const fPtr = ashFreqPtr(ex, freqsSub);
+    const bPtr = stageF64("fitBands", bandsFlat);
+    let mPtr = 0;
+    if (useAnchor) {
+      mPtr = ashScratchSlot(ex, "fitMask", n * 4);
+      new Int32Array(ex.memory.buffer, mPtr, n).set(is1kMask);
+    }
+    const oPtr = ashScratchSlot(ex, "fitOut", 32);
+    const ok = ex.fit_optimize(lPtr, tPtr, wPtr, fPtr, fs, n, bPtr, bandsFlat.length / 4, mPtr, useAnchor ? 1 : 0, n1k, passes, oPtr);
+    if (!ok) return null;
+    bandsFlat.set(new Float64Array(ex.memory.buffer, bPtr, bandsFlat.length));
+    const out = new Float64Array(ex.memory.buffer, oPtr, 4);
+    return { loss: out[0], outCount: out[1], maxErrIdx: out[2], maxErrSigned: out[3] };
+  } catch (_) { return null; }
+}
+// ---- app-core (native/app-core, ABI 1): undo hashing, live decisions,
+// MUSHRA bias math, share-link base64url. Loaded lazily/eagerly at boot
+// alongside ash-core; wrappers return null/false when unavailable so
+// callers keep their JS implementations as bootstrap fallbacks.
+const appCoreState = { ex: null, ready: null, failed: false };
+function initAppCore() {
+  if (appCoreState.ex) return Promise.resolve(appCoreState.ex);
+  if (appCoreState.failed) return Promise.resolve(null);
+  if (!appCoreState.ready) {
+    appCoreState.ready = (async () => {
+      try {
+        const qs = ASH_WORKER_SCRIPT_VERSION ? `?v=${ASH_WORKER_SCRIPT_VERSION}` : "";
+        const url = new URL(`vendor/app-core/app-core.wasm${qs}`, document.baseURI).href;
+        const resp = await fetchWasmResponse(url);
+        const bytes = await resp.arrayBuffer();
+        const { instance } = await WebAssembly.instantiate(bytes, {});
+        const ex = instance.exports;
+        if (!ex || typeof ex.abi_version !== "function" || ex.abi_version() !== 1) throw new Error("app-core ABI mismatch (want 1)");
+        ex.init?.();
+        appCoreState.ex = ex;
+        return ex;
+      } catch (err) {
+        appCoreState.failed = true;
+        try { console.warn("app-core unavailable, JS fallbacks:", err); } catch (_) {}
+        return null;
+      }
+    })();
+  }
+  return appCoreState.ready;
+}
+function appCoreEx() {
+  const ex = appCoreState.ex;
+  return ex && typeof ex.hash128 === "function" ? ex : null;
+}
+function appHash128(str) {
+  const ex = appCoreEx();
+  if (!ex) return null;
+  try {
+    const data = new TextEncoder().encode(str);
+    const inPtr = ex.alloc_bytes(Math.max(8, data.byteLength));
+    const outPtr = ex.alloc_bytes(24);
+    try {
+      new Uint8Array(ex.memory.buffer, inPtr, data.byteLength).set(data);
+      if (!ex.hash128(inPtr, data.byteLength, outPtr)) return null;
+      const o = new BigUint64Array(ex.memory.buffer, outPtr, 3);
+      return `${o[0].toString(36)}.${o[1].toString(36)}.${o[2].toString(36)}`;
+    } finally {
+      try { ex.free_bytes(inPtr, Math.max(8, data.byteLength)); } catch (_) {}
+      try { ex.free_bytes(outPtr, 24); } catch (_) {}
+    }
+  } catch (_) { return null; }
+}
+function appShelfBias(f, fc, gainDb, isHigh) {
+  const ex = appCoreEx();
+  return ex ? ex.shelf_bias(f, fc, gainDb, isHigh ? 1 : 0) : null;
+}
+function appBellBias(f, f0, gainDb, q) {
+  const ex = appCoreEx();
+  return ex ? ex.bell_bias(f, f0, gainDb, q) : null;
+}
+function appShouldAutoSuspend(ctxRunning, prefOn, liveActive, paused, idleMs) {
+  const ex = appCoreEx();
+  if (!ex || typeof ex.should_auto_suspend !== "function") return null;
+  return ex.should_auto_suspend(ctxRunning ? 1 : 0, prefOn ? 1 : 0, liveActive ? 1 : 0, paused ? 1 : 0, idleMs) !== 0;
+}
+function appWedgeDecide(gateOpen, stateCode, hasLast, advanced, wallDeltaMs, outTsDelta, stuckCount, recoveryBusy, sinceRecoveryMs) {
+  const ex = appCoreEx();
+  if (!ex || typeof ex.wedge_decide !== "function") return null;
+  return ex.wedge_decide(gateOpen ? 1 : 0, stateCode, hasLast ? 1 : 0, advanced, wallDeltaMs, outTsDelta, stuckCount, recoveryBusy ? 1 : 0, sinceRecoveryMs);
+}
+function appB64urlEncode(bytes) {
+  const ex = appCoreEx();
+  if (!ex || typeof ex.b64url_encode !== "function") return null;
+  try {
+    const inPtr = ex.alloc_bytes(Math.max(8, bytes.byteLength));
+    const cap = Math.ceil(bytes.byteLength / 3) * 4 + 4;
+    const outPtr = ex.alloc_bytes(cap);
+    try {
+      new Uint8Array(ex.memory.buffer, inPtr, bytes.byteLength).set(bytes);
+      const n = ex.b64url_encode(inPtr, bytes.byteLength, outPtr, cap);
+      if (!(n >= 0)) return null;
+      return new TextDecoder().decode(new Uint8Array(ex.memory.buffer, outPtr, n).slice());
+    } finally {
+      try { ex.free_bytes(inPtr, Math.max(8, bytes.byteLength)); } catch (_) {}
+      try { ex.free_bytes(outPtr, cap); } catch (_) {}
+    }
+  } catch (_) { return null; }
+}
+function appB64urlDecode(str) {
+  const ex = appCoreEx();
+  if (!ex || typeof ex.b64url_decode !== "function") return null;
+  try {
+    const data = new TextEncoder().encode(str);
+    const inPtr = ex.alloc_bytes(Math.max(8, data.byteLength));
+    const cap = Math.ceil(data.byteLength * 3 / 4) + 4;
+    const outPtr = ex.alloc_bytes(cap);
+    try {
+      new Uint8Array(ex.memory.buffer, inPtr, data.byteLength).set(data);
+      const n = ex.b64url_decode(inPtr, data.byteLength, outPtr, cap);
+      if (!(n >= 0)) return null;
+      return new Uint8Array(ex.memory.buffer, outPtr, n).slice();
+    } finally {
+      try { ex.free_bytes(inPtr, Math.max(8, data.byteLength)); } catch (_) {}
+      try { ex.free_bytes(outPtr, cap); } catch (_) {}
+    }
+  } catch (_) { return null; }
+}
+function evalFirstOrderDbWasm(b0, b1, a1, f, fs) {
+  const ex = ashMainCoreState.ex;
+  if (!ex || typeof ex.eval_first_order_db !== "function") return null;
+  try { return ex.eval_first_order_db(b0, b1, a1, f, fs); } catch (_) { return null; }
+}
+function evalBiquadComplexWasm(c, freqs, fs, outRe, outIm, outMagSq) {
+  const ex = ashMainCoreState.ex;
+  if (!ex || typeof ex.eval_biquad_complex_freqs !== "function") return false;
+  try {
+    const n = freqs.length;
+    const fPtr = ashFreqPtr(ex, freqs);
+    const cPtr = ashScratchSlot(ex, "cxCoeff", 40);
+    const rePtr = ashScratchSlot(ex, "cxRe", n * 8);
+    const imPtr = ashScratchSlot(ex, "cxIm", n * 8);
+    const msPtr = ashScratchSlot(ex, "cxMs", n * 8);
+    new Float64Array(ex.memory.buffer, cPtr, 5).set([c.b0, c.b1, c.b2, c.a1, c.a2]);
+    if (!ex.eval_biquad_complex_freqs(cPtr, fPtr, fs, n, rePtr, imPtr, msPtr)) return false;
+    outRe.set(new Float64Array(ex.memory.buffer, rePtr, n));
+    outIm.set(new Float64Array(ex.memory.buffer, imPtr, n));
+    outMagSq.set(new Float64Array(ex.memory.buffer, msPtr, n));
+    return true;
+  } catch (_) { return false; }
+}
+const RBJ_TYPE_CODE_MAP = {
+  pk: 0, peaking: 0, ls: 1, lowshelf: 1, lsc: 1, hs: 2, highshelf: 2, hsc: 2,
+  lp: 3, lowpass: 3, hp: 4, highpass: 4, bp: 5, bandpass: 5,
+  no: 6, notch: 6, ap: 7, allpass: 7
+};
+function fitRefitWasm(curvesFlat, targetDb, bandsFlat, indices, passes, fs, cosW, sinW, cos2W, sin2W) {
+  const ex = ashMainCoreState.ex;
+  if (!ex || typeof ex.fit_refit !== "function") return null;
+  try {
+    const nPts = targetDb.length;
+    const nBands = bandsFlat.length / 4;
+    const stage = (name, arr, Type = Float64Array) => {
+      const ptr = ashScratchSlot(ex, name, Math.max(8, arr.length * Type.BYTES_PER_ELEMENT));
+      new Type(ex.memory.buffer, ptr, arr.length).set(arr);
+      return ptr;
+    };
+    const curvesPtr = stage("refitCurves", curvesFlat);
+    const targetPtr = stage("refitTarget", targetDb);
+    const bandsPtr = stage("refitBands", bandsFlat);
+    const cosPtr = stage("refitCos", cosW), sinPtr = stage("refitSin", sinW);
+    const cos2Ptr = stage("refitCos2", cos2W), sin2Ptr = stage("refitSin2", sin2W);
+    let idxPtr = 0;
+    if (indices && indices.length) idxPtr = stage("refitIdx", new Int32Array(indices), Int32Array);
+    const oPtr = ashScratchSlot(ex, "refitOut", 16);
+    const ok = ex.fit_refit(curvesPtr, targetPtr, bandsPtr, nBands, nPts, idxPtr, indices ? indices.length : 0, passes, fs, cosPtr, sinPtr, cos2Ptr, sin2Ptr, oPtr);
+    if (!ok) return null;
+    curvesFlat.set(new Float64Array(ex.memory.buffer, curvesPtr, curvesFlat.length));
+    bandsFlat.set(new Float64Array(ex.memory.buffer, bandsPtr, bandsFlat.length));
+    const o = new Float64Array(ex.memory.buffer, oPtr, 2);
+    return { rmse: o[0], maxAbs: o[1] };
+  } catch (_) { return null; }
+}
+// Synthesis tail kernels (ash-core df_average/df_invert/crop_abs_normalize/
+// scale_f64_inplace/scale_to_f32/fade_delay_inplace; js/ash-synthesis.js
+// loops). Alloc/free per call (one-shot generation sizes); null -> throw
+// at call sites (fail-closed, boot gate awaits the core).
+function dfAverageWasm(resultsArrays, half) {
+  const ex = ashMainCoreState.ex;
+  if (!ex || typeof ex.df_average !== "function" || !resultsArrays?.length) return null;
+  let rPtr = 0, oPtr = 0;
+  try {
+    const total = resultsArrays.length * half;
+    rPtr = ex.alloc_bytes(total * 8);
+    const flat = new Float64Array(ex.memory.buffer, rPtr, total);
+    resultsArrays.forEach((r, i) => flat.set(r.subarray(0, half), i * half));
+    oPtr = ex.alloc_bytes(half * 8);
+    const used = ex.df_average(rPtr, resultsArrays.length, half, oPtr);
+    const avgMagDf = Float64Array.from(new Float64Array(ex.memory.buffer, oPtr, half));
+    return { avgMagDf, used };
+  } catch (_) { return null; }
+  finally {
+    try { if (rPtr) ex.free_bytes(rPtr, resultsArrays.length * half * 8); } catch (_) {}
+    try { if (oPtr) ex.free_bytes(oPtr, half * 8); } catch (_) {}
+  }
+}
+function dfInvertWasm(smDf, ctfAdj, retainDb, calibFactorUp) {
+  const ex = ashMainCoreState.ex;
+  if (!ex || typeof ex.df_invert !== "function") return null;
+  const half = smDf.length;
+  let sPtr = 0, aPtr = 0, rPtr = 0, oPtr = 0;
+  try {
+    const stage = (arr) => {
+      const p = ex.alloc_bytes(Math.max(8, arr.length * 8));
+      new Float64Array(ex.memory.buffer, p, arr.length).set(arr);
+      return p;
+    };
+    sPtr = stage(smDf);
+    if (ctfAdj) aPtr = stage(ctfAdj.subarray(0, half));
+    if (retainDb) rPtr = stage(retainDb.subarray(0, half));
+    oPtr = ex.alloc_bytes(half * 8);
+    if (!ex.df_invert(sPtr, aPtr, rPtr, half, calibFactorUp, oPtr)) return null;
+    return Float64Array.from(new Float64Array(ex.memory.buffer, oPtr, half));
+  } catch (_) { return null; }
+  finally {
+    try { if (sPtr) ex.free_bytes(sPtr, Math.max(8, half * 8)); } catch (_) {}
+    try { if (aPtr) ex.free_bytes(aPtr, Math.max(8, half * 8)); } catch (_) {}
+    try { if (rPtr) ex.free_bytes(rPtr, Math.max(8, half * 8)); } catch (_) {}
+    try { if (oPtr) ex.free_bytes(oPtr, half * 8); } catch (_) {}
+  }
+}
+function cropAbsNormalizeWasm(sig) {
+  const ex = ashMainCoreState.ex;
+  if (!ex || typeof ex.crop_abs_normalize !== "function") return null;
+  let sPtr = 0, oPtr = 0, pPtr = 0;
+  try {
+    sPtr = ex.alloc_bytes(Math.max(8, sig.length * 8));
+    new Float64Array(ex.memory.buffer, sPtr, sig.length).set(sig);
+    oPtr = ex.alloc_bytes(Math.max(8, sig.length * 8));
+    pPtr = ex.alloc_bytes(8);
+    if (!ex.crop_abs_normalize(sPtr, sig.length, oPtr, pPtr)) return null;
+    return {
+      abs: Float64Array.from(new Float64Array(ex.memory.buffer, oPtr, sig.length)),
+      peak: new Float64Array(ex.memory.buffer, pPtr, 1)[0],
+    };
+  } catch (_) { return null; }
+  finally {
+    try { if (sPtr) ex.free_bytes(sPtr, Math.max(8, sig.length * 8)); } catch (_) {}
+    try { if (oPtr) ex.free_bytes(oPtr, Math.max(8, sig.length * 8)); } catch (_) {}
+    try { if (pPtr) ex.free_bytes(pPtr, 8); } catch (_) {}
+  }
+}
+function scaleF64InplaceWasm(arr, scale) {
+  const ex = ashMainCoreState.ex;
+  if (!ex || typeof ex.scale_f64_inplace !== "function") return false;
+  let p = 0;
+  try {
+    p = ex.alloc_bytes(Math.max(8, arr.length * 8));
+    new Float64Array(ex.memory.buffer, p, arr.length).set(arr);
+    if (!ex.scale_f64_inplace(p, arr.length, scale)) return false;
+    arr.set(new Float64Array(ex.memory.buffer, p, arr.length));
+    return true;
+  } catch (_) { return false; }
+  finally { try { if (p) ex.free_bytes(p, Math.max(8, arr.length * 8)); } catch (_) {} }
+}
+function divF64InplaceWasm(arr, divisor) {
+  const ex = ashMainCoreState.ex;
+  if (!ex || typeof ex.div_f64_inplace !== "function") return false;
+  let p = 0;
+  try {
+    p = ex.alloc_bytes(Math.max(8, arr.length * 8));
+    new Float64Array(ex.memory.buffer, p, arr.length).set(arr);
+    if (!ex.div_f64_inplace(p, arr.length, divisor)) return false;
+    arr.set(new Float64Array(ex.memory.buffer, p, arr.length));
+    return true;
+  } catch (_) { return false; }
+  finally { try { if (p) ex.free_bytes(p, Math.max(8, arr.length * 8)); } catch (_) {} }
+}
+function scaleToF32Wasm(src, scale) {
+  const ex = ashMainCoreState.ex;
+  if (!ex || typeof ex.scale_to_f32 !== "function") return null;
+  let sPtr = 0, oPtr = 0;
+  try {
+    sPtr = ex.alloc_bytes(Math.max(8, src.length * 8));
+    new Float64Array(ex.memory.buffer, sPtr, src.length).set(src);
+    oPtr = ex.alloc_bytes(Math.max(8, src.length * 4));
+    if (!ex.scale_to_f32(sPtr, src.length, scale, oPtr)) return null;
+    return Float32Array.from(new Float32Array(ex.memory.buffer, oPtr, src.length));
+  } catch (_) { return null; }
+  finally {
+    try { if (sPtr) ex.free_bytes(sPtr, Math.max(8, src.length * 8)); } catch (_) {}
+    try { if (oPtr) ex.free_bytes(oPtr, Math.max(8, src.length * 4)); } catch (_) {}
+  }
+}
+function fadeDelayWasm(ch, fadeWin, delay) {
+  const ex = ashMainCoreState.ex;
+  if (!ex || typeof ex.fade_delay_inplace !== "function") return false;
+  let cPtr = 0, fPtr = 0;
+  try {
+    cPtr = ex.alloc_bytes(Math.max(8, ch.length * 4));
+    new Float32Array(ex.memory.buffer, cPtr, ch.length).set(ch);
+    fPtr = ex.alloc_bytes(Math.max(8, fadeWin.length * 8));
+    new Float64Array(ex.memory.buffer, fPtr, fadeWin.length).set(fadeWin);
+    if (!ex.fade_delay_inplace(cPtr, ch.length, fPtr, fadeWin.length, delay)) return false;
+    ch.set(new Float32Array(ex.memory.buffer, cPtr, ch.length));
+    return true;
+  } catch (_) { return false; }
+  finally {
+    try { if (cPtr) ex.free_bytes(cPtr, Math.max(8, ch.length * 4)); } catch (_) {}
+    try { if (fPtr) ex.free_bytes(fPtr, Math.max(8, fadeWin.length * 8)); } catch (_) {}
+  }
+}
+// Kaiser lowpass design on the main instance (ash-core kaiser_lowpass;
+// same shim as js/ash-worker.js firwinKaiserLowpassAsh).
+function kaiserLowpassMainWasm(numTaps, cutoff, beta) {
+  const ex = ashMainCoreState.ex;
+  if (!ex || typeof ex.kaiser_lowpass !== "function") return null;
+  let ptr = 0;
+  try {
+    ptr = ex.alloc_bytes(numTaps * 8);
+    if (!ex.kaiser_lowpass(numTaps, cutoff, beta, ptr)) return null;
+    return Float64Array.from(new Float64Array(ex.memory.buffer, ptr, numTaps));
+  } catch (_) { return null; }
+  finally { try { if (ptr) ex.free_bytes(ptr, numTaps * 8); } catch (_) {} }
+}
+// Butterworth SOS design on the main instance (ash-core butterworth_sos).
+function designButterworthMainWasm(cutoff, fs, order, isHigh) {
+  const ex = ashMainCoreState.ex;
+  if (!ex || typeof ex.butterworth_sos !== "function") return null;
+  const maxSec = Math.ceil(Math.max(1, Math.round(order)) / 2) + 1;
+  const bytes = maxSec * 5 * 8;
+  let ptr = 0;
+  try {
+    ptr = ex.alloc_bytes(bytes);
+    const n = ex.butterworth_sos(cutoff, fs, order, isHigh ? 1 : 0, ptr);
+    if (!(n > 0)) return null;
+    const flat = new Float64Array(ex.memory.buffer, ptr, n * 5);
+    const out = [];
+    for (let i = 0; i < n; i++) out.push({ b0: flat[i * 5], b1: flat[i * 5 + 1], b2: flat[i * 5 + 2], a1: flat[i * 5 + 3], a2: flat[i * 5 + 4] });
+    return out;
+  } catch (_) { return null; }
+  finally { try { if (ptr) ex.free_bytes(ptr, bytes); } catch (_) {} }
+}
+// NPY decode on the main instance (ash-core npy_info/npy_decode; replaces
+// js/ash-toolset.js parseNpyArrayBuffer). Async (awaits the core), same
+// {descr, shape, values} contract and error messages.
+async function parseNpyMainWasm(arrayBuffer) {
+  const ex = await initAshMainCore();
+  if (!ex || typeof ex.npy_info !== "function" || typeof ex.npy_decode !== "function") {
+    throw new Error("ash-core unavailable for NPY decode");
+  }
+  const bytes = new Uint8Array(arrayBuffer);
+  let inPtr = 0, metaPtr = 0, descrPtr = 0, outPtr = 0, outBytes = 0;
+  try {
+    inPtr = ex.alloc_bytes(Math.max(16, bytes.byteLength));
+    new Uint8Array(ex.memory.buffer, inPtr, bytes.byteLength).set(bytes);
+    metaPtr = ex.alloc_bytes(16 * 8);
+    descrPtr = ex.alloc_bytes(32);
+    const rc = ex.npy_info(inPtr, bytes.byteLength, metaPtr, descrPtr, 32);
+    const meta = new Float64Array(ex.memory.buffer, metaPtr, 16);
+    const descrLen = Math.min(32, meta[5] | 0);
+    const descr = new TextDecoder("latin1").decode(new Uint8Array(ex.memory.buffer, descrPtr, descrLen));
+    if (rc === 1) throw new Error("Invalid NPY file header.");
+    if (rc === 2) throw new Error("Unsupported NPY header format.");
+    if (rc === 4) throw new Error("Invalid NPY data length.");
+    const [, dataOffset, dtypeCode, nElems, nDims] = meta;
+    if (rc !== 0) throw new Error(`Unsupported NPY dtype: ${descr}`);
+    const shape = Array.from({ length: nDims | 0 }, (_, i) => meta[6 + i]);
+    outBytes = Math.max(8, nElems * (dtypeCode === 1 ? 8 : 4));
+    outPtr = ex.alloc_bytes(outBytes);
+    if (!ex.npy_decode(inPtr, bytes.byteLength, dataOffset, dtypeCode === 1 ? 8 : 4, outPtr, nElems)) {
+      throw new Error("Invalid NPY data length.");
+    }
+    const values = dtypeCode === 1
+      ? Float64Array.from(new Float64Array(ex.memory.buffer, outPtr, nElems))
+      : Float32Array.from(new Float32Array(ex.memory.buffer, outPtr, nElems));
+    return { descr, shape, values };
+  } finally {
+    try { if (inPtr) ex.free_bytes(inPtr, Math.max(16, bytes.byteLength)); } catch (_) {}
+    try { if (metaPtr) ex.free_bytes(metaPtr, 128); } catch (_) {}
+    try { if (descrPtr) ex.free_bytes(descrPtr, 32); } catch (_) {}
+    try { if (outPtr) ex.free_bytes(outPtr, outBytes); } catch (_) {}
+  }
+}
+async function parseNpyArrayBuffer(arrayBuffer) {
+  return parseNpyMainWasm(arrayBuffer);
 }
 function prepareIrMainWasm(mappedChs, fs, irParams) {
   const ex = ashMainCoreState.ex;

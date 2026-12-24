@@ -58,42 +58,19 @@
     const INV_LN10 = 1.0 / Math.LN10;
     const fastLog10 = (x) => Math.log(x) * INV_LN10;
 
-    // Accumulate one biquad's magnitude-dB curve into target grid arrays.
-    // WASM (ash-core eval_biquad_grid_db) when the main instance is ready,
-    // JS kernel otherwise (bootstrap contract, as octave smoothing above).
+    // Accumulate one biquad's magnitude-dB curve into target grid arrays
+    // (ash-core eval_biquad_grid_db; boot gate awaits the core, so the JS
+    // kernel was deleted — a miss here is a hard load failure).
     function accumulateBiquadDbGrid(c, cosW, sinW, cos2W, sin2W, targets) {
-      let pending = targets;
-      if (typeof evalBiquadGridDbWasm === "function") {
-        pending = [];
-        let failed = false;
-        for (const t of targets) {
-          if (!failed && evalBiquadGridDbWasm(c, cosW, sinW, cos2W, sin2W, t, true)) continue;
-          failed = true;
-          pending.push(t);
-        }
-        if (!pending.length) return;
-      }
-      for (let i = 0; i < cosW.length; i++) {
-        const db = 10.0 * fastLog10(Math.max(1e-30, evalBiquadMagSq(c, cosW[i], sinW[i], cos2W[i], sin2W[i])));
-        for (const t of pending) t[i] += db;
+      for (const t of targets) {
+        if (typeof evalBiquadGridDbWasm === "function" && evalBiquadGridDbWasm(c, cosW, sinW, cos2W, sin2W, t, true)) continue;
+        throw new Error("ash-core unavailable (biquad grid evaluation)");
       }
     }
     function accumulateBiquadDbGridFreqs(c, freqs, fs, targets) {
-      let pending = targets;
-      if (typeof evalBiquadGridDbFreqsWasm === "function") {
-        pending = [];
-        let failed = false;
-        for (const t of targets) {
-          if (!failed && evalBiquadGridDbFreqsWasm(c, freqs, fs, t, true)) continue;
-          failed = true;
-          pending.push(t);
-        }
-        if (!pending.length) return;
-      }
-      for (let i = 0; i < freqs.length; i++) {
-        const w = (2.0 * Math.PI * freqs[i]) / fs;
-        const db = 10.0 * fastLog10(Math.max(1e-30, evalBiquadMagSq(c, Math.cos(w), Math.sin(w), Math.cos(2 * w), Math.sin(2 * w))));
-        for (const t of pending) t[i] += db;
+      for (const t of targets) {
+        if (typeof evalBiquadGridDbFreqsWasm === "function" && evalBiquadGridDbFreqsWasm(c, freqs, fs, t, true)) continue;
+        throw new Error("ash-core unavailable (biquad grid evaluation)");
       }
     }
 
@@ -137,14 +114,20 @@
       // 1. Evaluate & Cache Compensated headphone base curves + base smoothing
       const baseKey = `${state.iemLoaded ? state.iemLabel : "UNITY"}|${state.iemPointsL.length}|${state.iemPointsR.length}|${state.smoothOctaves.toFixed(5)}|${state.smoothDomain}`;
       if (calcCache.baseKey !== baseKey) {
-        const evalIemL = createLogPchipInterpolator(state.iemPointsL);
-        const evalIemR = createLogPchipInterpolator(state.iemPointsR);
-        const rawIemL = new Float64Array(GRID_SIZE);
-        const rawIemR = new Float64Array(GRID_SIZE);
-        for (let i = 0; i < GRID_SIZE; i++) {
-          rawIemL[i] = evalIemL(freqGrid[i]);
-          rawIemR[i] = evalIemR(freqGrid[i]);
-        }
+        const rawIemL = (typeof evalPchipBatchWasm === "function" && evalPchipBatchWasm(state.iemPointsL, freqGrid))
+          || (() => {
+            const ev = createLogPchipInterpolator(state.iemPointsL);
+            const a = new Float64Array(GRID_SIZE);
+            for (let i = 0; i < GRID_SIZE; i++) a[i] = ev(freqGrid[i]);
+            return a;
+          })();
+        const rawIemR = (typeof evalPchipBatchWasm === "function" && evalPchipBatchWasm(state.iemPointsR, freqGrid))
+          || (() => {
+            const ev = createLogPchipInterpolator(state.iemPointsR);
+            const a = new Float64Array(GRID_SIZE);
+            for (let i = 0; i < GRID_SIZE; i++) a[i] = ev(freqGrid[i]);
+            return a;
+          })();
         const smoothRawBaseL = applyOctaveSmoothing(rawIemL, state.smoothOctaves, state.smoothDomain);
         const smoothRawBaseR = applyOctaveSmoothing(rawIemR, state.smoothOctaves, state.smoothDomain);
 
@@ -551,11 +534,14 @@
       // 8. Cache Active Single-Line Speaker Target onto freqGrid & Compute Target RMSE / Adherence
       const activeTargetId = state.speakerTargetId || "olive_all";
       if (calcCache.targetId !== activeTargetId || !calcCache.targetCurve) {
-        const evalTgt = getActiveSpeakerTargetEvaluator();
-        calcCache.targetCurve = new Float64Array(GRID_SIZE);
-        for (let i = 0; i < GRID_SIZE; i++) {
-          calcCache.targetCurve[i] = evalTgt(freqGrid[i]);
-        }
+        const tgtSpec = SPEAKER_TARGETS[activeTargetId] || SPEAKER_TARGETS.olive_all;
+        calcCache.targetCurve = (!tgtSpec.evalAt && typeof evalPchipBatchWasm === "function" && evalPchipBatchWasm(tgtSpec.points, freqGrid))
+          || (() => {
+            const evalTgt = getActiveSpeakerTargetEvaluator();
+            const a = new Float64Array(GRID_SIZE);
+            for (let i = 0; i < GRID_SIZE; i++) a[i] = evalTgt(freqGrid[i]);
+            return a;
+          })();
         calcCache.targetId = activeTargetId;
       }
 

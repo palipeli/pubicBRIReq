@@ -46,6 +46,71 @@
   `recalculateAll` empty-preset timing is canvas-bound (~0.55 ms both paths
   headless); biquad-kernel benefit needs a loaded preset to measure.
 
+- **Done — 2026-12-24 mega-round (near-total port):**
+  - ash-core kernels: full RBJ design (`design_biquad`, all types),
+    `first_order_shelf`/`eval_first_order_db`, `eval_biquad_complex_freqs`,
+    `pchip_eval_batch`, `fit_optimize` (whole descent), `fit_refit`
+    (cached-curve descent), synthesis tail (`df_average`, `df_invert`,
+    `crop_abs_normalize`, `scale_f64_inplace`, `div_f64_inplace`,
+    `scale_to_f32`, `fade_delay_inplace`), `npy_info`/`npy_decode`.
+    Oracles in `tests/ash-core.mjs` (~1e-15; descent bands bit-identical).
+  - **Separate `app-core` binary** (`native/app-core`, ABI 1, `base64`
+    crate + std SipHash): `hash128` (undo poll), `shelf_bias`/`bell_bias`,
+    `should_auto_suspend` (default-on), `wedge_decide` (live recovery
+    classification; JS keeps state/timers/calls), `b64url_encode/decode`.
+    Gate: `tests/app-core.mjs` (46,080-case wedge truth table etc.).
+  - **briq program compiler in Rust** (`compile_program`, serde_json +
+    `float_roundtrip` for correctly-rounded f64): byte-identical vs the
+    former JS compiler (`tests/briq-compiler.mjs`, golden + synthetic,
+    scalar+SIMD). `js/briq-program.js` deleted; `tests/briq.mjs` compiles
+    via the core. briq binary +~39 KB (serde_json) vs −8 KB JS.
+  - upmix71 `routing`/`speaker_gain_lin` exports (144-config oracle,
+    bit-exact; `tests/upmix71-routing.mjs`).
+  - JS deletions: `js/dsp-utilities.js` (delegates moved to pool file),
+    `js/briq-program.js`, toolset JS kernels (resample/SOS/Kaiser/convolve
+    plans/NPY parse — main thread now mandatory-WASM like workers).
+    32 → 30 JS files. Boot gate: `load` handler + undo restore await
+    ash-core/app-core before first `recalculateAll`.
+  - Deferred (documented): B5 full `analyze_chain` port (recalc is
+    ~1 ms/edit after per-band WASM delegation; marshaling risk vs the
+    bit-identical mirror gate outweighs gain), deletion of remaining
+    sync bootstrap fallbacks in `brir-fft-and-parsers.js` (radix-2/spectra/
+    IR-prep JS serves sync callers; boot gate covers practice), Phase E
+    OffscreenCanvas worker (optional, on evidence only).
+- **Done — WAV codec in ash-core (2026-12-24):** `wav_info`/`wav_decode`/
+  `wav_encode_4ch`/`wav_format_code` replace the JS per-sample WAV parse
+  (`js/brir-fft-and-parsers.js`, now an async wrapper + 4ch mapping) and
+  both JS encoders (`js/ash-synthesis.js`, `js/preset-library.js`), with
+  byte-identical encode output (incl. PCM24 ToInt32 wrap) and identical
+  error messages. Gate: `tests/ash-wav.mjs` (synthetic formats u8/i16/i24/
+  i32/f32/f64/extensible/junk/truncated/unsupported + real AS-043 BRIR,
+  scalar+SIMD); parse 11x, encode 3x at reference size. `parseWavBuffer`
+  and encoders are now async (all call sites were already async flows);
+  no JS decode fallback (ash-core mandatory, disk-cached).
+- **Done — 2026-12-24 round (idle/live focus):** briq convolver + PEQ/tilt
+  biquad silence fast paths (silent 5 s render 59.6→~19 ms full, 26.2→10 ms
+  IR-only; signal renders unchanged; `silence_gap_preserves_response` unit
+  tests both engines, golden suites at -127 dB). upmix71 prep exports
+  (`collapsed_render`, `blend_neighbor_pair`, `calib_trims`,
+  `prep_direct_attenuation`, `prep_tail_decorrelate`, `prep_symmetrize`,
+  `alloc_bytes` pair — additive ABI 5): in-page prep 3.4x faster and
+  bit-identical, collapsed 1.5-3.7x; gated by `tests/upmix71-prep.mjs`
+  (all variants, most cases bit-identical). upmix71 convolver silence skip
+  (routed-silence counter minus max delay): silent quantum 59->4.3 us worst
+  case. ash-core `fit_eval_bands` (RBJ design + optimizer evaluation in one
+  call, JS accumulation order preserved): oracle in `tests/ash-core.mjs`
+  (~1e-15), AutoEQ warm run 23->16 ms. MUSHRA: dead `cachedBuffer`
+  retention + gain bake removed (~66 MB/stimulus RAM; audition gain now
+  applied live in both engines — briq path previously dropped the LUFS
+  match gain, fixed via `opts.matchGainDb`). WAV BRIR residency now f32
+  (half RAM, bit-identical through `tests/equivalence.py`). Dead
+  `upmix71ResampleMono` deleted; upmix prep resample uses ash-core
+  `resample_poly`. Undo poll is hash-first (clone only on change).
+  Cache-buster `20261224-1`. Rejected after measuring: briq chain-level
+  quiescence (~0.15 pt), grow-only scratch slots for large pool buffers
+  (pins high-water RAM), main-thread LUFS (worker transient heap beats
+  pinned main-heap arena), browser-SRC IR resampling parity kept.
+
 Date: 2026-12-22. Method: full-codebase audit of `js/` (all page scripts), `index.html`,
 `sw.js`, `native/{ash-core,briq,upmix71}`, `vendor/`, `tests/`, and the two
 `BENCHMARK.md` files. Every claim below cites file:line. Impact numbers are

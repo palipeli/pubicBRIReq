@@ -28,22 +28,14 @@
       return exportObj;
     }
 
-    function brirWavBlobFromState() {
+    async function brirWavBlobFromState() {
       try {
         if (!state.brirLoaded || !state.brirRawChannels) return null;
-        const chs = state.brirRawChannels, frames = chs[0].length, sr = state.sampleRate || 48000;
-        const blockAlign = 16, dataSize = frames * blockAlign;
-        const buf = new ArrayBuffer(44 + dataSize);
-        const dv = new DataView(buf);
-        const ws = (o, s) => { for (let i = 0; i < s.length; i++) dv.setUint8(o + i, s.charCodeAt(i)); };
-        ws(0, "RIFF"); dv.setUint32(4, 36 + dataSize, true); ws(8, "WAVE"); ws(12, "fmt ");
-        dv.setUint32(16, 16, true); dv.setUint16(20, 3, true); dv.setUint16(22, 4, true);
-        dv.setUint32(24, sr, true); dv.setUint32(28, sr * blockAlign, true);
-        dv.setUint16(32, blockAlign, true); dv.setUint16(34, 32, true);
-        ws(36, "data"); dv.setUint32(40, dataSize, true);
-        let ptr = 44;
-        for (let f = 0; f < frames; f++) for (let c = 0; c < 4; c++) { dv.setFloat32(ptr, chs[c][f] || 0, true); ptr += 4; }
-        return new Blob([buf], { type: "audio/wav" });
+        const sr = state.sampleRate || 48000;
+        // Same bytes as the former per-sample JS writer (32f, unclamped,
+        // NaN/±0 -> +0): ash-core wav_encode_4ch.
+        const buf = await encode4chWavBuffer(state.brirRawChannels, sr, "32f", false);
+        return buf ? new Blob([buf], { type: "audio/wav" }) : null;
       } catch (_) { return null; }
     }
 
@@ -128,7 +120,7 @@
         createdAt: Date.now(),
         presetFileName: state.presetFileName || "",
         preset: buildExportPresetObject(),
-        brirBlob: brirWavBlobFromState(),
+        brirBlob: await brirWavBlobFromState(),
         brirName: state.brirLoaded ? (state.brirFileName || "BRIR.wav") : null
       };
       presetLibraryState.entries.push(entry);
@@ -150,6 +142,10 @@
     }
 
     function b64urlEncode(bytes) {
+      if (typeof appB64urlEncode === "function") {
+        const w = appB64urlEncode(bytes);
+        if (w !== null && w !== undefined) return w;
+      }
       let bin = "";
       const chunk = 0x8000;
       for (let i = 0; i < bytes.length; i += chunk) {
@@ -159,6 +155,11 @@
     }
 
     function b64urlDecode(str) {
+      if (typeof appB64urlDecode === "function") {
+        const w = appB64urlDecode(str);
+        if (w) return w;
+        // Invalid input: fall through to atob, which throws as before.
+      }
       const b64 = str.replace(/-/g, "+").replace(/_/g, "/");
       const pad = b64.length % 4 ? "=".repeat(4 - (b64.length % 4)) : "";
       const bin = atob(b64 + pad);

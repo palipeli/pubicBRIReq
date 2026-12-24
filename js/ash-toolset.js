@@ -455,33 +455,6 @@
       });
     }
 
-    function parseNpyArrayBuffer(arrayBuffer) {
-      const bytes = new Uint8Array(arrayBuffer);
-      if (bytes.length < 10 || bytes[0] !== 0x93 || bytes[1] !== 0x4e || bytes[2] !== 0x55 || bytes[3] !== 0x4d || bytes[4] !== 0x50 || bytes[5] !== 0x59) {
-        throw new Error("Invalid NPY file header.");
-      }
-      const major = bytes[6];
-      const dv = new DataView(arrayBuffer);
-      const headerLen = major === 1 ? dv.getUint16(8, true) : dv.getUint32(8, true);
-      const dataOffset = (major === 1 ? 10 : 12) + headerLen;
-      const headerStr = new TextDecoder("latin1").decode(bytes.subarray(major === 1 ? 10 : 12, dataOffset));
-      const descrMatch = headerStr.match(/'descr'\s*:\s*'([^']+)'/);
-      const shapeMatch = headerStr.match(/'shape'\s*:\s*\(([^)]*)\)/);
-      if (!descrMatch || !shapeMatch) throw new Error("Unsupported NPY header format.");
-      const descr = descrMatch[1];
-      const shape = shapeMatch[1].split(",").map((s) => s.trim()).filter(Boolean).map(Number);
-      const dataBuf = arrayBuffer.slice(dataOffset);
-      let values;
-      if (descr === "<f4" || descr === "|f4") {
-        values = new Float32Array(dataBuf);
-      } else if (descr === "<f8" || descr === "|f8") {
-        values = new Float64Array(dataBuf);
-      } else {
-        throw new Error(`Unsupported NPY dtype: ${descr}`);
-      }
-      return { descr, shape, values };
-    }
-
     function npyHrirToSofaData(npy, fileName) {
       // Expected ASH-Toolset HRIR NPY shape: [1, 25, 72, 2, 256] (elev -60..60 step 5, azim 0..355 step 5)
       const s = npy.shape;
@@ -1054,7 +1027,7 @@
               let roomNpy = await ashParsedRoomGet(roomKey);
               if (!roomNpy) {
                 const { buf } = await fetchAshArrayBuffer(encodeURI(url));
-                roomNpy = npyRoomToFourCh(parseNpyArrayBuffer(buf));
+                roomNpy = npyRoomToFourCh(await parseNpyArrayBuffer(buf));
                 ashParsedRoomPut(roomKey, roomNpy);
               }
               ashState.loadedRoomIr = { id: sp.id, name: sp.name, fs: roomNpy.fs, rt60: sp.rt60, channels: roomNpy.fourCh, isAshNpy: true, sectors: roomNpy.sectors || null, ashParsedKey: roomKey };
@@ -1076,7 +1049,7 @@
               return;
             } else if (lowerUrl.endsWith(".wav")) {
               const { buf } = await fetchAshArrayBuffer(encodeURI(url));
-              const wav = parseWavBuffer(buf);
+              const wav = await parseWavBuffer(buf);
               ashState.loadedRoomIr = { id: sp.id, name: sp.name, fs: wav.sampleRate, rt60: sp.rt60, channels: wav.fourCh };
               pill.textContent = `WAV Room (${wav.numFrames} smp)`;
               showToast(`Fetched room WAV: ${sp.name}`, "success");
@@ -1143,7 +1116,7 @@
             viaProxy = fetched.viaProxy;
             fromCache = fetched.fromCache;
             sofa = cand.kind === "npy"
-              ? npyHrirToSofaData(parseNpyArrayBuffer(fetched.buf), listener.name)
+              ? npyHrirToSofaData(await parseNpyArrayBuffer(fetched.buf), listener.name)
               : await parseSofaArrayBuffer(fetched.buf, listener.name);
             if (listener.flipPolarity && sofa.irFlat) {
               for (let i = 0; i < sofa.irFlat.length; i++) sofa.irFlat[i] = -sofa.irFlat[i];
@@ -1214,44 +1187,6 @@
     // Cached-spectrum convolution plan: FFT of the fixed filter `b` is computed
     // once and reused. The per-call arithmetic is identical to convolveFft
     // (same transform, same multiply order), so results are bit-identical.
-    function convolveFftPlan(b, nFft) {
-      const bRe = new Float64Array(nFft);
-      const bIm = new Float64Array(nFft);
-      bRe.set(b.subarray(0, Math.min(b.length, nFft)));
-      computeRadix2FFT(bRe, bIm);
-      return { nFft, bRe, bIm, bLength: b.length, b: Float64Array.from(b) };
-    }
-
-    // Reused per-size FFT scratch for planned convolutions (zeroed before
-    // each call; the returned slice is a copy). Safe: no reentrancy between
-    // fill and use inside this function.
-    const _convolveScratchBySize = new Map();
-    function convolveFftPlanned(a, plan) {
-      const outLen = a.length + plan.bLength - 1;
-      if (plan.nFft < nextPowerOf2(outLen)) plan = convolveFftPlan(plan.b, nextPowerOf2(outLen));
-      const nFft = plan.nFft;
-      let scratch = _convolveScratchBySize.get(nFft);
-      if (!scratch) {
-        scratch = { re: new Float64Array(nFft), im: new Float64Array(nFft) };
-        _convolveScratchBySize.set(nFft, scratch);
-      }
-      const aRe = scratch.re;
-      const aIm = scratch.im;
-      aRe.fill(0);
-      aIm.fill(0);
-      aRe.set(a);
-      computeRadix2FFT(aRe, aIm);
-      const bRe = plan.bRe, bIm = plan.bIm;
-      for (let i = 0; i < nFft; i++) {
-        const re = aRe[i] * bRe[i] - aIm[i] * bIm[i];
-        const im = aRe[i] * bIm[i] + aIm[i] * bRe[i];
-        aRe[i] = re;
-        aIm[i] = im;
-      }
-      computeRadix2IFFT(aRe, aIm);
-      return aRe.slice(0, outLen);
-    }
-
     // =========================================================================
     // 1:1 PORTS OF UPSTREAM ASH-TOOLSET DSP (helper_functions.py /
     // brir_generation.py). These replace earlier invented approximations
@@ -1291,127 +1226,6 @@
 
     // scipy.signal.butter(..., output='sos') equivalent: digital Butterworth
     // SOS sections via bilinear transform of the analog prototype.
-    function designButterworthSosAsh(cutoff, fs, order, bType) {
-      const N = Math.max(1, Math.round(order));
-      const isLp = bType !== "hp";
-      const Wa = 2.0 * fs * Math.tan((Math.PI * cutoff) / fs);
-      const sections = [];
-      const bilinearPole = (pre, pim) => {
-        // z = (2fs + s) / (2fs - s)
-        const nr = 2.0 * fs + pre, ni = pim;
-        const dr = 2.0 * fs - pre, di = -pim;
-        const dd = dr * dr + di * di;
-        return { re: (nr * dr + ni * di) / dd, im: (ni * dr - nr * di) / dd };
-      };
-      const nPairs = Math.floor(N / 2);
-      for (let k = 1; k <= nPairs; k++) {
-        const ang = Math.PI / 2 + ((2 * k - 1) * Math.PI) / (2 * N);
-        const z = bilinearPole(Wa * Math.cos(ang), Wa * Math.sin(ang));
-        // Conjugate pole pair; double zero at z=-1 (LP) / z=+1 (HP).
-        sections.push(isLp
-          ? { b0: 1, b1: 2, b2: 1, a1: -2.0 * z.re, a2: z.re * z.re + z.im * z.im }
-          : { b0: 1, b1: -2, b2: 1, a1: -2.0 * z.re, a2: z.re * z.re + z.im * z.im });
-      }
-      if (N % 2 === 1) {
-        const zr = (2.0 * fs - Wa) / (2.0 * fs + Wa);
-        // Real pole section with a single finite zero (LP z=-1 / HP z=+1).
-        sections.push(isLp
-          ? { b0: 1, b1: 1, b2: 0, a1: -zr, a2: 0 }
-          : { b0: 1, b1: -1, b2: 0, a1: -zr, a2: 0 });
-      }
-      // Normalize: LP gain 1 at DC (z=1), HP gain 1 at Nyquist (z=-1).
-      const z0inv = isLp ? 1.0 : -1.0; // z0^-1 at evaluation point
-      let total = 1.0;
-      for (const s of sections) {
-        const bVal = s.b0 + s.b1 * z0inv + s.b2 * z0inv * z0inv;
-        const aVal = 1.0 + s.a1 * z0inv + s.a2 * z0inv * z0inv;
-        total *= bVal / aVal;
-      }
-      if (total !== 0 && isFinite(total) && sections.length) {
-        const g = 1.0 / total;
-        sections[0].b0 *= g; sections[0].b1 *= g; sections[0].b2 *= g;
-      }
-      return sections;
-    }
-
-    // scipy.signal.sosfilt equivalent (DF2T per section, optional zi state).
-    function sosFilterAsh(arr, sosSections, zis = null) {
-      // Two ping-pong buffers for the whole cascade (per-call allocations,
-      // returned array is caller-owned): identical per-sample arithmetic to
-      // allocating a fresh output per section.
-      let bufA = new Float64Array(arr);
-      if (!sosSections.length) return bufA;
-      let bufB = new Float64Array(arr.length);
-      for (let si = 0; si < sosSections.length; si++) {
-        const s = sosSections[si];
-        const x = bufA;
-        const y = bufB;
-        let z1 = zis ? zis[si].z1 : 0, z2 = zis ? zis[si].z2 : 0;
-        for (let i = 0; i < x.length; i++) {
-          const inS = x[i];
-          const outS = s.b0 * inS + z1;
-          z1 = s.b1 * inS - s.a1 * outS + z2;
-          z2 = s.b2 * inS - s.a2 * outS;
-          y[i] = outS;
-        }
-        bufA = y;
-        bufB = x;
-      }
-      return bufA;
-    }
-
-    // scipy.signal.sosfilt_zi equivalent: per-section steady-state DF2T
-    // state for a constant input x0 (cascade DC gains propagate sectionwise).
-    function sosZiSteadyStateAsh(sosSections, x0) {
-      const zis = [];
-      let u = x0;
-      for (const s of sosSections) {
-        const gSection = (s.b0 + s.b1 + s.b2) / (1.0 + s.a1 + s.a2);
-        const out = u * gSection;
-        zis.push({ z1: out - s.b0 * u, z2: s.b2 * u - s.a2 * out });
-        u = out;
-      }
-      return zis;
-    }
-
-    // scipy.signal.sosfiltfilt equivalent (padtype='even', Gustafsson zi).
-    // The padded-extension buffer is reused per size (every index is written
-    // below before use; sosFilterAsh copies it, so reuse is safe).
-    const _filtfiltScratchBySize = new Map();
-    function sosFiltfiltAsh(arr, sosSections) {
-      const n = arr.length;
-      if (n <= 1 || !sosSections.length) return new Float64Array(arr);
-      const padlen = Math.min(20000, n - 1);
-      const scratchKey = `${n}:${padlen}`;
-      let xp = _filtfiltScratchBySize.get(scratchKey);
-      if (!xp) {
-        xp = new Float64Array(n + 2 * padlen);
-        _filtfiltScratchBySize.set(scratchKey, xp);
-      }
-      xp.set(arr, padlen);
-      // scipy even_ext: plain mirror about the edge samples (no 2*x0 offset):
-      // left = x[padlen], x[padlen-1], ..., x[1]; right = x[n-2], ..., x[n-1-padlen].
-      for (let j = 0; j < padlen; j++) xp[j] = arr[padlen - j];
-      for (let j = 0; j < padlen; j++) xp[padlen + n + j] = arr[n - 2 - j];
-      let y = sosFilterAsh(xp, sosSections, sosZiSteadyStateAsh(sosSections, xp[0]));
-      y.reverse();
-      y = sosFilterAsh(y, sosSections, sosZiSteadyStateAsh(sosSections, y[0]));
-      y.reverse();
-      return y.slice(padlen, padlen + n);
-    }
-
-    // Upstream get_filter_sos + apply_sos_filter dispatch. Zero-phase uses
-    // true sosfiltfilt (order halved first, as upstream get_filter_sos does).
-    function applyButterworthAsh(arr, cutoff, fs, order, bType, zeroPhase) {
-      if (!(cutoff >= 8)) return new Float64Array(arr);
-      if (zeroPhase) {
-        const effOrder = Math.max(1, Math.floor(order / 2));
-        return sosFiltfiltAsh(arr, designButterworthSosAsh(cutoff, fs, effOrder, bType));
-      }
-      return sosFilterAsh(arr, designButterworthSosAsh(cutoff, fs, order, bType));
-    }
-
-    // Upstream get_crop_index_relative().
     function getCropIndexRelativeAsh(absArr, thresholdDb, tailIgnore = 0, headIgnore = 0, minFloorDb = -140.0) {
       const arrayLen = absArr.length;
       if (arrayLen === 0) return 0;
@@ -1623,110 +1437,9 @@
     // drop n_pre_remove = (half_len + n_pre_pad) // down output samples.
     // The FIR is symmetric, so direct polyphase evaluation is identical.
     // =========================================================================
-    function besselI0Ash(x) {
-      let sum = 1, term = 1;
-      const x24 = (x * x) / 4;
-      for (let k = 1; k < 60; k++) {
-        term *= x24 / (k * k);
-        sum += term;
-        if (term < sum * 1e-16) break;
-      }
-      return sum;
-    }
-
-    function kaiserWindowAsh(n, beta) {
-      const out = new Float64Array(n);
-      if (n <= 1) { out.fill(1); return out; }
-      const i0b = besselI0Ash(beta);
-      for (let k = 0; k < n; k++) {
-        const arg = (2 * k) / (n - 1) - 1;
-        out[k] = besselI0Ash(beta * Math.sqrt(Math.max(0, 1 - arg * arg))) / i0b;
-      }
-      return out;
-    }
-
-    function firwinKaiserLowpassAsh(numTaps, cutoff, beta) {
-      const alpha = (numTaps - 1) / 2;
-      const win = kaiserWindowAsh(numTaps, beta);
-      const h = new Float64Array(numTaps);
-      let sum = 0;
-      for (let i = 0; i < numTaps; i++) {
-        const m = i - alpha;
-        const u = cutoff * m;
-        const sinc = Math.abs(u) < 1e-15 ? 1 : Math.sin(Math.PI * u) / (Math.PI * u);
-        h[i] = cutoff * sinc * win[i];
-        sum += h[i];
-      }
-      if (sum !== 0) for (let i = 0; i < numTaps; i++) h[i] /= sum;
-      return h;
-    }
-
-    function gcdAsh(a, b) {
-      a = Math.abs(a); b = Math.abs(b);
-      while (b !== 0) { const t = a % b; a = b; b = t; }
-      return a || 1;
-    }
-
-    // Kaiser prototype FIR depends only on the reduced rate pair; cache the
-    // up-scaled taps (read-only afterwards) instead of redesigning per call.
-    const _resampleFirCache = new Map();
-    function resamplePolyAsh(x, srcFs, dstFs) {
-      if (!x || x.length === 0) return new Float64Array(0);
-      if (srcFs === dstFs) return new Float64Array(x);
-      let up = Math.round(dstFs), down = Math.round(srcFs);
-      const g = gcdAsh(up, down);
-      up = Math.trunc(up / g); down = Math.trunc(down / g);
-      if (up === 1 && down === 1) return new Float64Array(x);
-      const nIn = x.length;
-      const nOut = Math.floor((nIn * up) / down) + ((nIn * up) % down !== 0 ? 1 : 0);
-      const maxRate = Math.max(up, down);
-      const halfLen = 10 * maxRate;
-      const firKey = `${up}/${down}`;
-      let h = _resampleFirCache.get(firKey);
-      if (!h) {
-        h = firwinKaiserLowpassAsh(2 * halfLen + 1, 1 / maxRate, 5.0);
-        for (let i = 0; i < h.length; i++) h[i] *= up;
-        _resampleFirCache.set(firKey, h);
-      }
-      const nPrePad = down - (halfLen % down);
-      const nPreRemove = Math.trunc((halfLen + nPrePad) / down);
-      const hpLen = nPrePad + h.length;
-      const out = new Float64Array(nOut);
-      for (let j = 0; j < nOut; j++) {
-        const t = (nPreRemove + j) * down;
-        let n0 = Math.max(0, Math.floor((t - hpLen) / up) + 1);
-        let n1 = Math.min(nIn - 1, Math.floor(t / up));
-        let acc = 0;
-        for (let n = n0; n <= n1; n++) {
-          const hi = t - n * up;
-          if (hi >= nPrePad) acc += x[n] * h[hi - nPrePad];
-        }
-        out[j] = acc;
-      }
-      return out;
-    }
-
-    // Upstream hf.resample_signal length enforcement: exact target length
-    // round(in_len * dst / src) (Python round, half-even), crop or zero-pad.
-    function resampleSignalExactLenAsh(x, srcFs, dstFs) {
-      const y = resamplePolyAsh(x, srcFs, dstFs);
-      if (srcFs === dstFs) return y;
-      const targetLen = roundHalfEven((x.length * dstFs) / srcFs);
-      if (y.length === targetLen) return y;
-      const out = new Float64Array(targetLen);
-      out.set(y.subarray(0, Math.min(y.length, targetLen)));
-      return out;
-    }
-
-    // =========================================================================
     // Upstream HRIR dataset build (hrir_processing.sofa_workflow_new_dataset +
     // sofa_dataset_transform), spatial_res 0 output grid:
     // elevations -60..60 step 5 (25), azimuths 0..355 step 5 (72), 2 ch, 256 smp @44.1k.
-    // src: {fs, nMeasurements, nReceivers, irLen, irFlat, sourcePositions}
-    // Raw SOFA paths get the DF EQ + LF suppression; ashPreprocessed (ASH repo
-    // NPY) sources already carry both baked in and skip them, as upstream does
-    // for its precompiled datasets.
-    // =========================================================================
     const ASH_GRID_ELEVS = [];
     for (let e = -60; e <= 60; e += 5) ASH_GRID_ELEVS.push(e);
     const ASH_GRID_AZIMS = [];

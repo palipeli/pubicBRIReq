@@ -699,10 +699,6 @@
       const c = computeBiquadCoeffs(rawType, p[`f${bandIdx}`] || 1000, gainVal, p[`q${bandIdx}`] || 1.0, fs);
       const out = new Float64Array(GRID_SIZE);
       if (typeof evalBiquadGridDbFreqsWasm === "function" && evalBiquadGridDbFreqsWasm(c, freqGrid, fs, out, false)) return out;
-      for (let i = 0; i < GRID_SIZE; i++) {
-        const w = (2.0 * Math.PI * freqGrid[i]) / fs;
-        out[i] = 10.0 * Math.log10(Math.max(1e-30, evalBiquadMagSq(c, Math.cos(w), Math.sin(w), Math.cos(2 * w), Math.sin(2 * w))));
-      }
-      return out;
+      throw new Error("ash-core unavailable (band response grid)");
     }
 

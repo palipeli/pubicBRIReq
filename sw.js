@@ -18,7 +18,7 @@
  * Keep APP_ASSET_V in sync with the `?v=` cache-buster on the script tags
  * in index.html; bump both together on every JS/WASM change.
  */
-const APP_ASSET_V = "20261222-6";
+const APP_ASSET_V = "20261224-4";
 const APP_CACHE = `mybrir-app-${APP_ASSET_V}`;
 // "ash-core-v2" is owned by js/ash-worker-pool.js/js/ash-worker.js (fetch-controlled WASM cache) and
 // must survive service-worker updates.
@@ -31,11 +31,11 @@ const KEEP_CACHES = [APP_CACHE, "ash-core-v2"];
 // browser terminates when idle; page heap is unaffected. Per-URL failures
 // are tolerated (allSettled) so one missing asset cannot abort install.
 const PRECACHE_PATHS = [
-  "js/targets-and-state.js", "js/dsp-utilities.js", "js/brir-fft-and-parsers.js",
+  "js/targets-and-state.js", "js/brir-fft-and-parsers.js",
   "js/calculation-engine.js", "js/pipeline-rendering.js", "js/peq-workbench.js",
   "js/graph-rendering.js", "js/ui-wiring.js", "js/main-corrections.js",
   "js/graph-interaction.js", "js/export-handlers.js", "js/audio-engine.js",
-  "js/audio-controls.js", "js/live-routing.js", "js/briq-program.js",
+  "js/audio-controls.js", "js/live-routing.js", ,
   "js/briq-worklet.js",
   "js/mushra-loudness-and-generation.js", "js/mushra-audition.js",
   "js/ash-catalog.js", "js/ash-toolset.js", "js/ash-synthesis.js",
@@ -43,7 +43,8 @@ const PRECACHE_PATHS = [
   "js/undo-redo.js", "js/preset-library.js", "js/intro-screen.js",
   "js/upmix71.js", "js/upmix71-synth.js", "js/ash-worker.js",
   "vendor/ash-core/ash-core.wasm", "vendor/ash-core/ash-core-simd.wasm",
-  "vendor/briq/briq.wasm", "vendor/briq/briq-simd.wasm"
+  "vendor/briq/briq.wasm", "vendor/briq/briq-simd.wasm",
+  "vendor/app-core/app-core.wasm"
 ];
 
 self.addEventListener("install", (event) => {

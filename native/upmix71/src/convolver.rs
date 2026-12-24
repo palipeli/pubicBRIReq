@@ -271,11 +271,27 @@ impl UniformConvolver {
         abs_end: u64,
         delay_frac: &DelayFrac,
         active_spk: &[bool; SPK],
+        delayed_silence: u64,
     ) {
         if self.parts == 0 || abs_end % PART as u64 != 0 {
             return;
         }
         let head = self.block_ctr;
+        // Silence fast path: retained spectra are the last `parts` block
+        // windows (oldest starts at abs_end - (parts + 1) * PART); when the
+        // delayed-signal silent run covers that span every MAC term is
+        // exactly zero. Zero-fill the current slot and advance.
+        if delayed_silence >= (self.parts as u64 + 1) * PART as u64 {
+            let slot = (head % self.parts as u64) as usize;
+            for s in 0..SPK {
+                let dst = (s * self.parts + slot) * BINS;
+                for v in &mut self.x_spec[dst..dst + BINS] {
+                    *v = Complex::new(0.0, 0.0);
+                }
+            }
+            self.block_ctr += 1;
+            return;
+        }
         let mask = hist_ring - 1;
         for s in 0..SPK {
             let slot = (head % self.parts as u64) as usize;
@@ -460,6 +476,21 @@ impl Stage {
         }
         self.counter = 0;
         self.block_index = 0;
+    }
+
+    /// Silence fast path (see LadderConvolver::on_chunk): zero-fill the
+    /// current FDL slot for every input and advance the block counter
+    /// exactly as run() would, minus the transforms.
+    fn skip_run(&mut self) {
+        let slot = (self.block_index % self.depth as u64) as usize;
+        for s in 0..SPK {
+            let dst = (s * self.depth + slot) * self.bins;
+            for v in &mut self.in_spec[dst..dst + self.bins] {
+                *v = Complex::new(0.0, 0.0);
+            }
+        }
+        self.counter = 0;
+        self.block_index += 1;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -704,6 +735,7 @@ impl LadderConvolver {
         abs_end: u64,
         delay_frac: &DelayFrac,
         active_spk: &[bool; SPK],
+        delayed_silence: u64,
     ) {
         let chunk = PART as u64; // frontend feeds in PART-sized chunks
         let LadderConvolver {
@@ -712,7 +744,14 @@ impl LadderConvolver {
         for st in stages.iter_mut() {
             st.counter += chunk as usize;
             if st.counter >= st.block {
-                st.run(hist, hist_ring, abs_end, delay_frac, active_spk, out_ring);
+                // Retained windows cover the last (depth + 1) blocks; once
+                // the delayed silent run covers that span, skip the run.
+                let needed = (st.depth as u64 + 1) * st.block as u64;
+                if delayed_silence >= needed {
+                    st.skip_run();
+                } else {
+                    st.run(hist, hist_ring, abs_end, delay_frac, active_spk, out_ring);
+                }
             }
         }
     }
@@ -771,7 +810,7 @@ mod tests {
         let mut end = 0u64;
         while end < total {
             end += 128;
-            c.on_chunk(&hist, ring, end, &delays, &active);
+            c.on_chunk(&hist, ring, end, &delays, &active, 0);
         }
         let mut out_l = vec![0.0f32; 2048];
         let mut out_r = vec![0.0f32; 2048];
@@ -810,7 +849,7 @@ mod tests {
         let mut end = 0u64;
         while end < total {
             end += 128;
-            c.on_chunk(&hist, ring, end, &delays, &active);
+            c.on_chunk(&hist, ring, end, &delays, &active, 0);
         }
         let mut out_l = vec![0.0f32; 2048];
         let mut out_r = vec![0.0f32; 2048];
@@ -843,7 +882,7 @@ mod tests {
         let mut end = 0u64;
         while end < total {
             end += 128;
-            c.on_chunk(&hist, ring, end, &delays, &active);
+            c.on_chunk(&hist, ring, end, &delays, &active, 0);
         }
         let mut out_l = vec![0.0f32; 2048];
         let mut out_r = vec![0.0f32; 2048];
@@ -858,6 +897,65 @@ mod tests {
             .map(|(_, v)| v.abs())
             .fold(0.0f32, f32::max);
         assert!(leak < 1e-5, "leak {leak}");
+    }
+
+    /// Silence fast path: an impulse after a long silent gap (long enough
+    /// for every stage's retained spectra to be zero-skipped, with the
+    /// chunk-granular delayed-silence counter the Engine maintains) must
+    /// reproduce the first impulse's response. Bound is the suite's 1e-5
+    /// leak tolerance (skipped zero spectra vs transformed zero windows
+    /// differ only by FFT roundoff, observed ~1e-8).
+    fn run_two_impulses(taps: usize, gap: u64) -> Vec<Vec<f32>> {
+        let mut ir = vec![0.0f32; PATHS * taps];
+        for (tap, v) in [(5usize, 0.5f32), (200, 0.25), (600, -0.125), (1500, 0.0625), (3000, 0.03125)] {
+            if tap < taps { ir[tap] = v; } // path 0
+        }
+        if taps > 1000 { ir[taps * 1 + 1000] = -0.4; } // path 1 (spk0, ear1)
+        let mut c = Convolver::new();
+        c.load(&ir, taps);
+        let ring = c.required_hist_ring();
+        let mut hist = vec![0.0f32; SPK * ring];
+        let delays: DelayFrac = [(0, 0.0); SPK];
+        let mut active = [false; SPK];
+        active[0] = true;
+        let total = gap + taps as u64 + 2048;
+        let mut end = 0u64;
+        let mut silence: u64 = 0;
+        while end < total {
+            // Write impulses incrementally (hist ring wraps).
+            for pos in [0u64, gap] {
+                if pos == end {
+                    hist[(pos as usize) & (ring - 1)] = 1.0;
+                }
+            }
+            let chunk_has = end == 0 || end == gap;
+            end += 128;
+            silence = if chunk_has { 0 } else { silence + 128 };
+            c.on_chunk(&hist, ring, end, &delays, &active, silence);
+        }
+        let mut out_l = vec![0.0f32; total as usize];
+        let mut out_r = vec![0.0f32; total as usize];
+        let (n, _s) = c.drain_raw(&mut out_l, &mut out_r, total as usize, total);
+        assert_eq!(n, total as usize);
+        vec![out_l, out_r]
+    }
+
+    #[test]
+    fn silence_gap_preserves_response() {
+        let gap = 16384u64;
+        let taps = 8192usize;
+        let out = run_two_impulses(taps, gap);
+        let mut worst = 0.0f32;
+        for i in 0..(taps + 2048) {
+            for ch in 0..2 {
+                let d = (out[ch][gap as usize + i] - out[ch][i]).abs();
+                if d > worst { worst = d; }
+            }
+        }
+        assert!(worst < 1e-5, "worst diff {worst}");
+        // Sanity: the response itself is nontrivial (deltas landed).
+        let peak = out[0][..taps].iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        assert!(peak > 0.4, "peak {peak}");
     }
 
     #[cfg(not(upmix512))]

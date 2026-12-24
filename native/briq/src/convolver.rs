@@ -151,6 +151,21 @@ impl Stage {
         self.block_index = 0;
     }
 
+    /// Silence fast path: every retained input spectrum is known zero (the
+    /// caller guarantees `silent_run >= (partitions + 2) * block`, so all
+    /// retained windows lie inside the silent run), hence the MAC/inverse
+    /// would produce exactly zero. Zero-fill the current slot (the FFT of a
+    /// zero window) instead of transforming, and advance the block counter
+    /// so slot rotation and ring-write positions stay aligned.
+    fn skip_run(&mut self, inputs: usize) {
+        let slot = (self.block_index as usize) % self.depth;
+        for i in 0..inputs {
+            let off = (i * self.depth + slot) * self.bins;
+            self.in_spec[off..off + self.bins].fill(Complex::new(0.0, 0.0));
+        }
+        self.block_index += 1;
+    }
+
     /// Processes one block of `block` new input samples.
     /// `hist` holds the last RING_IN input samples per input channel (ring, mask RING_IN-1),
     /// `end` is the number of samples received so far, `out` is the output ring.
@@ -244,6 +259,9 @@ pub struct Convolver {
     head_hist: Vec<f32>,
     head_pos: usize,
     pos: u64,
+    /// Consecutive all-zero input frames up to and including the current
+    /// one (saturating). Drives the silence fast paths in `process_frame`.
+    silent_run: u64,
 }
 
 impl Convolver {
@@ -274,6 +292,7 @@ impl Convolver {
             head_hist: vec![0.0; inputs * 2 * DIRECT_HEAD],
             head_pos: 0,
             pos: 0,
+            silent_run: 0,
         }
     }
 
@@ -340,6 +359,7 @@ impl Convolver {
         self.head_hist.fill(0.0);
         self.head_pos = 0;
         self.pos = 0;
+        self.silent_run = 0;
     }
 
     /// Processes one frame and returns the convolved output per output channel
@@ -351,11 +371,27 @@ impl Convolver {
         for i in 0..self.inputs {
             self.hist[i][(pos as usize) & (RING_IN - 1)] = input[i];
         }
+        // Silence tracking: -0.0 compares equal to 0.0; NaN does not (safe).
+        if input[..self.inputs].iter().all(|&v| v == 0.0) {
+            self.silent_run = self.silent_run.saturating_add(1);
+        } else {
+            self.silent_run = 0;
+        }
+        let silent_run = self.silent_run;
+        let n_inputs = self.inputs;
         // Stages due on this frame.
         for stage in &mut self.stages {
             stage.counter += 1;
             if stage.counter == stage.block {
                 stage.counter = 0;
+                // Retained spectra cover the last (depth + 1) blocks of
+                // input; once the silent run covers that span every MAC
+                // term is exactly zero, so skip the transforms.
+                let needed = (stage.partitions as u64 + 2) * stage.block as u64;
+                if silent_run >= needed {
+                    stage.skip_run(n_inputs);
+                    continue;
+                }
                 let paths = &self.paths;
                 let hist = &self.hist;
                 let ring = &mut self.ring;
@@ -374,16 +410,23 @@ impl Convolver {
                 self.head_hist[base + hpos + DIRECT_HEAD] = input[i];
             }
             let win = hpos + 1;
-            for o in 0..self.outputs {
-                let mut acc = 0.0f32;
-                for path in self.paths.iter().filter(|p| p.output == o) {
-                    let taps = &self.head_taps
-                        [path.ir_channel * DIRECT_HEAD..(path.ir_channel + 1) * DIRECT_HEAD];
-                    let hist = &self.head_hist
-                        [path.input * 2 * DIRECT_HEAD + win..][..DIRECT_HEAD];
-                    acc += fir_dot(taps, hist);
+            if self.silent_run >= DIRECT_HEAD as u64 {
+                // The whole head window is silent: every tap product is 0.
+                for o in 0..self.outputs {
+                    out[o] = 0.0;
                 }
-                out[o] = acc;
+            } else {
+                for o in 0..self.outputs {
+                    let mut acc = 0.0f32;
+                    for path in self.paths.iter().filter(|p| p.output == o) {
+                        let taps = &self.head_taps
+                            [path.ir_channel * DIRECT_HEAD..(path.ir_channel + 1) * DIRECT_HEAD];
+                        let hist = &self.head_hist
+                            [path.input * 2 * DIRECT_HEAD + win..][..DIRECT_HEAD];
+                        acc += fir_dot(taps, hist);
+                    }
+                    out[o] = acc;
+                }
             }
             self.head_pos = (hpos + 1) & (DIRECT_HEAD - 1);
         } else {
@@ -553,6 +596,66 @@ mod tests {
         let taps = vec![t, vec![], vec![], vec![]];
         let out = run_impulse(4, 10000, 0, &taps);
         assert!((out[0][9000] - 0.25).abs() < 1e-5, "got {}", out[0][9000]);
+    }
+
+    /// Silence fast path: an impulse after a long silent gap (long enough
+    /// for every stage's retained spectra to be zero-skipped) must
+    /// reproduce the first impulse's response sample-for-sample (abs diff
+    /// exactly 0; signed zeros may differ).
+    fn run_two_impulses(ir_frames: usize, latency: usize, taps: &[Vec<f32>], gap: usize) -> Vec<Vec<f32>> {
+        let paths = vec![
+            Path { input: 0, output: 0, ir_channel: 0 },
+            Path { input: 0, output: 1, ir_channel: 1 },
+            Path { input: 1, output: 0, ir_channel: 2 },
+            Path { input: 1, output: 1, ir_channel: 3 },
+        ];
+        let mut conv = Convolver::new(4, ir_frames, latency, 2, 2, paths);
+        let mut flat = vec![0.0f32; 4 * ir_frames];
+        for c in 0..4 {
+            for (k, v) in taps.get(c).map(|t| t.iter().enumerate()).into_iter().flatten() {
+                if k < ir_frames {
+                    flat[c * ir_frames + k] = *v;
+                }
+            }
+        }
+        conv.load_ir(&flat);
+        let n = gap + ir_frames + 2048;
+        let mut out = vec![vec![0.0f32; n]; 2];
+        for i in 0..n {
+            let input = [if i == 0 || i == gap { 1.0 } else { 0.0 }, 0.0];
+            let mut o = [0.0f32; 2];
+            conv.process_frame(&input, &mut o);
+            out[0][i] = o[0];
+            out[1][i] = o[1];
+        }
+        out
+    }
+
+    #[test]
+    fn silence_gap_preserves_response() {
+        // Taps in the head, first FFT stage, and the 4096 tail stage.
+        let mut t0 = vec![0.0f32; 10000];
+        t0[5] = 0.75;
+        t0[200] = 0.5;
+        t0[9000] = 0.25;
+        let mut t1 = vec![0.0f32; 10000];
+        t1[3000] = -0.4;
+        let taps = vec![t0, t1, vec![], vec![]];
+        for latency in [0usize, 1024] {
+            let gap = 22000;
+            let out = run_two_impulses(10000, latency, &taps, gap);
+            // Skipped zero spectra vs transformed zero windows differ only
+            // by FFT roundoff (observed worst ~2.6e-8); bound at the same
+            // 1e-6 the leak tests use. A stale-slot bug would be >> signal.
+            let mut worst = 0.0f32;
+            for i in 0..(10000 + 2048) {
+                for ch in 0..2 {
+                    let d = (out[ch][gap + i] - out[ch][i]).abs();
+                    if d > worst { worst = d; }
+                }
+            }
+            assert!(worst < 1e-6, "latency {latency} worst diff {worst}");
+        }
     }
 
     #[test]

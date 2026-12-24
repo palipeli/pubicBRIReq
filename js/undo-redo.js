@@ -53,11 +53,39 @@
     }
 
     function undoSnapshotHash(snap) {
-      return JSON.stringify(snap.j) + "|" + JSON.stringify(snap.b);
+      return undoHashKey(JSON.stringify(snap.j), JSON.stringify(snap.b));
+    }
+    // app-core hash128 pair when ready (compact compare keys); plain
+    // string concat otherwise. Both snapshot and live hashes go through
+    // here, so equality semantics are identical either way.
+    function undoHashKey(jStr, bStr) {
+      if (typeof appHash128 === "function") {
+        const a = appHash128(jStr), b = appHash128(bStr);
+        if (a && b) return a + "|" + b;
+      }
+      return jStr + "|" + bStr;
     }
 
     function undoSnapshotsEqual(a, b) {
       return a.chRef === b.chRef && undoSnapshotHash(a) === undoSnapshotHash(b);
+    }
+
+    // Hash-first idle poll: stringify the live state slices once per tick
+    // and only pay the structuredClone snapshot when the hash changed (the
+    // common idle case). undoLastSnapHash mirrors undoLastSnap's hash;
+    // chRef identity is checked alongside, and undoSnapshotsEqual remains
+    // the exact arbiter on the changed path.
+    let undoLastSnapHash = null;
+    function undoLiveHash() {
+      const j = {};
+      for (const k of UNDO_JSON_KEYS) j[k] = state[k];
+      const b = {};
+      for (const k of UNDO_BRIR_SCALAR_KEYS) b[k] = state[k];
+      return undoHashKey(JSON.stringify(j), JSON.stringify(b));
+    }
+    function setUndoLastSnap(snap) {
+      undoLastSnap = snap;
+      undoLastSnapHash = snap ? undoSnapshotHash(snap) : null;
     }
 
     function undoDiffLabel(prev, cur) {
@@ -103,9 +131,13 @@
       const activeTab = window.__uiActiveTab;
       if (activeTab && activeTab !== "analyze" && (++undoPollTick % 6) !== 0) return;
       saveSettingsNow();
+      let liveHash;
+      try { liveHash = undoLiveHash(); } catch (_) { return; }
+      if (liveHash === undoLastSnapHash
+        && (state.brirRawChannels || null) === (undoLastSnap && undoLastSnap.chRef)) return;
       let cur;
       try { cur = snapshotUndoState(); } catch (_) { return; }
-      if (undoSnapshotsEqual(undoLastSnap, cur)) return;
+      if (undoSnapshotsEqual(undoLastSnap, cur)) { setUndoLastSnap(cur); return; }
       const label = undoDiffLabel(undoLastSnap, cur);
       const now = performance.now();
       const top = undoStack[undoStack.length - 1];
@@ -116,7 +148,7 @@
         redoStack.length = 0;
         undoLastPushAt = now;
       }
-      undoLastSnap = cur;
+      setUndoLastSnap(cur);
       syncUndoButtons();
       schedulePersistHistory();
     }
@@ -186,7 +218,7 @@
       } finally {
         undoApplying = false;
       }
-      undoLastSnap = snapshotUndoState();
+      setUndoLastSnap(snapshotUndoState());
       syncUndoButtons();
     }
 
@@ -624,7 +656,7 @@
             ashState.loadedRoomIr = { name: roomFile.name, fs: sofa.fs, rt60: 0.4, sofa };
             document.getElementById("ashRoomStatusPill").textContent = `Custom SOFA (${sofa.nMeasurements} pts)`;
           } else {
-            const wav = parseWavBuffer(buf);
+            const wav = await parseWavBuffer(buf);
             ashState.loadedRoomIr = { name: roomFile.name, fs: wav.sampleRate, rt60: wav.numFrames / wav.sampleRate, channels: wav.fourCh };
             document.getElementById("ashRoomStatusPill").textContent = `Custom WAV (${wav.numFrames} smp)`;
           }
@@ -680,6 +712,9 @@
     }
 
     async function restorePersistedSession() {
+      // Boot gate: cores ready before any restore-driven recalculateAll.
+      try { if (typeof initAshMainCore === "function") await initAshMainCore(); } catch (_) {}
+      try { if (typeof initAppCore === "function") await initAppCore(); } catch (_) {}
       undoSuppressPoll = true;
       const origToast = window.showToast;
       window.showToast = () => {};
@@ -704,12 +739,12 @@
         console.warn("Session restore failed:", err);
       }
       window.showToast = origToast;
-      undoLastSnap = snapshotUndoState();
+      setUndoLastSnap(snapshotUndoState());
       undoSuppressPoll = false;
       syncUndoButtons();
     }
 
-    undoLastSnap = snapshotUndoState();
+    setUndoLastSnap(snapshotUndoState());
     syncUndoButtons();
     setInterval(pollUndoState, 300);
     document.addEventListener("visibilitychange", () => {

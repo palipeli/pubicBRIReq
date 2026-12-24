@@ -1,0 +1,1 @@
+837035ece9bd325aca6cfa5f2cd9e2965b4a5a7952ebe08f88a386b623317e99  app-core.wasm

@@ -38,6 +38,15 @@ The binary grows ~50× (rustfft); only the selected variant is fetched
 (js/upmix71.js SIMD probe, briq-style). Memory is exact-sized per tap count instead
 of fixed 65536-tap statics.
 
+Silent-input quanta (Node probe, steady state; routed-silence counter minus
+max speaker delay gates per-stage skips in both engines): worst case
+(new512, 26424 taps, expanded) 59.4 -> 4.3 us; new128simd expanded 26424
+48.3 -> 5.2 us; collapsed cases land at 3.3-4.3 us. Signal quanta unchanged.
+Non-realtime prep exports (collapsed render bake, tail decorrelation,
+direct-attenuation windows, symmetrize, neighbor blend, calib trims) added
+under ABI 5; in-page prep set measured 3.4x faster than the JS originals
+and bit-identical (`tests/upmix71-prep.mjs`).
+
 ## What changed
 
 - rustfft/realfft real FFTs everywhere (plans + scratch preallocated at

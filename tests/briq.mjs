@@ -11,7 +11,8 @@ import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
-const { compileBriqProgram } = require("../js/briq-program.js");
+// Program compilation lives in the briq core (compile_program export);
+// byte-parity vs the former JS compiler is gated by tests/briq-compiler.mjs.
 
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const GOLDEN = path.join(ROOT, "tests", "effetune-golden.json");
@@ -61,12 +62,30 @@ async function main() {
 
   const irFrames = golden.meta.irFrames;
   const irChannels = golden.meta.irChannels.map(b64dec);
+  function compileRust(chainDoc, opts) {
+    const json = new TextEncoder().encode(JSON.stringify(chainDoc));
+    const docPtr = ex.alloc_bytes(Math.max(8, json.byteLength));
+    new Uint8Array(ex.memory.buffer, docPtr, json.byteLength).set(json);
+    const metaPtr = ex.alloc_bytes(40);
+    const sr = opts.sampleRate ?? 48000, irCh = opts.irChannels ?? 0, irFr = opts.irFrames ?? 0, topo = opts.topology ?? -1;
+    let need = ex.compile_program(docPtr, json.byteLength, sr, irCh, irFr, topo, 0, 0, 0, 0, metaPtr);
+    if (!(need >= 0)) { ex.free_bytes(docPtr, Math.max(8, json.byteLength)); ex.free_bytes(metaPtr, 40); return null; }
+    const meta = new Float64Array(ex.memory.buffer, metaPtr, 5);
+    const outPtr = ex.alloc_bytes(Math.max(8, need));
+    const got = ex.compile_program(docPtr, json.byteLength, sr, irCh, irFr, topo, outPtr, need, 0, 0, metaPtr);
+    const bytesOut = got >= 0 ? new Uint8Array(ex.memory.buffer, outPtr, got).slice() : null;
+    ex.free_bytes(docPtr, Math.max(8, json.byteLength));
+    ex.free_bytes(metaPtr, 40);
+    ex.free_bytes(outPtr, Math.max(8, need));
+    if (!bytesOut) return null;
+    return { bytes: bytesOut, ir: meta[2] ? { channels: irCh, frames: irFr, latency: meta[3] | 0, topology: meta[4] | 0 } : null };
+  }
   let pass = 0;
   let fail = 0;
   const failures = [];
   for (const [id, c] of Object.entries(golden.cases)) {
     if (CASE_FILTER && !id.includes(CASE_FILTER)) continue;
-    const prog = compileBriqProgram({ version: 1, chain: c.chain }, {
+    const prog = compileRust({ version: 1, chain: c.chain }, {
       sampleRate: golden.meta.sampleRate,
       irChannels: irChannels.length,
       irFrames,

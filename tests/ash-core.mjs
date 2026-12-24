@@ -1019,6 +1019,549 @@ const sosFlat = new Float64Array(sosSections.flatMap(s => [s.b0, s.b1, s.b2, s.a
     ex.eval_crossfeed_grid_db(xGain * xGain, xb0, xa1, fA3.ptr, FS, GN, o4.ptr);
     check("eval_crossfeed_grid_db", o4.read().slice(), refXf, -100);
     free(fA3); free(o4);
+    // fit_eval_bands (js/main-corrections.js evaluateBands): RBJ design for
+    // pk/ls/hs transcribed here; JS accumulation order is the oracle.
+    function rbjCoeffs(typeCode, f0, gainDb, q) {
+      const fc = Math.max(1.0, Math.min(FS * 0.495, f0 || 1000.0));
+      const Q = Math.max(0.05, q || 0.70710678);
+      const w0 = (2.0 * Math.PI * fc) / FS, cosW0 = Math.cos(w0), sinW0 = Math.sin(w0);
+      const alpha = sinW0 / (2.0 * Q), A = Math.pow(10.0, (gainDb || 0.0) / 40.0);
+      let b0 = 1, b1 = 0, b2 = 0, a0 = 1, a1 = 0, a2 = 0;
+      if (typeCode === 1) {
+        const t = 2.0 * Math.sqrt(A) * alpha;
+        b0 = A * ((A + 1.0) - (A - 1.0) * cosW0 + t); b1 = 2.0 * A * ((A - 1.0) - (A + 1.0) * cosW0);
+        b2 = A * ((A + 1.0) - (A - 1.0) * cosW0 - t);
+        a0 = (A + 1.0) + (A - 1.0) * cosW0 + t; a1 = -2.0 * ((A - 1.0) + (A + 1.0) * cosW0);
+        a2 = (A + 1.0) + (A - 1.0) * cosW0 - t;
+      } else if (typeCode === 2) {
+        const t = 2.0 * Math.sqrt(A) * alpha;
+        b0 = A * ((A + 1.0) + (A - 1.0) * cosW0 + t); b1 = -2.0 * A * ((A - 1.0) + (A + 1.0) * cosW0);
+        b2 = A * ((A + 1.0) + (A - 1.0) * cosW0 - t);
+        a0 = (A + 1.0) - (A - 1.0) * cosW0 + t; a1 = 2.0 * ((A - 1.0) - (A + 1.0) * cosW0);
+        a2 = (A + 1.0) - (A - 1.0) * cosW0 - t;
+      } else {
+        b0 = 1.0 + alpha * A; b1 = -2.0 * cosW0; b2 = 1.0 - alpha * A;
+        a0 = 1.0 + alpha / A; a1 = -2.0 * cosW0; a2 = 1.0 - alpha / A;
+      }
+      return { b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: a1 / a0, a2: a2 / a0 };
+    }
+    function evaluateBandsRef(lockedAvg, bMid, weights, freqsSub, bands, is1kMask, useAnchor, n1k) {
+      const n = freqsSub.length;
+      const sumDsp = new Float64Array(n);
+      const grid = new Float64Array(n);
+      for (const band of bands) {
+        const c = rbjCoeffs(band[3], band[0], band[1], band[2]);
+        for (let k = 0; k < n; k++) {
+          const w = (2.0 * Math.PI * freqsSub[k]) / FS;
+          grid[k] = 10.0 * fastLog10(Math.max(1e-30, evalBiquadMagSq(c, Math.cos(w), Math.sin(w), Math.cos(2 * w), Math.sin(2 * w))));
+        }
+        for (let k = 0; k < n; k++) sumDsp[k] += grid[k];
+      }
+      let anchorShift = 0.0;
+      if (useAnchor) {
+        let s1k = 0.0;
+        for (let k = 0; k < n; k++) if (is1kMask[k]) s1k += sumDsp[k];
+        anchorShift = -s1k / n1k;
+      }
+      let loss = 0.0, outCount = 0, maxAbsErr = 0.0, maxErrIdx = 0, maxErrSigned = 0.0;
+      for (let k = 0; k < n; k++) {
+        const wt = weights[k];
+        const y = lockedAvg[k] + sumDsp[k] + anchorShift;
+        const midErr = bMid[k] - y;
+        const absErr = Math.abs(midErr);
+        if (absErr > 0.75 && freqsSub[k] <= 14000) outCount++;
+        loss += wt * (midErr * midErr);
+        const scoreErr = wt * absErr;
+        if (scoreErr > maxAbsErr) { maxAbsErr = scoreErr; maxErrIdx = k; maxErrSigned = midErr; }
+      }
+      for (const band of bands) loss += 0.015 * band[1] * band[1];
+      return { loss, outCount, maxErrIdx, maxErrSigned };
+    }
+    {
+      const subIdx = [];
+      for (let i = 0; i < GN; i += 8) subIdx.push(i);
+      if (subIdx[subIdx.length - 1] !== GN - 1) subIdx.push(GN - 1);
+      const nSub = subIdx.length;
+      const freqsSub = Float64Array.from(subIdx, (i) => freqGrid[i]);
+      const lockedAvg = new Float64Array(nSub), bMid = new Float64Array(nSub), weights = new Float64Array(nSub);
+      const mask = new Int32Array(nSub);
+      let n1k = 0;
+      for (let k = 0; k < nSub; k++) {
+        lockedAvg[k] = 2.5 * Math.sin(k * 0.35) + 1.2 * Math.cos(k * 0.11);
+        bMid[k] = 1.8 * Math.sin(k * 0.29 + 0.4);
+        const f = freqsSub[k];
+        weights[k] = f <= 4000 ? 1.0 : f <= 12000 ? 0.65 : f <= 16000 ? 0.28 : 0.04;
+        if (f >= 891.0 && f <= 1122.0) { mask[k] = 1; n1k++; }
+      }
+      const lA = allocWrite(Float64Array, lockedAvg), tA2 = allocWrite(Float64Array, bMid);
+      const wA = allocWrite(Float64Array, weights), frA = allocWrite(Float64Array, freqsSub);
+      const mA = allocWrite(Int32Array, mask);
+      const oA2 = allocOut(Float64Array, 4);
+      const bandCases = [
+        ["anchor+5bands", true, [[120, 4.5, 1.1, 0], [400, -3, 0.9, 1], [1800, 2.5, 1.4, 0], [3200, -5, 1.0, 0], [6000, 3, 0.71, 2]]],
+        ["noanchor+1band", false, [[1000, 6, 1.4, 0]]],
+        ["anchor+0bands", true, []],
+      ];
+      for (const [cname, useAnchor, bands] of bandCases) {
+        const ref = evaluateBandsRef(lockedAvg, bMid, weights, freqsSub, bands, mask, useAnchor, n1k);
+        const flat = Float64Array.from(bands.flat());
+        const bA = allocWrite(Float64Array, flat.length ? flat : new Float64Array(4));
+        const okRet = ex.fit_eval_bands(lA.ptr, tA2.ptr, wA.ptr, frA.ptr, FS, nSub, bA.ptr, bands.length, useAnchor ? mA.ptr : 0, useAnchor ? 1 : 0, n1k, oA2.ptr);
+        const out = oA2.read();
+        const relLoss = Math.abs(out[0] - ref.loss) / Math.max(1e-30, Math.abs(ref.loss));
+        const ok = okRet === 1 && relLoss < 1e-9 && out[1] === ref.outCount && out[2] === ref.maxErrIdx
+          && Math.abs(out[3] - ref.maxErrSigned) <= 1e-9 * Math.max(1, Math.abs(ref.maxErrSigned));
+        if (!ok) failures++;
+        console.log(`${ok ? "PASS" : "FAIL"} fit_eval_bands ${cname}: relLoss=${relLoss.toExponential(2)} outCount=${out[1]}/${ref.outCount} maxErrIdx=${out[2]}/${ref.maxErrIdx} signedDiff=${Math.abs(out[3] - ref.maxErrSigned).toExponential(2)}`);
+        free(bA);
+      }
+      free(lA); free(tA2); free(wA); free(frA); free(mA); free(oA2);
+    }
+    // design_biquad (all RBJ types) + first_order_shelf vs JS transcriptions
+    function rbjCoeffsFull(type, f0, gainDb, q) {
+      const fc = Math.max(1.0, Math.min(FS * 0.495, Number(f0) || 1000.0));
+      const Q = Math.max(0.05, Number(q) || 0.70710678);
+      const dBgain = Number(gainDb) || 0.0;
+      const w0 = (2.0 * Math.PI * fc) / FS, cosW0 = Math.cos(w0), sinW0 = Math.sin(w0);
+      const alpha = sinW0 / (2.0 * Q), A = Math.pow(10.0, dBgain / 40.0);
+      let b0 = 1, b1 = 0, b2 = 0, a0 = 1, a1 = 0, a2 = 0;
+      const t = type;
+      if (t === 0) { b0 = 1 + alpha * A; b1 = -2 * cosW0; b2 = 1 - alpha * A; a0 = 1 + alpha / A; a1 = -2 * cosW0; a2 = 1 - alpha / A; }
+      else if (t === 1) { const s = 2 * Math.sqrt(A) * alpha; b0 = A * ((A + 1) - (A - 1) * cosW0 + s); b1 = 2 * A * ((A - 1) - (A + 1) * cosW0); b2 = A * ((A + 1) - (A - 1) * cosW0 - s); a0 = (A + 1) + (A - 1) * cosW0 + s; a1 = -2 * ((A - 1) + (A + 1) * cosW0); a2 = (A + 1) + (A - 1) * cosW0 - s; }
+      else if (t === 2) { const s = 2 * Math.sqrt(A) * alpha; b0 = A * ((A + 1) + (A - 1) * cosW0 + s); b1 = -2 * A * ((A - 1) + (A + 1) * cosW0); b2 = A * ((A + 1) + (A - 1) * cosW0 - s); a0 = (A + 1) - (A - 1) * cosW0 + s; a1 = 2 * ((A - 1) - (A + 1) * cosW0); a2 = (A + 1) - (A - 1) * cosW0 - s; }
+      else if (t === 3) { b0 = (1 - cosW0) / 2; b1 = 1 - cosW0; b2 = (1 - cosW0) / 2; a0 = 1 + alpha; a1 = -2 * cosW0; a2 = 1 - alpha; }
+      else if (t === 4) { b0 = (1 + cosW0) / 2; b1 = -(1 + cosW0); b2 = (1 + cosW0) / 2; a0 = 1 + alpha; a1 = -2 * cosW0; a2 = 1 - alpha; }
+      else if (t === 5) { b0 = alpha; b1 = 0; b2 = -alpha; a0 = 1 + alpha; a1 = -2 * cosW0; a2 = 1 - alpha; }
+      else if (t === 6) { b0 = 1; b1 = -2 * cosW0; b2 = 1; a0 = 1 + alpha; a1 = -2 * cosW0; a2 = 1 - alpha; }
+      else if (t === 7) { b0 = 1 - alpha; b1 = -2 * cosW0; b2 = 1 + alpha; a0 = 1 + alpha; a1 = -2 * cosW0; a2 = 1 - alpha; }
+      return [b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0];
+    }
+    {
+      const oA3 = allocOut(Float64Array, 5);
+      let worst = 0;
+      const cases = [];
+      for (let tc = 0; tc < 8; tc++) cases.push([tc, 1000, 6, 1.1], [tc, 120, -4, 0.7], [tc, 8000, 3, 2.2]);
+      cases.push([0, 0, 0, 0], [3, 99999, 0, 0.01], [6, 500, 0, 0]);
+      for (const [tc, f0, g, q] of cases) {
+        const ref = rbjCoeffsFull(tc, f0, g, q);
+        ex.design_biquad(tc, f0, g, q, FS, oA3.ptr);
+        const got = oA3.read().slice();
+        for (let i = 0; i < 5; i++) worst = Math.max(worst, Math.abs(got[i] - ref[i]) / Math.max(1, Math.abs(ref[i])));
+      }
+      const okD = worst < 1e-12;
+      if (!okD) failures++;
+      console.log(`${okD ? "PASS" : "FAIL"} design_biquad all types: worst rel diff ${worst.toExponential(2)}`);
+      free(oA3);
+      const oS = allocOut(Float64Array, 3);
+      let worstS = 0;
+      for (const [fc, gdb] of [[28, 3.3], [1000, -6], [14310, 12], [0, 0], [99999, 4]]) {
+        const cfc = Math.max(1.0, Math.min(FS * 0.49, fc || 1000.0));
+        const G = Math.pow(10, (gdb || 0) / 20), ks = Math.tan(Math.PI * cfc / FS) * Math.sqrt(G), a0 = ks + 1;
+        const ref = [(ks + G) / a0, (ks - G) / a0, (ks - 1) / a0];
+        ex.first_order_shelf(fc, gdb, FS, oS.ptr);
+        const got = oS.read().slice();
+        for (let i = 0; i < 3; i++) worstS = Math.max(worstS, Math.abs(got[i] - ref[i]) / Math.max(1, Math.abs(ref[i])));
+      }
+      const okS = worstS < 1e-12;
+      if (!okS) failures++;
+      console.log(`${okS ? "PASS" : "FAIL"} first_order_shelf: worst rel diff ${worstS.toExponential(2)}`);
+      free(oS);
+    }
+    // pchip_eval_batch vs JS createLogPchipInterpolator transcription
+    function pchipRef(rawPoints, queries) {
+      const sorted = [...rawPoints].filter((p) => isFinite(p.f) && p.f > 0 && isFinite(p.db)).sort((a, b) => a.f - b.f);
+      if (sorted.length === 0) return queries.map(() => 0.0);
+      if (sorted.length === 1) return queries.map(() => sorted[0].db);
+      const pts = [];
+      for (let i = 0; i < sorted.length; i++) {
+        if (pts.length > 0 && Math.abs(Math.log(sorted[i].f) - Math.log(pts[pts.length - 1].f)) < 1e-7) pts[pts.length - 1].db = 0.5 * (pts[pts.length - 1].db + sorted[i].db);
+        else pts.push({ f: sorted[i].f, db: sorted[i].db });
+      }
+      const n = pts.length;
+      if (n === 1) return queries.map(() => pts[0].db);
+      const x = pts.map((p) => Math.log(p.f)), y = pts.map((p) => p.db);
+      const h = [], delta = [];
+      for (let i = 0; i < n - 1; i++) { h[i] = x[i + 1] - x[i]; delta[i] = (y[i + 1] - y[i]) / h[i]; }
+      const m = new Float64Array(n);
+      m[0] = delta[0]; m[n - 1] = delta[n - 2];
+      for (let i = 1; i < n - 1; i++) {
+        if (delta[i - 1] * delta[i] <= 0) m[i] = 0;
+        else { const w1 = 2 * h[i] + h[i - 1], w2 = h[i] + 2 * h[i - 1]; m[i] = (w1 + w2) / (w1 / delta[i - 1] + w2 / delta[i]); }
+      }
+      return queries.map((freq) => {
+        const lx = Math.log(Math.max(1e-3, freq));
+        if (lx <= x[0]) return y[0];
+        if (lx >= x[n - 1]) return y[n - 1];
+        let lo = 0, hi = n - 1;
+        while (hi - lo > 1) { const mid = (lo + hi) >> 1; if (x[mid] <= lx) lo = mid; else hi = mid; }
+        const dx = h[lo], t = (lx - x[lo]) / dx, t2 = t * t, t3 = t2 * t;
+        return (2 * t3 - 3 * t2 + 1) * y[lo] + (t3 - 2 * t2 + t) * dx * m[lo] + (-2 * t3 + 3 * t2) * y[lo + 1] + (t3 - t2) * dx * m[lo + 1];
+      });
+    }
+    {
+      const pts = [];
+      for (let i = 0; i < 60; i++) pts.push({ f: 20 * Math.pow(1000, i / 59) * (1 + 0.01 * Math.sin(i * 7)), db: 3 * Math.sin(i * 0.6) + (i % 9) * 0.2 });
+      pts.push(pts[10]); // duplicate freq -> dedup average
+      pts.push({ f: 0, db: 5 }, { f: 100, db: NaN }); // filtered
+      const queries = Array.from({ length: 257 }, (_, i) => 10 * Math.pow(2400, i / 256));
+      const ref = pchipRef(pts, queries);
+      const fA = allocWrite(Float64Array, Float64Array.from(pts.map((p) => p.f)));
+      const dA = allocWrite(Float64Array, Float64Array.from(pts.map((p) => p.db)));
+      const qA = allocWrite(Float64Array, Float64Array.from(queries));
+      const oA4 = allocOut(Float64Array, queries.length);
+      ex.pchip_eval_batch(fA.ptr, dA.ptr, pts.length, qA.ptr, queries.length, oA4.ptr);
+      const got = oA4.read().slice();
+      check("pchip_eval_batch", got, Float64Array.from(ref), -100);
+      free(fA); free(dA); free(qA); free(oA4);
+    }
+    // fit_optimize vs JS descent transcription (identical final bands)
+    function descentRef(lockedAvg, bMid, weights, freqsSub, bandsIn, mask, useAnchor, n1k, passes) {
+      const bands = bandsIn.map((b) => ({ t: b[3] === 1 ? "ls" : b[3] === 2 ? "hs" : "pk", f: b[0], g: b[1], q: b[2] }));
+      const toFlat = () => bands.flatMap((b) => [b.f, b.g, b.q, b.t === "ls" ? 1 : b.t === "hs" ? 2 : 0]);
+      const ev = () => evaluateBandsRef(lockedAvg, bMid, weights, freqsSub, bands.map((b) => [b.f, b.g, b.q, b.t === "ls" ? 1 : b.t === "hs" ? 2 : 0]), mask, useAnchor, n1k);
+      let best = ev();
+      const fMults = [0.78, 0.90, 0.96, 1.04, 1.11, 1.28], gDeltas = [-3.0, -1.4, -0.5, -0.2, 0.2, 0.5, 1.4, 3.0], qMults = [0.72, 0.86, 1.16, 1.38];
+      for (let pass = 0; pass < passes; pass++) {
+        let improved = false;
+        for (const band of bands) {
+          for (const mm of fMults) {
+            const prevF = band.f, prevQ = band.q;
+            const maxF = band.t === "hs" ? 12000 : 11000;
+            const candF = Math.max(20, Math.min(maxF, prevF * mm));
+            band.f = candF;
+            const maxQForF = band.t === "hs" ? 1.1 : (candF >= 3800 ? 1.25 : 2.5);
+            if (band.q > maxQForF) band.q = maxQForF;
+            const e = ev();
+            if (e.loss < best.loss - 1e-4) { best = e; improved = true; } else { band.f = prevF; band.q = prevQ; }
+          }
+          for (const d of gDeltas) {
+            const prevG = band.g;
+            band.g = Math.max(-18, Math.min(18, prevG + d));
+            const e = ev();
+            if (e.loss < best.loss - 1e-4) { best = e; improved = true; } else band.g = prevG;
+          }
+          for (const mm of qMults) {
+            const prevQ = band.q;
+            const maxQ = band.t === "hs" ? 1.1 : (band.f >= 3800 ? 1.25 : 2.5);
+            band.q = Math.max(0.5, Math.min(maxQ, prevQ * mm));
+            const e = ev();
+            if (e.loss < best.loss - 1e-4) { best = e; improved = true; } else band.q = prevQ;
+          }
+        }
+        if (!improved) break;
+      }
+      return { bands: toFlat(), best };
+    }
+    {
+      const subIdx = [];
+      for (let i = 0; i < GN; i += 8) subIdx.push(i);
+      if (subIdx[subIdx.length - 1] !== GN - 1) subIdx.push(GN - 1);
+      const nSub = subIdx.length;
+      const freqsSub = Float64Array.from(subIdx, (i) => freqGrid[i]);
+      const lockedAvg = new Float64Array(nSub), bMid = new Float64Array(nSub), weights = new Float64Array(nSub);
+      const mask = new Int32Array(nSub);
+      let n1k = 0;
+      for (let k = 0; k < nSub; k++) {
+        lockedAvg[k] = 2.5 * Math.sin(k * 0.35) + 1.2 * Math.cos(k * 0.11);
+        bMid[k] = 1.8 * Math.sin(k * 0.29 + 0.4);
+        const f = freqsSub[k];
+        weights[k] = f <= 4000 ? 1.0 : f <= 12000 ? 0.65 : f <= 16000 ? 0.28 : 0.04;
+        if (f >= 891.0 && f <= 1122.0) { mask[k] = 1; n1k++; }
+      }
+      const lA = allocWrite(Float64Array, lockedAvg), tA2 = allocWrite(Float64Array, bMid);
+      const wA = allocWrite(Float64Array, weights), frA = allocWrite(Float64Array, freqsSub);
+      const mA = allocWrite(Int32Array, mask);
+      const oA5 = allocOut(Float64Array, 4);
+      const initBands = [[120, 4.5, 1.1, 0], [400, -3, 0.9, 1], [1800, 2.5, 1.4, 0], [3200, -5, 1.0, 0], [6000, 3, 0.71, 2], [250, 1, 0.8, 0]];
+      for (const passes of [5, 3]) {
+        const ref = descentRef(lockedAvg, bMid, weights, freqsSub, initBands, mask, true, n1k, passes);
+        const flat = Float64Array.from(initBands.flat());
+        const bA = allocWrite(Float64Array, flat);
+        ex.fit_optimize(lA.ptr, tA2.ptr, wA.ptr, frA.ptr, FS, nSub, bA.ptr, initBands.length, mA.ptr, 1, n1k, passes, oA5.ptr);
+        const gotBands = Array.from(new Float64Array(ex.memory.buffer, bA.ptr, flat.length));
+        const gotM = oA5.read().slice();
+        let bandDiff = 0;
+        for (let i = 0; i < flat.length; i++) bandDiff = Math.max(bandDiff, Math.abs(gotBands[i] - ref.bands[i]));
+        const ok = bandDiff === 0 && Math.abs(gotM[0] - ref.best.loss) <= 1e-9 * Math.max(1, Math.abs(ref.best.loss));
+        if (!ok) failures++;
+        console.log(`${ok ? "PASS" : "FAIL"} fit_optimize passes=${passes}: bandMaxDiff=${bandDiff.toExponential(2)} lossDiff=${Math.abs(gotM[0] - ref.best.loss).toExponential(2)}`);
+        free(bA);
+      }
+      free(lA); free(tA2); free(wA); free(frA); free(mA); free(oA5);
+    }
+    // eval_first_order_db + eval_biquad_complex_freqs vs JS transcriptions
+    {
+      let worst = 0;
+      for (const [b0, b1, a1] of [[0.8, 0.1, -0.5], [1.2, -0.3, 0.4], [0.5, 0.5, -0.9]]) {
+        for (const f of [20, 100, 1000, 8000, 19000]) {
+          const w = (2 * Math.PI * f) / FS, cosW = Math.cos(w), sinW = Math.sin(w);
+          const numRe = b0 + b1 * cosW, numIm = -b1 * sinW;
+          const denRe = 1 + a1 * cosW, denIm = -a1 * sinW;
+          const magSq = (numRe * numRe + numIm * numIm) / Math.max(1e-30, denRe * denRe + denIm * denIm);
+          const ref = 10 * Math.log10(Math.max(1e-30, magSq));
+          worst = Math.max(worst, Math.abs(ex.eval_first_order_db(b0, b1, a1, f, FS) - ref));
+        }
+      }
+      const ok1 = worst <= 1e-9;
+      if (!ok1) failures++;
+      console.log(`${ok1 ? "PASS" : "FAIL"} eval_first_order_db: worst ${worst.toExponential(2)}`);
+      // complex grid
+      const freqsC = Float64Array.from({ length: 64 }, (_, i) => 20 * Math.pow(1000, i / 63));
+      const cObj = { b0: 0.83, b1: -1.21, b2: 0.44, a1: -1.05, a2: 0.31 };
+      const reRef = new Float64Array(64), imRef = new Float64Array(64), msRef = new Float64Array(64);
+      for (let i = 0; i < 64; i++) {
+        const w = (2 * Math.PI * freqsC[i]) / FS;
+        const c1 = Math.cos(w), s1 = Math.sin(w), c2 = Math.cos(2 * w), s2 = Math.sin(2 * w);
+        const br = cObj.b0 + cObj.b1 * c1 + cObj.b2 * c2;
+        const bi = -(cObj.b1 * s1 + cObj.b2 * s2);
+        const ar = 1 + cObj.a1 * c1 + cObj.a2 * c2;
+        const ai = -(cObj.a1 * s1 + cObj.a2 * s2);
+        const den = ar * ar + ai * ai || 1e-30;
+        reRef[i] = (br * ar + bi * ai) / den;
+        imRef[i] = (bi * ar - br * ai) / den;
+        msRef[i] = (br * br + bi * bi) / Math.max(1e-30, ar * ar + ai * ai);
+      }
+      const cA = allocWrite(Float64Array, Float64Array.from([cObj.b0, cObj.b1, cObj.b2, cObj.a1, cObj.a2]));
+      const fA = allocWrite(Float64Array, freqsC);
+      const reA = allocOut(Float64Array, 64), imA = allocOut(Float64Array, 64), msA = allocOut(Float64Array, 64);
+      ex.eval_biquad_complex_freqs(cA.ptr, fA.ptr, FS, 64, reA.ptr, imA.ptr, msA.ptr);
+      check("eval_biquad_complex_freqs re", reA.read().slice(), reRef, -100);
+      check("eval_biquad_complex_freqs im", imA.read().slice(), imRef, -100);
+      check("eval_biquad_complex_freqs magSq", msA.read().slice(), msRef, -100);
+      free(cA); free(fA); free(reA); free(imA); free(msA);
+    }
+    // fit_refit vs JS refitBands transcription (identical bands + curves)
+    function refitRef(bandsIn, curvesIn, targetDb, indices, passes) {
+      const N_PTS = targetDb.length;
+      const bands = bandsIn.map((b) => ({ t: b[3] === 1 ? "ls" : b[3] === 2 ? "hs" : "pk", f: b[0], g: b[1], q: b[2] }));
+      const curves = curvesIn.map((c) => Float64Array.from(c));
+      const total = new Float64Array(N_PTS);
+      for (let i = 0; i < curves.length; i++) for (let k = 0; k < N_PTS; k++) total[k] += curves[i][k];
+      const sumSqOf = (tot) => { let s = 0; for (let k = 0; k < N_PTS; k++) { const d = targetDb[k] - tot[k]; s += d * d; } return s; };
+      let bestSq = sumSqOf(total);
+      const evalCurve = (band) => {
+        const c = rbjCoeffsFull(band.t === "ls" ? 1 : band.t === "hs" ? 2 : 0, band.f, band.g, band.q);
+        const co = { b0: c[0], b1: c[1], b2: c[2], a1: c[3], a2: c[4] };
+        const out = new Float64Array(N_PTS);
+        for (let k = 0; k < N_PTS; k++) {
+          const w = (2 * Math.PI * freqsRefit[k]) / FS;
+          out[k] = 10 * fastLog10(Math.max(1e-30, evalBiquadMagSq(co, Math.cos(w), Math.sin(w), Math.cos(2 * w), Math.sin(2 * w))));
+        }
+        return out;
+      };
+      const candTot = new Float64Array(N_PTS);
+      const idxs = indices && indices.length ? indices : bands.map((_, i) => i);
+      const fMults = [0.88, 0.94, 0.975, 1.025, 1.06, 1.13], gDeltas = [-1.6, -0.7, -0.25, -0.08, 0.08, 0.25, 0.7, 1.6], qMults = [0.76, 0.89, 1.12, 1.31];
+      for (let pass = 0; pass < passes; pass++) {
+        let improved = false;
+        for (const idx of idxs) {
+          const band = bands[idx];
+          const rest = new Float64Array(N_PTS);
+          for (let k = 0; k < N_PTS; k++) rest[k] = total[k] - curves[idx][k];
+          const tryCand = (cb) => {
+            const cc = evalCurve(cb);
+            let sq = 0;
+            for (let k = 0; k < N_PTS; k++) { const v = rest[k] + cc[k]; candTot[k] = v; const d = targetDb[k] - v; sq += d * d; }
+            if (sq < bestSq - 1e-6) { bestSq = sq; curves[idx] = cc; total.set(candTot); return true; }
+            return false;
+          };
+          for (const dg of gDeltas) { const o = band.g; band.g = Math.max(-24, Math.min(24, o + dg)); if (tryCand(band)) improved = true; else band.g = o; }
+          for (const mf of fMults) { const o = band.f; band.f = Math.max(20, Math.min(20000, o * mf)); if (tryCand(band)) improved = true; else band.f = o; }
+          for (const mq of qMults) { const o = band.q; band.q = Math.max(0.2, Math.min(24, o * mq)); if (tryCand(band)) improved = true; else band.q = o; }
+        }
+        if (!improved) break;
+      }
+      return { bands: bands.flatMap((b) => [b.f, b.g, b.q, b.t === "ls" ? 1 : b.t === "hs" ? 2 : 0]), curves };
+    }
+    const freqsRefit = Float64Array.from({ length: 220 }, (_, k) => 20 * Math.pow(1000, k / 219));
+    {
+      const N_PTS = 220;
+      const trig = { cosW: new Float64Array(N_PTS), sinW: new Float64Array(N_PTS), cos2W: new Float64Array(N_PTS), sin2W: new Float64Array(N_PTS) };
+      for (let k = 0; k < N_PTS; k++) { const w = (2 * Math.PI * freqsRefit[k]) / FS; trig.cosW[k] = Math.cos(w); trig.sinW[k] = Math.sin(w); trig.cos2W[k] = Math.cos(2 * w); trig.sin2W[k] = Math.sin(2 * w); }
+      const initBands = [[300, 2, 1.0, 0], [1200, -3, 0.9, 1], [4500, 1.5, 0.71, 2]];
+      const curveOf = (b) => {
+        const c = rbjCoeffsFull(b[3], b[0], b[1], b[2]);
+        const co = { b0: c[0], b1: c[1], b2: c[2], a1: c[3], a2: c[4] };
+        const out = new Float64Array(N_PTS);
+        for (let k = 0; k < N_PTS; k++) out[k] = 10 * fastLog10(Math.max(1e-30, evalBiquadMagSq(co, trig.cosW[k], trig.sinW[k], trig.cos2W[k], trig.sin2W[k])));
+        return out;
+      };
+      const initCurves = initBands.map(curveOf);
+      const targetDb = new Float64Array(N_PTS);
+      for (let k = 0; k < N_PTS; k++) targetDb[k] = 2 * Math.sin(k * 0.11) + 1;
+      const curvesFlat = Float64Array.from(initCurves.flatMap((c) => Array.from(c)));
+      const bandsFlat = Float64Array.from(initBands.flat());
+      for (const [passes, indices] of [[3, null], [2, [1]], [1, [0, 2]]]) {
+        const ref = refitRef(initBands, initCurves, targetDb, indices, passes);
+        const cA = allocWrite(Float64Array, curvesFlat);
+        const tA = allocWrite(Float64Array, targetDb);
+        const bA = allocWrite(Float64Array, bandsFlat);
+        const iA = indices ? allocWrite(Int32Array, Int32Array.from(indices)) : { ptr: 0, bytes: 0 };
+        const cosA = allocWrite(Float64Array, trig.cosW), sinA = allocWrite(Float64Array, trig.sinW);
+        const cos2A = allocWrite(Float64Array, trig.cos2W), sin2A = allocWrite(Float64Array, trig.sin2W);
+        const oA6 = allocOut(Float64Array, 2);
+        const rc = ex.fit_refit(cA.ptr, tA.ptr, bA.ptr, initBands.length, N_PTS, iA.ptr, indices ? indices.length : 0, passes, FS, cosA.ptr, sinA.ptr, cos2A.ptr, sin2A.ptr, oA6.ptr);
+        const gotBands = Array.from(new Float64Array(ex.memory.buffer, bA.ptr, bandsFlat.length));
+        const gotCurves = new Float64Array(ex.memory.buffer, cA.ptr, curvesFlat.length);
+        let bandDiff = 0, curveDiff = 0;
+        for (let i = 0; i < bandsFlat.length; i++) bandDiff = Math.max(bandDiff, Math.abs(gotBands[i] - ref.bands[i]));
+        ref.curves.forEach((c, bi) => { for (let k = 0; k < N_PTS; k++) curveDiff = Math.max(curveDiff, Math.abs(gotCurves[bi * N_PTS + k] - c[k])); });
+        const ok = rc === 1 && bandDiff === 0 && curveDiff <= 1e-9;
+        if (!ok) failures++;
+        console.log(`${ok ? "PASS" : "FAIL"} fit_refit passes=${passes} idx=${indices}: bandDiff=${bandDiff.toExponential(2)} curveDiff=${curveDiff.toExponential(2)}`);
+        free(cA); free(tA); free(bA); if (indices) free(iA); free(cosA); free(sinA); free(cos2A); free(sin2A); free(oA6);
+      }
+    }
+    // synthesis tail kernels vs JS transcriptions
+    {
+      const db2magT = (v) => Math.pow(10.0, v / 20.0);
+      const mag2dbT = (v) => 20.0 * Math.log10(Math.max(v, 1e-12));
+      const half = 257;
+      const results = [];
+      for (let r = 0; r < 4; r++) {
+        const a = new Float64Array(half);
+        if (r !== 2) for (let b = 0; b < half; b++) a[b] = 3 * Math.sin(b * 0.07 + r) + (r === 1 && b > 200 ? 30 : 0);
+        results.push(a);
+      }
+      const avgRef = new Float64Array(half);
+      let usedRef = 0;
+      for (const res of results) {
+        let s = 0; for (let b = 0; b < half; b++) s += Math.abs(res[b]);
+        if (s > 0) { usedRef++; for (let b = 0; b < half; b++) avgRef[b] += res[b]; }
+      }
+      if (usedRef > 0) for (let b = 0; b < half; b++) avgRef[b] /= usedRef;
+      const sortedRef = Float64Array.from(avgRef).sort();
+      const medRef = sortedRef[half >> 1];
+      const magRef = Float64Array.from(avgRef, (v) => db2magT(Math.min(medRef + 40, Math.max(medRef - 20, v))));
+      const flatRes = Float64Array.from(results.flatMap((r) => Array.from(r)));
+      const rA = allocWrite(Float64Array, flatRes);
+      const oA = allocOut(Float64Array, half);
+      const used = ex.df_average(rA.ptr, results.length, half, oA.ptr);
+      check("df_average avgMag", oA.read().slice(), magRef, -100);
+      check("df_average used count", Float64Array.from([used]), Float64Array.from([usedRef]), -100);
+      free(rA); free(oA);
+      // df_invert with/without adj+retain
+      const smDf = Float64Array.from(magRef, (v) => v * 1.3);
+      const adj = Float64Array.from({ length: half }, (_, b) => Math.sin(b * 0.05));
+      const ret = Float64Array.from({ length: half }, (_, b) => Math.cos(b * 0.03));
+      const invRefOf = (withAdj, withRet) => {
+        const sm = Float64Array.from(smDf);
+        if (withAdj) for (let b = 0; b < half; b++) sm[b] = db2magT(mag2dbT(sm[b]) + adj[b] * 0.8);
+        const inv = Float64Array.from({ length: half }, (_, b) => db2magT(-mag2dbT(sm[b]) * 1.7));
+        if (withRet) for (let b = 0; b < half; b++) inv[b] = db2magT(mag2dbT(inv[b]) + ret[b]);
+        return inv;
+      };
+      const sA = allocWrite(Float64Array, smDf);
+      const aA = allocWrite(Float64Array, adj);
+      const rA2 = allocWrite(Float64Array, ret);
+      const oI = allocOut(Float64Array, half);
+      ex.df_invert(sA.ptr, aA.ptr, rA2.ptr, half, 1.7, oI.ptr);
+      check("df_invert adj+retain", oI.read().slice(), invRefOf(true, true), -100);
+      ex.df_invert(sA.ptr, 0, 0, half, 1.7, oI.ptr);
+      check("df_invert plain", oI.read().slice(), invRefOf(false, false), -100);
+      free(sA); free(aA); free(rA2); free(oI);
+      // crop_abs_normalize
+      const sig = Float64Array.from({ length: 999 }, (_, i) => Math.sin(i * 0.37) * (i % 7 === 0 ? 2.5 : 0.4));
+      const absRef = new Float64Array(sig.length);
+      let pkRef = 0;
+      for (let i = 0; i < sig.length; i++) { const a = Math.abs(sig[i]); absRef[i] = a; if (a > pkRef) pkRef = a; }
+      if (pkRef > 0) for (let i = 0; i < absRef.length; i++) absRef[i] /= pkRef * 2;
+      const sigA = allocWrite(Float64Array, sig);
+      const absA = allocOut(Float64Array, sig.length);
+      const pkA = allocOut(Float64Array, 1);
+      ex.crop_abs_normalize(sigA.ptr, sig.length, absA.ptr, pkA.ptr);
+      check("crop_abs_normalize abs", absA.read().slice(), absRef, -100);
+      const pkGot = pkA.read()[0];
+      const okPk = pkGot === pkRef;
+      if (!okPk) failures++;
+      console.log(`${okPk ? "PASS" : "FAIL"} crop_abs_normalize peak ${pkGot} vs ${pkRef}`);
+      free(sigA); free(absA); free(pkA);
+      // scale_to_f32 exact
+      const srcF = Float64Array.from({ length: 511 }, (_, i) => Math.sin(i * 1.7) * 3);
+      const scRef = Float32Array.from(srcF, (v) => Math.fround(v * 0.37));
+      const srcA = allocWrite(Float64Array, srcF);
+      const dstA = allocOut(Float32Array, srcF.length);
+      ex.scale_to_f32(srcA.ptr, srcF.length, 0.37, dstA.ptr);
+      const dstGot = dstA.read().slice();
+      let okSc = dstGot.length === scRef.length;
+      for (let i = 0; i < scRef.length && okSc; i++) if (!Object.is(dstGot[i], scRef[i])) okSc = false;
+      check("scale_to_f32 bit-exact", okSc ? scRef : dstGot, scRef, -300);
+      free(srcA); free(dstA);
+      // fade_delay_inplace vs JS loop
+      const nF = 2048, delay = 137;
+      const fadeWin = Float64Array.from({ length: nF }, (_, i) => i < 1000 ? 1 : Math.max(0, 1 - (i - 1000) / 1000));
+      const chRef = Float32Array.from({ length: nF }, (_, i) => Math.sin(i * 0.11) * 0.8);
+      const chGot = Float32Array.from(chRef);
+      for (let i = nF - 1; i >= delay; i--) {
+        const srcIdx = i - delay;
+        chRef[i] = chRef[srcIdx] * (srcIdx < fadeWin.length ? fadeWin[srcIdx] : 0);
+      }
+      chRef.fill(0, 0, Math.min(delay, nF));
+      const chA = allocWrite(Float32Array, chGot);
+      const fwA = allocWrite(Float64Array, fadeWin);
+      ex.fade_delay_inplace(chA.ptr, nF, fwA.ptr, fadeWin.length, delay);
+      const gotCh = chA.view(Float32Array, nF).slice();
+      let okFd = gotCh.length === chRef.length;
+      for (let i = 0; i < nF && okFd; i++) if (!Object.is(gotCh[i], chRef[i])) okFd = false;
+      check("fade_delay_inplace bit-exact", okFd ? chRef : gotCh, chRef, -300);
+      free(chA); free(fwA);
+    }
+    // NPY info/decode vs JS parseNpyArrayBuffer transcription
+    {
+      const buildNpy = (version, descr, shape, values, elemSize) => {
+        const header = `{ 'descr': '${descr}', 'fortran_order': False, 'shape': (${shape.join(", ")}${shape.length === 1 ? "," : ""}), }`;
+        const pad = (v) => { const hlen = version === 1 ? 10 + header.length + 1 : 12 + header.length + 1; const total = Math.ceil(hlen / 64) * 64; return total - hlen; };
+        const headerLen = header.length + 1 + pad();
+        const prefixLen = version === 1 ? 10 : 12;
+        const buf = new ArrayBuffer(prefixLen + headerLen + values.length * elemSize);
+        const u8 = new Uint8Array(buf);
+        u8.set([0x93, 0x4e, 0x55, 0x4d, 0x50, 0x59, version, 0]);
+        const dv = new DataView(buf);
+        if (version === 1) dv.setUint16(8, headerLen, true); else dv.setUint32(8, headerLen, true);
+        u8.set(new TextEncoder().encode(header), prefixLen);
+        u8[prefixLen + header.length] = 10;
+        const dataView = new DataView(buf, prefixLen + headerLen);
+        values.forEach((v, i) => {
+          if (descr.endsWith("f8")) dataView.setFloat64(i * 8, v, true);
+          else if (descr.endsWith("f4")) dataView.setFloat32(i * 4, v, true);
+          else if (descr.endsWith("i4")) dataView.setInt32(i * 4, v, true);
+        });
+        return buf;
+      };
+      const runCase = (name, buf, expectErr) => {
+        const bytesU8 = new Uint8Array(buf);
+        const dA = allocWrite(Uint8Array, bytesU8);
+        const mA = allocOut(Float64Array, 16);
+        const descrA = allocOut(Uint8Array, 32);
+        const rc = ex.npy_info(dA.ptr, bytesU8.byteLength, mA.ptr, descrA.ptr, 32);
+        if (expectErr !== null) {
+          const ok = rc === expectErr;
+          if (!ok) failures++;
+          console.log(`${ok ? "PASS" : "FAIL"} npy ${name}: rc=${rc} want ${expectErr}`);
+          free(dA); free(mA); free(descrA);
+          return;
+        }
+        const meta = mA.read().slice();
+        const dtypeCode = meta[2] | 0, nElems = meta[3] | 0, nDims = meta[4] | 0;
+        const shape = Array.from({ length: nDims }, (_, i) => meta[6 + i]);
+        const descr = new TextDecoder("latin1").decode(new Uint8Array(ex.memory.buffer, descrA.ptr, Math.min(32, meta[5] | 0)));
+        const oA = allocOut(dtypeCode === 1 ? Float64Array : Float32Array, nElems);
+        ex.npy_decode(dA.ptr, bytesU8.byteLength, meta[1], dtypeCode === 1 ? 8 : 4, oA.ptr, nElems);
+        const got = dtypeCode === 1 ? oA.read(Float64Array).slice() : oA.read(Float32Array).slice();
+        free(dA); free(mA); free(descrA); free(oA);
+        return { descr, shape, values: got };
+      };
+      const c1 = runCase("v1 f4 (2,3)", buildNpy(1, "<f4", [2, 3], [0.5, -1.25, 3, 1e-30, 42, -0.0], 4), null);
+      check("npy v1 f4 values", c1 && c1.descr === "<f4" && c1.shape.join() === "2,3" && c1.values[0] === 0.5 && c1.values[5] === 0 && 1 / c1.values[5] === -Infinity ? c1.values : new Float32Array([9]), Float32Array.from([0.5, -1.25, 3, 1e-30, 42, 0]), -300);
+      const c2 = runCase("v2 f8 (5,)", buildNpy(2, "<f8", [5], [Math.PI, -2.5, 0, 1e300, 7], 8), null);
+      check("npy v2 f8 values", c2 && c2.descr === "<f8" && c2.shape.join() === "5" && c2.values[0] === Math.PI ? c2.values : new Float64Array([9]), Float64Array.from([Math.PI, -2.5, 0, 1e300, 7]), -300);
+      const c3 = runCase("v3 f4 0-d", buildNpy(3, "|f4", [], [2.5], 4), null);
+      check("npy v3 |f4 0-d shape", c3 && c3.shape.length === 0 && c3.values[0] === 2.5 ? c3.values : new Float32Array([9]), Float32Array.from([2.5]), -300);
+      runCase("bad magic", new ArrayBuffer(32), 1);
+      runCase("unsupported <i4", buildNpy(1, "<i4", [2], [1, 2], 4), 3);
+      const trunc = buildNpy(1, "<f4", [3], [1, 2, 3], 4);
+      runCase("odd data length", trunc.slice(0, trunc.byteLength - 1), 4);
+    }
   }
   // ---- windowed spectra vs JS oracle (js/brir-fft-and-parsers.js) ----
   function applyAuditoryWindowRef(samples, mode) {

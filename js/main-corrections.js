@@ -91,6 +91,7 @@
       const subCos2W = new Float64Array(nSub);
       const subSin2W = new Float64Array(nSub);
       const freqWeight = new Float64Array(nSub);
+      const subFreqs = new Float64Array(nSub);
       const is1kMask = new Uint8Array(nSub);
       let n1k = 0;
 
@@ -98,6 +99,7 @@
         const idx = subIndices[k];
         lockedAvg[k] = 0.5 * (comp.finalL[idx] + comp.finalR[idx]);
         const f = freqGrid[idx];
+        subFreqs[k] = f;
         const bias = targetBiasFn ? targetBiasFn(f) : 0.0;
         bMid[k] = comp.targetCurve[idx] + bias;
         // Weight 20 Hz-4 kHz fully, 4-12 kHz at 0.65x so broad treble is steered to speaker target, roll off >16 kHz
@@ -114,112 +116,40 @@
       }
 
       const use1kAnchor = state.anchorMode !== "raw" && n1k > 0;
-      const bandGridCache = new Float64Array(nSub);
-
-      const evalBandInto = (band, outArr) => {
-        const c = computeBiquadCoeffs(band.t, band.f, band.g, band.q, fs);
-        if (typeof evalBiquadGridDbWasm === "function" && evalBiquadGridDbWasm(c, subCosW, subSinW, subCos2W, subSin2W, outArr, false)) return;
-        for (let k = 0; k < nSub; k++) {
-          outArr[k] = 10.0 * fastLog10(Math.max(1e-30, evalBiquadMagSq(c, subCosW[k], subSinW[k], subCos2W[k], subSin2W[k])));
-        }
-      };
-
       const evaluateBands = (bands) => {
-        const sumDsp = new Float64Array(nSub);
-        for (let b = 0; b < bands.length; b++) {
-          evalBandInto(bands[b], bandGridCache);
-          for (let k = 0; k < nSub; k++) sumDsp[k] += bandGridCache[k];
-        }
-        let anchorShift = 0.0;
-        if (use1kAnchor) {
-          let s1k = 0.0;
-          for (let k = 0; k < nSub; k++) if (is1kMask[k]) s1k += sumDsp[k];
-          anchorShift = -s1k / n1k;
-        }
-        let loss = 0.0;
-        let outCount = 0;
-        let maxAbsErr = 0.0;
-        let maxErrIdx = 0;
-        let maxErrSigned = 0.0;
-        for (let k = 0; k < nSub; k++) {
-          const wt = freqWeight[k];
-          const y = lockedAvg[k] + sumDsp[k] + anchorShift;
-          const midErr = bMid[k] - y;
-          const absErr = Math.abs(midErr);
-          if (absErr > 0.75 && freqGrid[subIndices[k]] <= 14000) outCount++;
-          loss += wt * (midErr * midErr);
-          const scoreErr = wt * absErr;
-          if (scoreErr > maxAbsErr) {
-            maxAbsErr = scoreErr;
-            maxErrIdx = k;
-            maxErrSigned = midErr;
+        // ash-core fit_eval_bands (identical accumulation order); the JS
+        // loop was deleted with the boot gate (cores awaited at boot).
+        if (typeof fitEvalBandsWasm === "function") {
+          const flat = new Float64Array(bands.length * 4);
+          for (let b = 0; b < bands.length; b++) {
+            flat[4 * b] = bands[b].f;
+            flat[4 * b + 1] = bands[b].g;
+            flat[4 * b + 2] = bands[b].q;
+            flat[4 * b + 3] = bands[b].t === "ls" ? 1 : bands[b].t === "hs" ? 2 : 0;
           }
+          const r = fitEvalBandsWasm(lockedAvg, bMid, freqWeight, subFreqs, fs, flat, is1kMask, use1kAnchor, n1k);
+          if (r) return r;
         }
-        for (let b = 0; b < bands.length; b++) {
-          loss += 0.015 * bands[b].g * bands[b].g;
-        }
-        return { loss, outCount, maxErrIdx, maxErrSigned };
+        throw new Error("ash-core unavailable (optimizer evaluation)");
       };
 
       const optimizeCoordinateDescent = (bands, passes) => {
-        let best = evaluateBands(bands);
-        const fMults = [0.78, 0.90, 0.96, 1.04, 1.11, 1.28];
-        const gDeltas = [-3.0, -1.4, -0.5, -0.2, 0.2, 0.5, 1.4, 3.0];
-        const qMults = [0.72, 0.86, 1.16, 1.38];
-
-        for (let pass = 0; pass < passes; pass++) {
-          let improved = false;
-          for (let b = 0; b < bands.length; b++) {
-            const band = bands[b];
-
-            for (const m of fMults) {
-              const prevF = band.f;
-              const prevQForF = band.q;
-              const maxF = band.t === "hs" ? 12000 : 11000;
-              const candF = Math.max(20, Math.min(maxF, prevF * m));
-              band.f = candF;
-              const maxQForF = band.t === "hs" ? 1.1 : (candF >= 3800 ? 1.25 : 2.5);
-              if (band.q > maxQForF) band.q = maxQForF;
-              const ev = evaluateBands(bands);
-              if (ev.loss < best.loss - 1e-4) {
-                best = ev;
-                improved = true;
-              } else {
-                band.f = prevF;
-                band.q = prevQForF;
-              }
-            }
-
-            for (const d of gDeltas) {
-              const prevG = band.g;
-              const candG = Math.max(-18, Math.min(18, prevG + d));
-              band.g = candG;
-              const ev = evaluateBands(bands);
-              if (ev.loss < best.loss - 1e-4) {
-                best = ev;
-                improved = true;
-              } else {
-                band.g = prevG;
-              }
-            }
-
-            for (const m of qMults) {
-              const prevQ = band.q;
-              const maxQ = band.t === "hs" ? 1.1 : (band.f >= 3800 ? 1.25 : 2.5);
-              const candQ = Math.max(0.5, Math.min(maxQ, prevQ * m));
-              band.q = candQ;
-              const ev = evaluateBands(bands);
-              if (ev.loss < best.loss - 1e-4) {
-                best = ev;
-                improved = true;
-              } else {
-                band.q = prevQ;
-              }
-            }
+        // Whole descent in ash-core (identical candidate order/acceptance).
+        if (typeof fitOptimizeWasm === "function" && bands.length) {
+          const flat = new Float64Array(bands.length * 4);
+          for (let i = 0; i < bands.length; i++) {
+            flat[4 * i] = bands[i].f; flat[4 * i + 1] = bands[i].g; flat[4 * i + 2] = bands[i].q;
+            flat[4 * i + 3] = bands[i].t === "ls" ? 1 : bands[i].t === "hs" ? 2 : 0;
           }
-          if (!improved) break;
+          const r = fitOptimizeWasm(lockedAvg, bMid, freqWeight, subFreqs, fs, flat, is1kMask, use1kAnchor, n1k, passes);
+          if (r) {
+            for (let i = 0; i < bands.length; i++) {
+              bands[i].f = flat[4 * i]; bands[i].g = flat[4 * i + 1]; bands[i].q = flat[4 * i + 2];
+            }
+            return r;
+          }
         }
-        return best;
+        throw new Error("ash-core unavailable (optimizer descent)");
       };
 
       const initialBroadSnapshot = broadBands.map((b) => ({ ...b }));
@@ -362,10 +292,7 @@
         const out = new Float64Array(N_PTS);
         const c = computeBiquadCoeffs(band.t, band.f, band.g, band.q, fs);
         if (typeof evalBiquadGridDbWasm === "function" && evalBiquadGridDbWasm(c, cosW, sinW, cos2W, sin2W, out, false)) return out;
-        for (let k = 0; k < N_PTS; k++) {
-          out[k] = 10.0 * fastLog10(Math.max(1e-30, evalBiquadMagSq(c, cosW[k], sinW[k], cos2W[k], sin2W[k])));
-        }
-        return out;
+        throw new Error("ash-core unavailable (band curve)");
       };
 
       const targetDb = new Float64Array(N_PTS);
@@ -389,79 +316,28 @@
 
       // Fast cached coordinate descent on a subset (or all) of bands against targetDb
       const refitBands = (bands, passes = 3, onlyIndices = null) => {
-        const curves = bands.map(evalBandCurve);
-        const total = new Float64Array(N_PTS);
-        for (let i = 0; i < curves.length; i++) {
-          for (let k = 0; k < N_PTS; k++) total[k] += curves[i][k];
-        }
-
-        const calcRmseFromTotal = (tot) => {
-          let sumSq = 0.0;
-          for (let k = 0; k < N_PTS; k++) {
-            const d = targetDb[k] - tot[k];
-            sumSq += d * d;
+        // Cached-curve descent in ash-core (fit_refit; identical candidate
+        // order/acceptance to the former JS loop).
+        if (typeof fitRefitWasm === "function" && bands.length) {
+          const curves = bands.map(evalBandCurve);
+          const curvesFlat = new Float64Array(bands.length * N_PTS);
+          curves.forEach((c, i) => curvesFlat.set(c, i * N_PTS));
+          const bandsFlat = new Float64Array(bands.length * 4);
+          bands.forEach((b, i) => {
+            bandsFlat[4 * i] = b.f; bandsFlat[4 * i + 1] = b.g; bandsFlat[4 * i + 2] = b.q;
+            const code = RBJ_TYPE_CODE_MAP[(b.t || "pk").toLowerCase()];
+            bandsFlat[4 * i + 3] = code === undefined ? -1 : code;
+          });
+          const r = fitRefitWasm(curvesFlat, targetDb, bandsFlat, onlyIndices, passes, fs, cosW, sinW, cos2W, sin2W);
+          if (r) {
+            bands.forEach((b, i) => {
+              b.f = bandsFlat[4 * i]; b.g = bandsFlat[4 * i + 1]; b.q = bandsFlat[4 * i + 2];
+              curves[i] = curvesFlat.subarray(i * N_PTS, (i + 1) * N_PTS);
+            });
+            return measureError(curves);
           }
-          return sumSq;
-        };
-
-        let bestSumSq = calcRmseFromTotal(total);
-        const fMults = [0.88, 0.94, 0.975, 1.025, 1.06, 1.13];
-        const gDeltas = [-1.6, -0.7, -0.25, -0.08, 0.08, 0.25, 0.7, 1.6];
-        const qMults = [0.76, 0.89, 1.12, 1.31];
-        const indices = onlyIndices || bands.map((_, i) => i);
-        const candTot = new Float64Array(N_PTS);
-
-        for (let pass = 0; pass < passes; pass++) {
-          let improved = false;
-          for (const idx of indices) {
-            const band = bands[idx];
-            const oldCurve = curves[idx];
-            const rest = new Float64Array(N_PTS);
-            for (let k = 0; k < N_PTS; k++) rest[k] = total[k] - oldCurve[k];
-
-            const tryCandidate = (candBand) => {
-              const candCurve = evalBandCurve(candBand);
-              let sq = 0.0;
-              for (let k = 0; k < N_PTS; k++) {
-                const v = rest[k] + candCurve[k];
-                candTot[k] = v;
-                const d = targetDb[k] - v;
-                sq += d * d;
-              }
-              if (sq < bestSumSq - 1e-6) {
-                bestSumSq = sq;
-                curves[idx] = candCurve;
-                total.set(candTot);
-                return true;
-              }
-              return false;
-            };
-
-            // Optimize Gain
-            for (const dg of gDeltas) {
-              const origG = band.g;
-              band.g = Math.max(-24, Math.min(24, origG + dg));
-              if (tryCandidate(band)) improved = true;
-              else band.g = origG;
-            }
-            // Optimize Frequency
-            for (const mf of fMults) {
-              const origF = band.f;
-              band.f = Math.max(20, Math.min(20000, origF * mf));
-              if (tryCandidate(band)) improved = true;
-              else band.f = origF;
-            }
-            // Optimize Q (allow up to 24 so narrow canal resonance peaks stay exact)
-            for (const mq of qMults) {
-              const origQ = band.q;
-              band.q = Math.max(0.2, Math.min(24.0, origQ * mq));
-              if (tryCandidate(band)) improved = true;
-              else band.q = origQ;
-            }
-          }
-          if (!improved) break;
         }
-        return measureError(curves);
+        throw new Error("ash-core unavailable (refit descent)");
       };
 
       // Sort initial bands by frequency

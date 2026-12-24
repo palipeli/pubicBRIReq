@@ -158,17 +158,11 @@
       return { lufs, buffer: rendered };
     }
 
-    function applyGainToAudioBuffer(audioBuffer, gainDb) {
-      if (!audioBuffer || !isFinite(gainDb) || Math.abs(gainDb) <= 1e-5) return audioBuffer;
-      const lin = Math.pow(10.0, gainDb / 20.0);
-      for (let ch = 0; ch < audioBuffer.numberOfChannels; ch++) {
-        const data = audioBuffer.getChannelData(ch);
-        for (let i = 0; i < data.length; i++) {
-          data[i] *= lin;
-        }
-      }
-      return audioBuffer;
-    }
+    // NOTE: rendered stimulus buffers are NOT retained or gain-baked.
+    // Audition re-renders live through the DSP chain with the LUFS match
+    // gain applied as a gain stage (js/audio-engine.js mushraMatchDb ->
+    // mirror match-gain node / briq matchGainDb), so baking gains into
+    // cached AudioBuffers only cost ~66 MB per stimulus of dead RAM.
 
     async function loudnessMatchMushraStimuli(onProgress = null) {
       if (!mushraState.referencePreset || !mushraState.stimuli.length) return false;
@@ -226,12 +220,13 @@
         if (seq !== mushraState.lufsMatchSeq) return false;
         const refLufs = refRes.lufs;
         mushraState.refLufs = refLufs;
-        mushraState.refCachedBuffer = refRes.buffer;
+        mushraState.refCachedBuffer = null; // rendered buffer dropped (see note above)
         if (onProgress) onProgress(1, totalSteps, "REF");
 
         // Renders are independent per stimulus and offline rendering is
         // deterministic, so batches render concurrently (verified
-        // sample-identical); gains are still applied in stimulus order.
+        // sample-identical); match gains are recorded in stimulus order
+        // and applied live at audition (no baked buffers retained).
         const bytesPerRender = Math.max(1, decoded.length * decoded.numberOfChannels * 4);
         const batchSize = Math.max(1, Math.min(4, Math.floor((256 * 1024 * 1024) / bytesPerRender)));
         for (let start = 0; start < mushraState.stimuli.length; start += batchSize) {
@@ -251,7 +246,7 @@
               s.lufsMatchGainDb = 0.0;
               s.lufsAfterMatch = stimLufs;
             }
-            s.cachedBuffer = applyGainToAudioBuffer(results[k].buffer, s.lufsMatchGainDb);
+            s.cachedBuffer = null; // gain applied live at audition, not baked
             if (onProgress) onProgress(start + k + 2, totalSteps, s.key);
           }
         }
@@ -330,16 +325,19 @@
     function analyzePresetMetrics(candidatePreset) {
       const fs = state.sampleRate || 48000;
       const N = 256;
-      const evalIemL = createLogPchipInterpolator(state.iemPointsL);
-      const evalIemR = createLogPchipInterpolator(state.iemPointsR);
-      const arrL = new Float64Array(N);
-      const arrR = new Float64Array(N);
       const freqs = new Float64Array(N);
-      for (let i = 0; i < N; i++) {
-        const f = 20.0 * Math.pow(1000.0, i / (N - 1));
-        freqs[i] = f;
-        arrL[i] = evalIemL(f);
-        arrR[i] = evalIemR(f);
+      for (let i = 0; i < N; i++) freqs[i] = 20.0 * Math.pow(1000.0, i / (N - 1));
+      let arrL = (typeof evalPchipBatchWasm === "function" && evalPchipBatchWasm(state.iemPointsL, freqs)) || null;
+      let arrR = (typeof evalPchipBatchWasm === "function" && evalPchipBatchWasm(state.iemPointsR, freqs)) || null;
+      if (!arrL) {
+        const ev = createLogPchipInterpolator(state.iemPointsL);
+        arrL = new Float64Array(N);
+        for (let i = 0; i < N; i++) arrL[i] = ev(freqs[i]);
+      }
+      if (!arrR) {
+        const ev = createLogPchipInterpolator(state.iemPointsR);
+        arrR = new Float64Array(N);
+        for (let i = 0; i < N; i++) arrR[i] = ev(freqs[i]);
       }
 
       if (candidatePreset?.pipeline) {
@@ -482,11 +480,19 @@
     }
 
     function makeShelfBias(f, fc, gainDb, isHigh = false) {
+      if (typeof appShelfBias === "function") {
+        const w = appShelfBias(f, fc, gainDb, isHigh);
+        if (w !== null && w !== undefined) return w;
+      }
       const ratio = isHigh ? f / fc : fc / f;
       return gainDb / (1.0 + Math.pow(Math.max(1e-4, ratio), -2.4));
     }
 
     function makeBellBias(f, f0, gainDb, q = 1.1) {
+      if (typeof appBellBias === "function") {
+        const w = appBellBias(f, f0, gainDb, q);
+        if (w !== null && w !== undefined) return w;
+      }
       const oct = Math.log2(Math.max(1e-4, f) / f0);
       const bw = 1.0 / Math.max(0.25, q);
       return gainDb * Math.exp(-0.5 * (oct / (0.65 * bw)) ** 2);
@@ -1096,7 +1102,7 @@
       try {
         const cachedBuf = await ashCacheGet(idbKey);
         if (cachedBuf) {
-          const parsed = parseWavBuffer(cachedBuf);
+          const parsed = await parseWavBuffer(cachedBuf);
           let meta = {};
           try {
             const metaBuf = await ashCacheGet(`${idbKey}:meta`);
@@ -1143,7 +1149,7 @@
       };
       mushraState.brirSynthCache.set(cacheKey, desc);
       try {
-        const wavBuf = encode4chWavBuffer(res.channels, res.fs, "32f", false);
+        const wavBuf = await encode4chWavBuffer(res.channels, res.fs, "32f", false);
         if (wavBuf) {
           await ashCachePut(idbKey, wavBuf);
           const { channels: _chs, sofaData: _sofa, ...meta } = desc;
@@ -1223,7 +1229,7 @@
             if (mushraState.brirGenerateCancel) { failOut("Generation cancelled."); return; }
             setProgress(Math.round(((i + 1) / (files.length + 1)) * 40), `Parsing BRIR ${i + 1}/${files.length}: ${files[i].name}`);
             try {
-              const parsed = parseWavBuffer(await files[i].arrayBuffer());
+              const parsed = await parseWavBuffer(await files[i].arrayBuffer());
               pool.push({
                 id: `file:${files[i].name}|${parsed.numFrames}|${parsed.sampleRate}`,
                 label: files[i].name,

@@ -121,9 +121,56 @@
     // Enhanced-only deviation: an LFE speaker row (120 Hz LP, center pair):
     // upmix modes feed it 0.5*(L+R); true modes reroute SUB to it while it
     // is unmuted (muted falls back to upstream C+SUB). Exact = upstream.
+    const UPMIX71_MODE_CODES = { "2.0": 0, upmix71: 1, upmix51: 2, true51: 3, true71: 4, downmix71: 5 };
     function computeUpmix71Routing(cfgIn) {
       const cfg = cfgIn || state.upmix71;
       const mode = upmix71ModeOf(cfg);
+      // WASM routing (native/upmix71 `routing` export; byte-exact vs the
+      // JS body below, which remains the bootstrap fallback).
+      {
+        const ex = upmix71PrepEx("routing");
+        const modeCode = UPMIX71_MODE_CODES[mode];
+        if (ex && modeCode !== undefined && cfg) {
+          let calibP = 0, gdbP = 0, chP = 0, mP = 0, gP = 0, dP = 0;
+          try {
+            const calib = new Float64Array(8);
+            for (let s = 0; s < 8; s++) calib[s] = Number(cfg.calibDelays?.[s]) || 0;
+            calibP = upmix71AllocF64(ex, calib);
+            const gdb = new Float64Array(8);
+            const flags = new Uint8Array(8);
+            UPMIX71_SPEAKERS.forEach((id, s) => {
+              const ch = cfg.channels?.[id];
+              gdb[s] = Number(ch?.gainDb) || 0;
+              flags[s] = (ch ? 1 : 0) | (ch?.muted ? 2 : 0);
+            });
+            gdbP = upmix71AllocF64(ex, gdb);
+            chP = ex.alloc_bytes(8);
+            new Uint8Array(ex.memory.buffer, chP, 8).set(flags);
+            mP = ex.alloc_bytes(64 * 4); gP = ex.alloc_bytes(8 * 4); dP = ex.alloc_bytes(8 * 4);
+            const enhanced = cfg.profile !== "exact";
+            const lfeUnmuted = enhanced && cfg.channels?.LFE && !cfg.channels.LFE.muted;
+            const rc = ex.routing(modeCode, cfg.method !== "A" ? 1 : 0, enhanced ? 1 : 0, lfeUnmuted ? 1 : 0,
+              Number(cfg.sideDelaySamples) || 0, Number(cfg.rearDelaySamples) || 0,
+              calibP, gdbP, chP, mP, gP, dP);
+            if (rc === 1) {
+              return {
+                mode,
+                matrix: Float32Array.from(new Float32Array(ex.memory.buffer, mP, 64)),
+                gains: Float32Array.from(new Float32Array(ex.memory.buffer, gP, 8)),
+                delays: Float32Array.from(new Float32Array(ex.memory.buffer, dP, 8)),
+              };
+            }
+          } catch (_) {}
+          finally {
+            try { if (calibP) ex.free_bytes(calibP, 64); } catch (_) {}
+            try { if (gdbP) ex.free_bytes(gdbP, 64); } catch (_) {}
+            try { if (chP) ex.free_bytes(chP, 8); } catch (_) {}
+            try { if (mP) ex.free_bytes(mP, 256); } catch (_) {}
+            try { if (gP) ex.free_bytes(gP, 32); } catch (_) {}
+            try { if (dP) ex.free_bytes(dP, 32); } catch (_) {}
+          }
+        }
+      }
       const m = new Float32Array(64);
       const set = (s, slot, v) => { m[s * 8 + slot] = v; };
       const delays = new Float32Array(8);
@@ -204,6 +251,15 @@
         : modeOrLayout === "5.1" ? "true51"
         : modeOrLayout === "7.1" ? "upmix71"
         : upmix71ModeOf(cfg);
+      {
+        const ex = upmix71PrepEx("speaker_gain_lin");
+        const modeCode = UPMIX71_MODE_CODES[mode];
+        if (ex && modeCode !== undefined) {
+          try {
+            return ex.speaker_gain_lin(modeCode, spkIdx, Number(ch.gainDb) || 0, 1, cfg.profile !== "exact" ? 1 : 0);
+          } catch (_) {}
+        }
+      }
       if (!upmix71SpeakerActiveForMode(spkIdx, mode, cfg)) return 0;
       return upmix71Db2Lin(Number(ch.gainDb) || 0);
     }
@@ -236,6 +292,25 @@
         })();
       }
       return upmix71CorePromise;
+    }
+    // Non-realtime prep exports on the main-thread core (collapsed render,
+    // direct-attenuation, tail decorrelation, symmetrize, blend, calib).
+    // Each call site keeps its JS implementation as fallback.
+    function upmix71PrepEx(feature) {
+      const ex = upmix71CoreEx;
+      if (!ex || typeof ex.alloc_bytes !== "function" || typeof ex.free_bytes !== "function") return null;
+      if (feature && typeof ex[feature] !== "function") return null;
+      return ex;
+    }
+    function upmix71AllocF32(ex, arr) {
+      const ptr = ex.alloc_bytes(arr.byteLength);
+      new Float32Array(ex.memory.buffer, ptr, arr.length).set(arr);
+      return ptr;
+    }
+    function upmix71AllocF64(ex, arr) {
+      const ptr = ex.alloc_bytes(arr.byteLength);
+      new Float64Array(ex.memory.buffer, ptr, arr.length).set(arr);
+      return ptr;
     }
     function computeUpmix71PeakDbFromIr(layout, freqMode = "all") {
       const ir = upmix71IrCache;
@@ -373,6 +448,24 @@
       const searchN = Math.max(32, Math.min(len, Math.round(0.010 * (fs || 48000))));
       return mainSegs.map((main, ear) => {
         const neigh = neighSegs[ear];
+        {
+          const ex = upmix71PrepEx("blend_neighbor_pair");
+          if (ex) {
+            let mPtr = 0, nPtr = 0, oPtr = 0;
+            try {
+              mPtr = upmix71AllocF32(ex, main); nPtr = upmix71AllocF32(ex, neigh);
+              oPtr = ex.alloc_bytes(len * 4);
+              if (ex.blend_neighbor_pair(mPtr, nPtr, len, searchN, w, oPtr)) {
+                return Float32Array.from(new Float32Array(ex.memory.buffer, oPtr, len));
+              }
+            } catch (_) {}
+            finally {
+              try { if (mPtr) ex.free_bytes(mPtr, len * 4); } catch (_) {}
+              try { if (nPtr) ex.free_bytes(nPtr, len * 4); } catch (_) {}
+              try { if (oPtr) ex.free_bytes(oPtr, len * 4); } catch (_) {}
+            }
+          }
+        }
         const pkM = measureDirectWindow(Float64Array.from(main, (v) => Math.abs(v)), searchN).peak;
         const pkN = measureDirectWindow(Float64Array.from(neigh, (v) => Math.abs(v)), searchN).peak;
         const shift = pkM - pkN;
@@ -490,8 +583,30 @@
       // 120 Hz ringing at `taps` (measured -64 dB rel residual); extend.
       const lfeTail = routing.gains[3] ? Math.round(0.050 * fs) : 0;
       const newTaps = taps + Math.ceil(maxD) + 1 + lfeTail;
-      const out = new Float32Array(16 * newTaps);
       const lpC = computeBiquadCoeffs("lp", 120, 0, 0.7071, fs);
+      let out = null;
+      {
+        const ex = upmix71PrepEx("collapsed_render");
+        if (ex) {
+          const allocs = [];
+          try {
+            const inPtr = upmix71AllocF32(ex, floats.subarray(0, 16 * taps)); allocs.push([inPtr, 16 * taps * 4]);
+            const matPtr = upmix71AllocF64(ex, Float64Array.from(routing.matrix)); allocs.push([matPtr, 64 * 8]);
+            const gPtr = upmix71AllocF64(ex, Float64Array.from(routing.gains)); allocs.push([gPtr, 8 * 8]);
+            const dPtr = upmix71AllocF64(ex, Float64Array.from(routing.delays)); allocs.push([dPtr, 8 * 8]);
+            const lpPtr = upmix71AllocF64(ex, Float64Array.from([lpC.b0, lpC.b1, lpC.b2, lpC.a1, lpC.a2])); allocs.push([lpPtr, 5 * 8]);
+            const outPtr = ex.alloc_bytes(4 * newTaps * 4); allocs.push([outPtr, 4 * newTaps * 4]);
+            const nt = ex.collapsed_render(inPtr, taps, matPtr, gPtr, dPtr, lpPtr, lfeTail, outPtr, newTaps);
+            if (nt === newTaps) {
+              out = new Float32Array(16 * newTaps);
+              out.set(new Float32Array(ex.memory.buffer, outPtr, 4 * newTaps));
+            }
+          } catch (_) { out = null; }
+          finally { for (const [p, n] of allocs) { try { ex.free_bytes(p, n); } catch (_) {} } }
+        }
+      }
+      if (!out) {
+      out = new Float32Array(16 * newTaps);
       for (let b = 0; b < 2; b++) {
         for (let ear = 0; ear < 2; ear++) {
           const acc = out.subarray((b * 2 + ear) * newTaps, (b * 2 + ear + 1) * newTaps);
@@ -523,6 +638,7 @@
             }
           }
         }
+      }
       }
       const p = computeUpmix71Params(fs, newTaps);
       p.fill(0, 0, 64);
@@ -570,6 +686,29 @@
     function computeUpmix71CalibTrims(irSet) {
       const { floats, taps, rate } = irSet;
       const searchN = Math.max(32, Math.min(taps, Math.round(0.010 * rate)));
+      {
+        const ex = upmix71PrepEx("calib_trims");
+        if (ex) {
+          let inPtr = 0, pPtr = 0, tPtr = 0;
+          try {
+            inPtr = upmix71AllocF32(ex, floats.subarray(0, 16 * taps));
+            pPtr = ex.alloc_bytes(64); tPtr = ex.alloc_bytes(64);
+            const median = ex.calib_trims(inPtr, taps, searchN, pPtr, tPtr);
+            if (isFinite(median)) {
+              return {
+                peaks: Float64Array.from(new Float64Array(ex.memory.buffer, pPtr, 8)),
+                trims: Float64Array.from(new Float64Array(ex.memory.buffer, tPtr, 8)),
+                median,
+              };
+            }
+          } catch (_) {}
+          finally {
+            try { if (inPtr) ex.free_bytes(inPtr, 16 * taps * 4); } catch (_) {}
+            try { if (pPtr) ex.free_bytes(pPtr, 64); } catch (_) {}
+            try { if (tPtr) ex.free_bytes(tPtr, 64); } catch (_) {}
+          }
+        }
+      }
       const peakFracOf = (seg) => {
         const win = measureDirectWindow(Float64Array.from(seg, (v) => Math.abs(v)), searchN);
         const p = win.peak;
@@ -863,21 +1002,6 @@
     // ------------------------------------------------------------------
     // HRIR acquisition: ASH grid (same dataset the synthesiser consumes)
     // ------------------------------------------------------------------
-    async function upmix71ResampleMono(samples, srcFs, dstFs) {
-      const src = samples instanceof Float32Array ? samples : Float32Array.from(samples, Number);
-      if (Math.abs(srcFs - dstFs) < 1) return Float32Array.from(src);
-      const dstLen = Math.max(1, Math.ceil((src.length * dstFs) / srcFs));
-      const off = new OfflineAudioContext(1, dstLen, dstFs);
-      const buf = off.createBuffer(1, src.length, srcFs);
-      buf.getChannelData(0).set(src);
-      const node = off.createBufferSource();
-      node.buffer = buf;
-      node.connect(off.destination);
-      node.start(0);
-      const rendered = await off.startRendering();
-      return Float32Array.from(rendered.getChannelData(0));
-    }
-
     function upmix71GridCacheKey(sofa) {
       const dirFixUi = document.getElementById("ashDirCorrectionSelect")?.value || "none";
       return `${sofa.loadedListenerKey || sofa.name || ""}|${sofa.fs}|${dirFixUi}`;
@@ -999,26 +1123,59 @@
         taps = tapsIn;
         floats = Float32Array.from(floatsIn.subarray(0, 16 * taps));
       } else {
-        const rs0 = resampleSignalExactLenAsh(Float64Array.from(floatsIn.subarray(0, tapsIn)), srcFs, rate);
+        // WASM exact-length resample (ash-core resample_poly, same
+        // round-half-even target length) with JS polyphase fallback.
+        const rsPath = (i) => {
+          const seg = floatsIn.subarray(i * tapsIn, (i + 1) * tapsIn);
+          if (typeof resampleExactMainWasm === "function") {
+            const w = resampleExactMainWasm(seg, srcFs, rate);
+            if (w) return w;
+          }
+          throw new Error("ash-core unavailable (upmix IR resample)");
+        };
+        const rs0 = rsPath(0);
         taps = rs0.length;
         floats = new Float32Array(16 * taps);
         floats.set(rs0, 0);
         for (let i = 1; i < 16; i++) {
-          const rs = resampleSignalExactLenAsh(Float64Array.from(floatsIn.subarray(i * tapsIn, (i + 1) * tapsIn)), srcFs, rate);
-          floats.set(rs.subarray(0, taps), i * taps);
+          floats.set(rsPath(i).subarray(0, taps), i * taps);
         }
       }
-      if (cfg.centerSymmetrize && cfg.profile !== "exact") symmetrizeCenterPairInFloats(floats, taps);
+      const wantSym = cfg.centerSymmetrize && cfg.profile !== "exact";
       const fdDb = Number(cfg.frontDirectDb) || 0;
       const cdDb = cfg.profile === "exact" ? 0 : (Number(cfg.centerDirectDb) || 0);
       const decorrelate = cfg.profile !== "exact" && cfg.decorrelateTail !== false;
       if (fdDb < -0.01 || cdDb < -0.01 || decorrelate) {
-        const segs = Array.from({ length: 16 }, (_, i) => floats.subarray(i * taps, (i + 1) * taps));
-        if (fdDb < -0.01) applyFrontDirectAttenuationSegs(segs, rate, fdDb);
-        if (cdDb < -0.01) applyCenterDirectAttenuationSegs(segs, rate, cdDb);
-        // Magnitude-flat allpass diffusion: graph spectra (magnitude-based)
-        // are unaffected to first order, so no graph-side application.
-        if (decorrelate) applyTailDecorrelationSegs(segs, rate);
+        // WASM prep (native/upmix71): stage the set once, run the in-place
+        // prep exports, copy back. JS path below is the fallback.
+        let prepped = false;
+        const pex = upmix71PrepEx("prep_tail_decorrelate");
+        if (pex && typeof pex.prep_direct_attenuation === "function" && typeof pex.prep_symmetrize === "function") {
+          let ptr = 0;
+          try {
+            ptr = pex.alloc_bytes(floats.byteLength);
+            new Float32Array(pex.memory.buffer, ptr, floats.length).set(floats);
+            if (wantSym) pex.prep_symmetrize(ptr, taps);
+            const searchN = Math.max(32, Math.min(taps, Math.round(0.010 * rate)));
+            if (fdDb < -0.01) pex.prep_direct_attenuation(ptr, taps, searchN, upmix71Db2Lin(fdDb), 0);
+            if (cdDb < -0.01) pex.prep_direct_attenuation(ptr, taps, searchN, upmix71Db2Lin(cdDb), 1);
+            if (decorrelate) pex.prep_tail_decorrelate(ptr, taps, rate);
+            floats.set(new Float32Array(pex.memory.buffer, ptr, floats.length));
+            prepped = true;
+          } catch (_) { prepped = false; }
+          if (ptr) { try { pex.free_bytes(ptr, floats.byteLength); } catch (_) {} }
+        }
+        if (!prepped) {
+          if (wantSym) symmetrizeCenterPairInFloats(floats, taps);
+          const segs = Array.from({ length: 16 }, (_, i) => floats.subarray(i * taps, (i + 1) * taps));
+          if (fdDb < -0.01) applyFrontDirectAttenuationSegs(segs, rate, fdDb);
+          if (cdDb < -0.01) applyCenterDirectAttenuationSegs(segs, rate, cdDb);
+          // Magnitude-flat allpass diffusion: graph spectra (magnitude-based)
+          // are unaffected to first order, so no graph-side application.
+          if (decorrelate) applyTailDecorrelationSegs(segs, rate);
+        }
+      } else if (wantSym) {
+        symmetrizeCenterPairInFloats(floats, taps);
       }
       return { floats, taps, rate, key: `${keyBase}|${rate}|${profileKey}|fd${fdDb}|cd${cdDb}|dec${decorrelate ? 1 : 0}` };
     }
@@ -1176,17 +1333,8 @@
       const lpC = computeBiquadCoeffs("lp", 120, 0, 0.7071, lpFs);
       const lpMagSq = new Float64Array(GRID_SIZE);
       const lpHre = new Float64Array(GRID_SIZE), lpHim = new Float64Array(GRID_SIZE);
-      for (let i = 0; i < GRID_SIZE; i++) {
-        const w = 2 * Math.PI * freqGrid[i] / lpFs;
-        const c1 = Math.cos(w), s1 = Math.sin(w), c2 = Math.cos(2 * w), s2 = Math.sin(2 * w);
-        lpMagSq[i] = evalBiquadMagSq(lpC, c1, s1, c2, s2);
-        const br = lpC.b0 + lpC.b1 * c1 + lpC.b2 * c2;
-        const bi = -(lpC.b1 * s1 + lpC.b2 * s2);
-        const ar = 1 + lpC.a1 * c1 + lpC.a2 * c2;
-        const ai = -(lpC.a1 * s1 + lpC.a2 * s2);
-        const den = ar * ar + ai * ai || 1e-30;
-        lpHre[i] = (br * ar + bi * ai) / den;
-        lpHim[i] = (bi * ar - br * ai) / den;
+      if (!(typeof evalBiquadComplexWasm === "function" && evalBiquadComplexWasm(lpC, freqGrid, lpFs, lpHre, lpHim, lpMagSq))) {
+        throw new Error("ash-core unavailable (LFE complex response)");
       }
       const mode = state.brirSumMode;
       const magSqL = new Float64Array(GRID_SIZE), magSqR = new Float64Array(GRID_SIZE);

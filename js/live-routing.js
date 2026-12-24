@@ -1176,9 +1176,15 @@
 
     function maybeAutoSuspendContext() {
       const ctx = audioEngine.ctx;
-      if (!ctx || ctx.state !== "running" || !loadLivePrefs().suspendIdle) return;
-      if (liveRoutingState.active || !audioEl.paused) return;
-      if (performance.now() - (liveRoutingState.lastActivityTs || 0) < 60000) return;
+      const idleMs = performance.now() - (liveRoutingState.lastActivityTs || 0);
+      let should = null;
+      if (typeof appShouldAutoSuspend === "function") {
+        should = appShouldAutoSuspend(!!ctx && ctx.state === "running", loadLivePrefs().suspendIdle !== false, liveRoutingState.active, audioEl.paused, idleMs);
+      }
+      if (should === null) {
+        should = !!ctx && ctx.state === "running" && loadLivePrefs().suspendIdle !== false && !liveRoutingState.active && !!audioEl.paused && idleMs >= 60000;
+      }
+      if (!should) return;
       ctx.suspend().then(() => {
         // Conditions may have changed while suspend() was in flight
         // (live started / playback began): undo instead of flagging.
@@ -1272,6 +1278,24 @@
     //   c) currentTime advancing but getOutputTimestamp().contextTime
     //      frozen (destination not pulling frames).
     // Two consecutive stuck samples trigger the coordinator ladder.
+    // Wedge classification lives in app-core (wedge_decide); JS owns the
+    // detector state writes, logging and the recovery ladder. The inline
+    // classifier below mirrors it exactly as the bootstrap fallback.
+    function wedgeClassifyJs(gateOpen, stateCode, hasLast, advanced, wallDelta, outTsDelta, stuckCount, busy, sinceRecovery) {
+      if (!gateOpen) return 0;
+      let stuck = false;
+      if (stateCode === 1) stuck = true;
+      else if (stateCode === 0) {
+        if (!hasLast) return 1;
+        if (advanced < 0.05) stuck = true;
+        else if (wallDelta >= 400 && isFinite(outTsDelta) && outTsDelta < 0.02) stuck = true;
+      } else return 0;
+      if (!stuck) return 0;
+      if (stuckCount + 1 < 2) return 2;
+      if (busy) return 2;
+      if (sinceRecovery < 8000) return 2;
+      return 3;
+    }
     function detectAndRecoverWedge() {
       const ctx = audioEngine.ctx;
       const shouldFlow = liveRoutingState.active || (!audioEl.paused && !audioEl.ended);
@@ -1281,53 +1305,58 @@
         liveRoutingState.wedgeLastContextTime = null;
         liveRoutingState.wedgeLastSampleTs = 0;
       };
-      if (!shouldFlow || !ctx || ctx.state === "closed" || liveRoutingState.autoSuspended) {
+      const gateOpen = shouldFlow && !!ctx && ctx.state !== "closed" && !liveRoutingState.autoSuspended;
+      if (!gateOpen) {
         reset();
         return;
       }
       const wallNow = performance.now();
       const wallDelta = liveRoutingState.wedgeLastSampleTs ? wallNow - liveRoutingState.wedgeLastSampleTs : 0;
-      let stuck = false;
-      if (ctx.state === "suspended" || ctx.state === "interrupted") {
-        stuck = true;
+      const stateCode = ctx.state === "running" ? 0 : (ctx.state === "suspended" || ctx.state === "interrupted") ? 1 : 2;
+      const hasLast = liveRoutingState.wedgeLastTime != null;
+      const advanced = stateCode === 0 && hasLast ? ctx.currentTime - liveRoutingState.wedgeLastTime : 0;
+      // The ~1 s output-timestamp check reads (and stores) contextTime
+      // exactly as before; only the classification moved to app-core.
+      let outTsDelta = NaN;
+      if (stateCode === 0 && hasLast && advanced >= 0.05 && wallDelta >= 400) {
+        try {
+          const ct = ctx.getOutputTimestamp().contextTime;
+          const lastCt = liveRoutingState.wedgeLastContextTime;
+          liveRoutingState.wedgeLastContextTime = ct;
+          if (lastCt != null) outTsDelta = ct - lastCt;
+        } catch (_) {}
+      }
+      const busy = !!(liveRoutingState.wedgeRecoveryInFlight || liveRoutingState.recoveryPromise || liveRoutingState.inRecoveryLadder);
+      const sinceRecovery = Date.now() - (liveRoutingState.wedgeLastRecoveryTs || 0);
+      let action = null;
+      if (typeof appWedgeDecide === "function") {
+        action = appWedgeDecide(true, stateCode, hasLast, advanced, wallDelta, outTsDelta, liveRoutingState.wedgeStuckCount || 0, busy, sinceRecovery);
+      }
+      if (action === null || action === undefined) {
+        action = wedgeClassifyJs(true, stateCode, hasLast, advanced, wallDelta, outTsDelta, liveRoutingState.wedgeStuckCount || 0, busy, sinceRecovery);
+      }
+      if (action === 0) { // RESET (not stuck / unusable state)
+        reset();
+        return;
+      }
+      if (action === 1) { // SEED (first running sample)
+        liveRoutingState.wedgeLastTime = ctx.currentTime;
+        liveRoutingState.wedgeLastSampleTs = wallNow;
+        try { liveRoutingState.wedgeLastContextTime = ctx.getOutputTimestamp().contextTime; } catch (_) { liveRoutingState.wedgeLastContextTime = null; }
+        return;
+      }
+      // WAIT (stuck counted) or TRIGGER: apply the sampled-state writes.
+      if (stateCode === 1) {
         liveRoutingState.wedgeLastTime = ctx.currentTime;
         liveRoutingState.wedgeLastContextTime = null;
-      } else if (ctx.state === "running") {
-        const now = ctx.currentTime;
-        const last = liveRoutingState.wedgeLastTime;
-        if (last == null) {
-          liveRoutingState.wedgeLastTime = now;
-          liveRoutingState.wedgeLastSampleTs = wallNow;
-          try { liveRoutingState.wedgeLastContextTime = ctx.getOutputTimestamp().contextTime; } catch (_) { liveRoutingState.wedgeLastContextTime = null; }
-          return;
-        }
-        const advanced = now - last;
-        liveRoutingState.wedgeLastTime = now;
-        if (advanced < 0.05) {
-          stuck = true;
-        } else {
-          // contextTime check only meaningful on ~1 s spaced samples.
-          if (wallDelta >= 400) {
-            try {
-              const ct = ctx.getOutputTimestamp().contextTime;
-              const lastCt = liveRoutingState.wedgeLastContextTime;
-              liveRoutingState.wedgeLastContextTime = ct;
-              if (lastCt != null && (ct - lastCt) < 0.02) stuck = true;
-            } catch (_) {}
-          }
-        }
       } else {
-        reset();
-        return;
+        liveRoutingState.wedgeLastTime = ctx.currentTime;
       }
       liveRoutingState.wedgeLastSampleTs = wallNow;
-      if (stuck) {
-        liveRoutingState.wedgeStuckCount = (liveRoutingState.wedgeStuckCount || 0) + 1;
-      } else {
-        reset();
-        return;
-      }
-      if (liveRoutingState.wedgeStuckCount < 2) return;
+      liveRoutingState.wedgeStuckCount = (liveRoutingState.wedgeStuckCount || 0) + 1;
+      if (action !== 3) return;
+      // TRIGGER: recovery ladder (busy/8 s gates already applied by the
+      // classifier; re-checked here as before).
       if (liveRoutingState.wedgeRecoveryInFlight || liveRoutingState.recoveryPromise || liveRoutingState.inRecoveryLadder) return;
       const ts = Date.now();
       if (ts - (liveRoutingState.wedgeLastRecoveryTs || 0) < 8000) return;
@@ -1467,7 +1496,7 @@
       if (rateSel && [60, 30, 10].includes(parseInt(prefs.meterFps, 10))) rateSel.value = String(prefs.meterFps);
       if (saverChk) saverChk.checked = !!prefs.powerSaver;
       if (awakeChk) awakeChk.checked = !!prefs.keepAwake;
-      if (suspendChk) suspendChk.checked = !!prefs.suspendIdle;
+      if (suspendChk) suspendChk.checked = prefs.suspendIdle !== false;
       liveRoutingState.lastActivityTs = performance.now();
 
       try {
@@ -1512,7 +1541,7 @@
       audioEl.addEventListener("pause", () => { liveRoutingState.lastActivityTs = performance.now(); });
       document.addEventListener("visibilitychange", () => {
         if (document.visibilityState === "hidden") {
-          if (loadLivePrefs().suspendIdle && !liveRoutingState.active && audioEl.paused && audioEngine.ctx?.state === "running") {
+          if (loadLivePrefs().suspendIdle !== false && !liveRoutingState.active && audioEl.paused && audioEngine.ctx?.state === "running") {
             const ctxNow = audioEngine.ctx;
             ctxNow.suspend().then(() => {
               if (document.visibilityState !== "hidden" || liveRoutingState.active || !audioEl.paused) ctxNow.resume().catch(() => {});
