@@ -1187,30 +1187,6 @@
       return { elevs: [-30, -15, 0, 15, 30], azims };
     }
 
-    // scipy.signal.butter(..., output='sos') equivalent: digital Butterworth
-    // SOS sections via bilinear transform of the analog prototype.
-    function getCropIndexRelativeAsh(absArr, thresholdDb, tailIgnore = 0, headIgnore = 0, minFloorDb = -140.0) {
-      const arrayLen = absArr.length;
-      if (arrayLen === 0) return 0;
-      tailIgnore = Math.min(tailIgnore, arrayLen >> 1);
-      headIgnore = Math.max(0, Math.min(headIgnore, arrayLen - 1));
-      const validLen = arrayLen - tailIgnore;
-      if (validLen <= 0) return 0;
-      if (headIgnore >= validLen) return 0;
-      let peak = 0;
-      for (let i = headIgnore; i < validLen; i++) if (absArr[i] > peak) peak = absArr[i];
-      if (peak <= 0) return 0;
-      const thrDb = Math.max(thresholdDb, minFloorDb);
-      const thr = peak * Math.pow(10.0, thrDb / 20.0);
-      let lastIdx = -1;
-      for (let i = validLen - 1; i >= 0; i--) {
-        if (absArr[i] > thr) { lastIdx = i; break; }
-      }
-      if (lastIdx < 0) return 0;
-      if (tailIgnore > 0 && lastIdx === validLen - 1) return arrayLen - 1;
-      return lastIdx;
-    }
-
     // Upstream reverberation fade-out window (brir_generation.py): with
     // fade_start>0, unity then a 4000-sample Hann fade starting at
     // fade_start*0.95 ms; otherwise unity to 0.9*nFft then Hann to zero.
@@ -1287,12 +1263,27 @@
     // on a missing dict entry, and silently dropping an EQ component changes
     // the sound. Returns null only for local-only keys with no upstream row
     // (bk1974/tilt1db legacy room targets, handled by biquads in js/ash-synthesis.js).
-    async function fetchAshEqFir(kind, key) {
+    function fetchAshEqFir(kind, key) {
+      if (kind === "room" && key === "user") {
+        if (!ashState.userRoomTargetFir) return Promise.reject(new Error("User room target .npy not uploaded."));
+        return Promise.resolve(ashState.userRoomTargetFir);
+      }
+      return ashCachedRow(`${kind}|${key}`, () => fetchAshEqFirRow(kind, key));
+    }
+
+    // Parsed EQ rows, a few kB each (the full matrices are not kept).
+    const ashRowCache = new Map();
+    function ashCachedRow(id, load) {
+      if (!ashRowCache.has(id)) {
+        const p = load();
+        p.catch(() => { if (ashRowCache.get(id) === p) ashRowCache.delete(id); });
+        ashRowCache.set(id, p);
+      }
+      return ashRowCache.get(id);
+    }
+
+    async function fetchAshEqFirRow(kind, key) {
       if (kind === "room") {
-        if (key === "user") {
-          if (!ashState.userRoomTargetFir) throw new Error("User room target .npy not uploaded.");
-          return ashState.userRoomTargetFir;
-        }
         const idx = ASH_ROOM_TARGET_FIR_INDEX[key];
         if (idx === undefined) return null;
         const path = "data/interim/room_targets/room_targets_firs.npy";
@@ -1324,11 +1315,21 @@
 
     // Upstream LF-extension BRIRs: data/interim/lf_brir/lf_brir_dataset_<a-p>.npy,
     // shape [2, N] at 44100 Hz (L/R ear responses, direction-independent).
-    async function fetchAshLfBrir(key) {
+    let ashLfBrirCache = null; // { key, rows }
+    function fetchAshLfBrir(key) {
       if (key === "user") {
-        if (!ashState.userSubChs) throw new Error("User LF-extension .npy not uploaded.");
-        return ashState.userSubChs;
+        if (!ashState.userSubChs) return Promise.reject(new Error("User LF-extension .npy not uploaded."));
+        return Promise.resolve(ashState.userSubChs);
       }
+      if (!ashLfBrirCache || ashLfBrirCache.key !== key) {
+        const entry = { key, rows: fetchAshLfBrirRows(key) };
+        entry.rows.catch(() => { if (ashLfBrirCache === entry) ashLfBrirCache = null; });
+        ashLfBrirCache = entry;
+      }
+      return ashLfBrirCache.rows;
+    }
+
+    async function fetchAshLfBrirRows(key) {
       const letter = String(key || "").replace(/^resp_/, "");
       if (!/^[a-p]$/.test(letter)) throw new Error(`Unknown LF-extension key: ${key}`);
       const path = `data/interim/lf_brir/lf_brir_dataset_${letter}.npy`;
@@ -1384,8 +1385,12 @@
     // Upstream 'low_frequency_roll-off_compensation.wav'; when the option is
     // off upstream convolve data_lf_comp_eq=impulse[0:32] (a delta), so we
     // return a single delta tap in that case.
-    async function fetchAshHpRolloffFir(enabled) {
-      if (!enabled) return new Float64Array([1.0]);
+    function fetchAshHpRolloffFir(enabled) {
+      if (!enabled) return Promise.resolve(new Float64Array([1.0]));
+      return ashCachedRow("hpRolloff", fetchAshHpRolloffRow);
+    }
+
+    async function fetchAshHpRolloffRow() {
       const { buf } = await fetchAshArrayBuffer(`${ASH_GITHUB_RAW_BASE}data/interim/low_frequency_roll-off_compensation.wav`);
       const row = parseMonoWavFir(buf);
       if (!row) throw new Error("Could not parse ASH low_frequency_roll-off_compensation.wav");
@@ -1409,7 +1414,25 @@
     for (let a = 0; a < 360; a += 5) ASH_GRID_AZIMS.push(a);
     const ASH_TOTAL_SAMPLES_HRIR = 256;
 
+    let ashGridCache = null; // { src, key, built }
+    function releaseAshDatasetCaches() {
+      ashGridCache = ashLfBrirCache = null;
+    }
+
+    // The grid depends only on the dataset and these options; callers get
+    // their own copy to scale/mirror in place.
     async function buildAshHrirGridDataset(src, opts) {
+      const key = JSON.stringify([opts.dirFixUi, Boolean(opts.preprocessed),
+        opts.lfSuppression ? [opts.suppCutoffHz, Boolean(opts.suppZeroPhase)] : null]);
+      let entry = ashGridCache;
+      if (!entry || entry.src !== src || entry.key !== key) {
+        entry = { src, key, built: await buildAshHrirGridFromSofa(src, opts) };
+        ashGridCache = entry;
+      }
+      return { ...entry.built, grid: ashGridFromFlat(entry.built.grid._flat.slice()) };
+    }
+
+    async function buildAshHrirGridFromSofa(src, opts) {
       // Released listener IRs (idle-memory lifecycle) reload on demand from
       // the parsed IDB cache / persisted user blob before staging.
       if (src && !src.irFlat) {

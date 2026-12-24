@@ -396,8 +396,6 @@ async function ashWHandleWasm(m, progress) {
       awFree(ex, eA); awFree(ex, oA);
       return { eis, flat, transfer: [flat.buffer] };
     }
-    case "scaleRows": ex.scale_rows(m.factor); return {};
-    case "forceSymmetry": ex.force_symmetry(m.mode === "Mirror Left" ? 1 : 0); return {};
     case "roundRows": return {}; // grid is native f32 in the core
     case "dfEqRows": {
       const eis = ashSortedPresent();
@@ -521,25 +519,6 @@ async function ashWHandleWasm(m, progress) {
       } finally { awFree(ex, dA); }
       return { peak };
     }
-    case "postPeakBatch": {
-      let peak = 0;
-      const items = m.items;
-      for (let s = 0; s < items.length; s += 8) {
-        const chunk = items.slice(s, s + 8);
-        const dA = awOut(ex, Float32Array, chunk.length * (1 + 2 * ASH_TOTAL_SAMPLES_HRIR));
-        const v = dA.read();
-        chunk.forEach((item, i) => {
-          const base = i * (1 + 2 * ASH_TOTAL_SAMPLES_HRIR);
-          v[base] = item.azDeg;
-          v.set(item.L, base + 1);
-          v.set(item.R, base + 1 + ASH_TOTAL_SAMPLES_HRIR);
-        });
-        peak = Math.max(peak, ex.post_peak_items(dA.ptr, chunk.length));
-        awFree(ex, dA);
-        progress((s + chunk.length) / Math.max(1, items.length), "Stage 6/6: Computing export peak over post grid...");
-      }
-      return { peak };
-    }
     case "postPeak": {
       let peak = 0;
       const totalDirs = Math.max(1, m.gridEis.length * m.postAzims.length);
@@ -651,23 +630,6 @@ async function ashWHandleWasm(m, progress) {
       awFree(ex, oA);
       return { sumDb, count };
     }
-    case "alignSubBrir": {
-      const lpSos = designButterworthSosAsh(m.fCrossover, 44100, Math.max(1, Math.trunc(m.orderVar / 2)), "lp");
-      const subA = m.subFlat ? awAlloc(ex, Float32Array, m.subFlat) : awPackFlat(ex, m.subIr, m.nFft);
-      const brA = awAlloc(ex, Float32Array, m.brirSample);
-      const lpA = awAlloc(ex, Float64Array, ashFlattenSos(lpSos));
-      const oA = awOut(ex, Float32Array, 2 * m.nFft);
-      try {
-        ex.align_sub_brir(subA.ptr, brA.ptr, lpA.ptr, lpSos.length, m.fCrossover, m.nFft, oA.ptr);
-      } finally { awFree(ex, subA); awFree(ex, brA); awFree(ex, lpA); }
-      const ov = oA.read();
-      const subIr = [
-        Float64Array.from(ov.subarray(0, m.nFft)),
-        Float64Array.from(ov.subarray(m.nFft, 2 * m.nFft)),
-      ];
-      awFree(ex, oA);
-      return { subIr, transfer: [subIr[0].buffer, subIr[1].buffer] };
-    }
     case "analyzeBrir": {
       const { rawChs, fs, channelOrder, timeWindow, irParams } = m;
       const freqGridArr = m.freqGridArr || m.freqGrid;
@@ -752,10 +714,12 @@ async function ashWHandleWasm(m, progress) {
     }
     case "setGrid": {
       if (m.eis && typeof ex.grid_row_write_ptr === "function") {
-        const per = ASH_GRID_AZIMS.length * 2 * ASH_TOTAL_SAMPLES_HRIR;
+        // Rows may cover only azimuths [az0, az0 + n) (setGridShards).
+        const per = m.flat.length / m.eis.length;
+        const byteOff = (m.az0 || 0) * 2 * ASH_TOTAL_SAMPLES_HRIR * 4;
         for (let k = 0; k < m.eis.length; k++) {
-          const ptr = ex.grid_row_write_ptr(m.eis[k]);
-          if (ptr) new Float32Array(ex.memory.buffer, ptr, per).set(m.flat.subarray(k * per, (k + 1) * per));
+          const ptr = ex.grid_row_write_ptr(m.eis[k]) + byteOff;
+          if (ptr > byteOff) new Float32Array(ex.memory.buffer, ptr, per).set(m.flat.subarray(k * per, (k + 1) * per));
         }
       } else if (typeof ex.grid_write_ptr === "function") {
         const ptr = ex.grid_write_ptr();
@@ -767,19 +731,23 @@ async function ashWHandleWasm(m, progress) {
       }
       return {};
     }
-    case "dfCalibTiles": {
-      const partials = []; const transfer = [];
+    // Room group spectra + early samples/energies for js/ash-webgpu.js.
+    case "roomSpecs": {
+      const per = 4 * DF_HALF_W + 2 * 1536;
+      const oA = awOut(ex, Float32Array, per);
+      const specs = new Float32Array(m.groups.length * per);
+      m.groups.forEach((g, i) => { ex.room_base_spec(g, oA.ptr); specs.set(oA.read(), i * per); });
+      awFree(ex, oA);
+      return { specs, transfer: [specs.buffer] };
+    }
+    case "dfCalibSum": {
+      const eA = awAlloc(ex, Int32Array, m.eis);
       const oA = awOut(ex, Float32Array, DF_HALF_W);
-      try {
-        m.tiles.forEach((tile, ti) => {
-          ex.df_calib_range(tile.ei, tile.az0, tile.az1, oA.ptr);
-          const sumDb = oA.read().slice();
-          partials.push({ ei: tile.ei, az0: tile.az0, sumDb, count: (tile.az1 - tile.az0) * 2 });
-          transfer.push(sumDb.buffer);
-          progress((ti + 1) / Math.max(1, m.tiles.length), "Stage 5/6: Integrated DF calibration (648-dir grid)...");
-        });
-      } finally { awFree(ex, oA); }
-      return { partials, transfer };
+      try { ex.df_calib_sum(eA.ptr, m.eis.length, m.az0, m.az1, oA.ptr); }
+      finally { awFree(ex, eA); }
+      const sumDb = oA.read().slice();
+      awFree(ex, oA);
+      return { sumDb, count: m.eis.length * (m.az1 - m.az0) * 2, transfer: [sumDb.buffer] };
     }
     case "setCtfRef": {
       const a = awAlloc(ex, Float32Array, m.values);

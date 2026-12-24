@@ -405,6 +405,13 @@ function bench(name, iters, fn) {
   return (performance.now() - t) / iters;
 }
 
+function checkExact(name, got, ref) {
+  let bad = got.length === ref.length ? 0 : 1;
+  for (let i = 0; i < ref.length && !bad; i++) if (got[i] !== ref[i]) bad = 1;
+  console.log(`${bad ? "FAIL" : "PASS"} ${name}: bit-exact`);
+  if (bad) failures++;
+}
+
 // ---------- FFT ----------
 for (const n of [256, 4096, 65536, 262144]) {
   const x = new Float32Array(n);
@@ -449,6 +456,20 @@ for (const n of [512, 65536]) {
   }
 }
 
+// Zero-pruned 65536 paths must give the bits of the dense transform.
+for (const m of [1, 900, 2049, 3500, 5000, 7999, 12000, 40001]) {
+  const nf = 65536, dense = new Float32Array(nf);
+  for (let i = 0; i < m; i++) dense[i] = rnd() * Math.exp(-i / 700);
+  const magOf = (x) => {
+    const A = allocWrite(Float32Array, x); const O = allocOut(Float32Array, nf / 2 + 1);
+    ex.rfft_magnitude(A.ptr, x.length, nf, O.ptr);
+    const out = O.read().slice(); free(A); free(O); return out;
+  };
+  const full = magOf(dense);
+  checkExact(`rfft 65536 pruned m=${m}`, magOf(dense.slice(0, m)), full);
+  if (m === 5000) check("rfft 65536 dense vs js", full, rfftMagRef(Float64Array.from(dense), nf), -90);
+}
+
 // ---------- SOS ----------
 const sosSections = [
   { b0: 0.28, b1: 0.42, b2: 0.15, a1: -1.12, a2: 0.31 },
@@ -465,6 +486,17 @@ const sosFlat = new Float64Array(sosSections.flatMap(s => [s.b0, s.b1, s.b2, s.a
   ex.sos_filtfilt_inplace(A2.ptr, x.length, S2.ptr, sosSections.length);
   const got2 = A2.view(Float32Array, x.length).slice(); free(A2); free(S2);
   check("sos_filtfilt", got2, sosFiltfiltRef(x, sosSections), -85);
+  // The pair kernel must give the bits of two single-channel runs.
+  const y = x.map((v, i) => rnd() * 0.1 + (i ? 0 : v));
+  for (const [fb, ref] of [[0, ex.sos_filter_inplace], [1, ex.sos_filtfilt_inplace]]) {
+    const S3 = allocWrite(Float64Array, sosFlat);
+    const [L, R, L1, R1] = [x, y, x, y].map((v) => allocWrite(Float32Array, v));
+    ex.sos_filter_pair_inplace(L.ptr, R.ptr, x.length, S3.ptr, sosSections.length, fb);
+    for (const a of [L1, R1]) ref(a.ptr, x.length, S3.ptr, sosSections.length);
+    checkExact(`sos pair fb=${fb} L`, L.view().slice(), L1.view().slice());
+    checkExact(`sos pair fb=${fb} R`, R.view().slice(), R1.view().slice());
+    for (const a of [S3, L, R, L1, R1]) free(a);
+  }
 }
 
 // ---------- Gaussian ----------
@@ -628,6 +660,34 @@ const sosFlat = new Float64Array(sosSections.flatMap(s => [s.b0, s.b1, s.b2, s.a
     });
     bench("js octave_smoothing 1oct", 200, () => { octaveSmoothingRef(arr, 1, "logdb", stepOct); });
   }
+}
+
+// ---------- EQ design chain (chain.rs) vs the single kernels ----------
+{
+  const n = 32769;
+  const avgDb = new Float64Array(n);
+  for (let i = 0; i < n; i++) avgDb[i] = -20 + 8 * Math.sin(Math.log2(i + 2)) + rnd();
+  const target = new Float32Array(600); for (let i = 0; i < 600; i++) target[i] = (i === 0 ? 1 : 0) + rnd() * 0.05 * Math.exp(-i / 60);
+  const run = (fn, arr, outN) => {
+    const A = allocWrite(Float64Array, arr); const O = allocOut(Float32Array, outN);
+    fn(A.ptr, O.ptr);
+    const out = Float64Array.from(O.read()); free(A); free(O); return out;
+  };
+  const med = Float64Array.from(avgDb).sort()[n >> 1];
+  let mag = avgDb.map((v) => 10 ** (Math.min(med + 40, Math.max(med - 20, v)) / 20));
+  mag = run((a, o) => ex.level_spectrum_ends(a, n, 10, 19500, 65536, 44100, 0, o), mag, n);
+  for (const f of [12, 6]) mag = run((a, o) => ex.smooth_gaussian_octave(a, n, f, o), mag, n);
+  const inv = mag.map((v) => 1 / v);
+  const fir = run((a, o) => ex.build_min_phase_filter(a, n, 65536, 2048, 0, o, 2048), inv, 2048);
+  const ref = new Float64Array(2048 + 599);
+  for (let i = 0; i < 2048; i++) for (let k = 0; k < 600; k++) ref[i + k] += fir[i] * target[k];
+  const A = allocWrite(Float64Array, avgDb), T = allocWrite(Float32Array, target);
+  const P = allocWrite(Float64Array, Float64Array.of(10, 19500, 44100, 6, 1, 2048, 0));
+  const len = ex.eq_design(A.ptr, P.ptr, 0, 0, T.ptr, 600, 0);
+  check("eq_design", new Float32Array(ex.memory.buffer, ex.eq_ptr(), len).slice(), ref, -80);
+  if (len !== ref.length) { console.log(`FAIL eq_design length ${len}`); failures++; }
+  bench("wasm eq_design", 20, () => ex.eq_design(A.ptr, P.ptr, 0, 0, T.ptr, 600, 0));
+  for (const x of [A, T, P]) free(x);
 }
 
 // ---------- Resample ----------
@@ -823,6 +883,14 @@ const sosFlat = new Float64Array(sosSections.flatMap(s => [s.b0, s.b1, s.b2, s.a
   const peakRel = Math.abs(peak - refPeak) / refPeak;
   console.log(`${peakRel < 1e-3 ? "PASS" : "FAIL"} session post_peak_items: wasm ${peak} ref ${refPeak} relDiff ${peakRel.toExponential(2)}`);
   if (peakRel >= 1e-3) failures++;
+  // Same directions grid-resident, with hopeless directions skipped.
+  {
+    const D = allocWrite(Int32Array, new Int32Array([12, 6, 12, 18]));
+    const ok = ex.post_peak_grid_dirs(D.ptr, 2) === peak;
+    free(D);
+    console.log(`${ok ? "PASS" : "FAIL"} session post_peak_grid_dirs`);
+    if (!ok) failures++;
+  }
 
   // compute_pairs
   const meta = new Float32Array([12, 30, 1, 1.0, 12, 90, 1, 0.5]);
@@ -890,6 +958,14 @@ const sosFlat = new Float64Array(sosSections.flatMap(s => [s.b0, s.b1, s.b2, s.a
       for (let b = 0; b < 32769; b++) refPart[b] += 20 * Math.log10(Math.max(mag[b], 1e-12));
     }
     check("session df_calib_range tile", gotR, refPart, -80);
+    // df_calib_sum = the same tile accumulated over several elevations.
+    {
+      const E = allocWrite(Int32Array, new Int32Array([12, 12, 12, 12, 12]));
+      const SO = allocOut(Float32Array, 32769);
+      ex.df_calib_sum(E.ptr, 5, 10, 20, SO.ptr);
+      check("session df_calib_sum", SO.read().slice(), refPart.map((v) => v * 5), -80);
+      free(E); free(SO);
+    }
   }
 
   // Sharded SOFA init: positions -> nearest_rows -> subset upload must

@@ -6,7 +6,7 @@
 //!   Room sector IRs + LF crossover + sub IR (+ EQ + legacy biquads) are
 //!   precomputed ONCE per sector/ear (2..14 channels instead of 1,800..3,600).
 //!   Per-direction work processes only the 256-sample HRIR via sparse SOS
-//!   ring-down (`sos_filter_sparse_cell`), pruned 256->65536 RFFT (when LF
+//!   ring-down (`sos_filter_sparse_pair`), pruned 256->65536 RFFT (when LF
 //!   inactive), and small-FFT EQ convolution (typically 8192 instead of 65536/131072).
 //! - Precomputed sector-EQ suffix maxima allow `post_peak` to scan only the
 //!   active cell-EQ prefix instead of the full cropped tail.
@@ -16,6 +16,8 @@
 
 use std::collections::HashMap;
 
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+use crate::dfsoa::{DfSoa, Item};
 use crate::dsp::*;
 use crate::fft::*;
 
@@ -53,6 +55,16 @@ struct RoomEqCache {
     sigs: Vec<Vec<f32>>,
     /// Block suffix max (stride 256): `suffix_max[ch][b] = max_{i >= b*256} |sigs[ch][i]|`.
     suffix_max: Vec<Vec<f32>>,
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+struct DfSoaState {
+    fft: DfSoa,
+    /// Filter the ring-down model was built for.
+    key: Vec<f64>,
+    ring: Option<crate::ringdown::RingDown>,
+    lf: Vec<Vec<[core::arch::wasm32::v128; 2]>>,
+    rooms: Option<Vec<crate::dfsoa::Spec>>,
 }
 
 pub struct Session {
@@ -97,6 +109,11 @@ pub struct Session {
     // EQ
     eq_fir: Vec<f32>,
     eq_n: usize,
+    /// Main-thread chain state (chain.rs).
+    pub chain: crate::chain::Chain,
+    eq_l2: f64,
+    /// L2 norms of `eq_fir` split at `HRIR` taps.
+    eq_split_l2: [f64; 2],
     eq_plans: HashMap<usize, ConvPlan>,
     crop: usize,
     legacy: Vec<f64>,
@@ -106,10 +123,15 @@ pub struct Session {
     room_eq_cache: Option<RoomEqCache>,
     room_eq_dirty: bool,
     // Reusable hot-loop scratch
-    sos_scratch: Vec<f32>,
-    cell_lf_buf: Vec<f32>,
+    pub sos_scratch: Vec<f32>,
+    cell_lf_buf: [Vec<f32>; 2],
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    df_soa: Option<DfSoaState>,
+    /// L2 norm of each filtered cell seen in Stage 5 (NaN = unknown), indexed
+    /// like the grid; lets Stage 6 bound a cell without refiltering it.
+    cell_norms: Vec<f64>,
     spec_scratch: Vec<Complex<f32>>,
-    full_scratch: Vec<f32>,
+    pub full_scratch: Vec<f32>,
     // gaussian
     smooth: Vec<f32>,
     // CTF reference matrix
@@ -156,6 +178,9 @@ impl Default for Session {
             lf_active: false,
             eq_fir: Vec::new(),
             eq_n: 0,
+            chain: Default::default(),
+            eq_l2: 0.0,
+            eq_split_l2: [0.0; 2],
             eq_plans: HashMap::new(),
             crop: 0,
             legacy: Vec::new(),
@@ -164,7 +189,10 @@ impl Default for Session {
             room_eq_cache: None,
             room_eq_dirty: true,
             sos_scratch: Vec::new(),
-            cell_lf_buf: Vec::new(),
+            cell_lf_buf: Default::default(),
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            df_soa: None,
+            cell_norms: Vec::new(),
             spec_scratch: Vec::new(),
             full_scratch: Vec::new(),
             smooth: Vec::new(),
@@ -224,7 +252,12 @@ impl Session {
         self.room_eq_cache = None;
         self.room_eq_dirty = true;
         self.sos_scratch = Vec::new();
-        self.cell_lf_buf = Vec::new();
+        self.cell_lf_buf = Default::default();
+        self.cell_norms = Vec::new();
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        if let Some(s) = self.df_soa.as_mut() {
+            s.rooms = None;
+        }
         self.spec_scratch = Vec::new();
         self.full_scratch = Vec::new();
         self.smooth = Vec::new();
@@ -277,20 +310,65 @@ impl Session {
         }
     }
 
-    /// Fill `sig` (length `room_nfft`) with the raw room+sub background for `(group, ear)`,
+    /// Fill `sig` (`[ear][room_nfft]`) with the raw room+sub background of `group`,
     /// with `lf_inv_avg_b`, `lf_hp`, and `lf_sub` applied.
-    fn build_room_base_channel(&self, group: usize, ear: usize, sig: &mut [f32], scratch: &mut Vec<f32>) {
+    fn build_room_base(&self, group: usize, sig: &mut [Vec<f32>; 2], scratch: &mut Vec<f32>) {
         let nfft = self.room_nfft;
-        if self.n_sec > 0 && !self.room_sector.is_empty() {
+        for (ear, sig) in sig.iter_mut().enumerate() {
             let base = (group * 2 + ear) * nfft;
-            sig[..nfft].copy_from_slice(&self.room_sector[base..base + nfft]);
-        } else if !self.room_custom.is_empty() {
-            let base = (group * 2 + ear) * nfft;
-            sig[..nfft].copy_from_slice(&self.room_custom[base..base + nfft]);
-        } else {
-            sig[..nfft].fill(0.0);
+            if self.n_sec > 0 && !self.room_sector.is_empty() {
+                sig.copy_from_slice(&self.room_sector[base..base + nfft]);
+            } else if !self.room_custom.is_empty() {
+                sig.copy_from_slice(&self.room_custom[base..base + nfft]);
+            } else {
+                sig.fill(0.0);
+            }
+            if self.lf_inv_avg_b != 1.0 {
+                scale_f32_inplace(sig, self.lf_inv_avg_b as f32);
+            }
         }
-        self.apply_lf(&mut sig[..nfft], ear, scratch);
+        if self.lf_active {
+            let [l, r] = sig;
+            sos_filter_pair_inplace(l, r, &self.lf_hp, self.lf_fb, scratch);
+            self.add_lf_sub(l, 0);
+            self.add_lf_sub(r, 1);
+        }
+    }
+
+    /// Drop everything derived from the room, LF or grid state.
+    fn invalidate_room(&mut self) {
+        self.room_fft_cache = RoomFftCache::None;
+        self.room_fft_dirty = true;
+        self.room_eq_cache = None;
+        self.room_eq_dirty = true;
+        self.cell_norms.clear();
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        if let Some(s) = self.df_soa.as_mut() {
+            s.rooms = None;
+        }
+    }
+
+    /// Room data for the WebGPU path (js/ash-webgpu.js), per ear of `group`: interleaved
+    /// 65536-point half spectrum; then per ear the first 1024 samples and the
+    /// energies of 512 blocks of 256 samples.
+    pub fn room_base_spec(&mut self, group: usize, out: &mut [f32]) {
+        let nfft = self.room_nfft;
+        let mut sig = [vec![0f32; nfft], vec![0f32; nfft]];
+        let mut scratch = std::mem::take(&mut self.sos_scratch);
+        self.build_room_base(group, &mut sig, &mut scratch);
+        self.sos_scratch = scratch;
+        let (specs, extra) = out.split_at_mut(4 * DF_HALF);
+        let mut spec = vec![Complex::new(0.0f32, 0.0); DF_HALF];
+        for ((sig, o), x) in sig.iter().zip(specs.chunks_exact_mut(2 * DF_HALF)).zip(extra.chunks_exact_mut(1536)) {
+            self.fft_cache.rfft_c(&sig[..nfft.min(DF_NF)], DF_NF, &mut spec);
+            for (o, c) in o.chunks_exact_mut(2).zip(&spec) {
+                o.copy_from_slice(&[c.re, c.im]);
+            }
+            x[..1024].copy_from_slice(&sig[..1024]);
+            for (e, b) in x[1024..].iter_mut().zip(sig.chunks(256)) {
+                *e = b.iter().map(|&v| v as f64 * v as f64).sum::<f64>() as f32;
+            }
+        }
     }
 
     /// Ensure Stage 5 `room_fft_cache` is up to date.
@@ -310,7 +388,7 @@ impl Session {
             return;
         }
         let nfft = self.room_nfft;
-        let mut sig = vec![0f32; nfft];
+        let mut sig = [vec![0f32; nfft], vec![0f32; nfft]];
         let mut scratch = std::mem::take(&mut self.sos_scratch);
         let mut cache = std::mem::take(&mut self.fft_cache);
         let mut lin_spec = vec![Complex::new(0.0f32, 0.0f32); DF_HALF];
@@ -318,8 +396,8 @@ impl Session {
         if self.lf_active {
             let mut specs = Vec::with_capacity(n_groups * 2);
             for g in 0..n_groups {
-                for ear in 0..2 {
-                    self.build_room_base_channel(g, ear, &mut sig, &mut scratch);
+                self.build_room_base(g, &mut sig, &mut scratch);
+                for sig in &sig {
                     let mut s = vec![Complex::new(0.0f32, 0.0f32); DF_HALF];
                     let m = DF_NF.min(nfft);
                     cache.rfft_c(&sig[..m], DF_NF, &mut s);
@@ -330,8 +408,8 @@ impl Session {
         } else {
             let mut specs = Vec::with_capacity(n_groups * 2);
             for g in 0..n_groups {
-                for ear in 0..2 {
-                    self.build_room_base_channel(g, ear, &mut sig, &mut scratch);
+                self.build_room_base(g, &mut sig, &mut scratch);
+                for sig in &sig {
                     let m = DF_NF.min(nfft);
                     cache.rfft_c(&sig[..m], DF_NF, &mut lin_spec);
                     specs.push(Pruned256To65536::transpose_room_spec(&lin_spec));
@@ -363,7 +441,7 @@ impl Session {
         let nfft = self.room_nfft;
         let crop = self.crop;
         let full_n = self.eq_n;
-        let mut sig = vec![0f32; nfft];
+        let mut sig = [vec![0f32; nfft], vec![0f32; nfft]];
         let mut full = vec![0f32; full_n.max(2)];
         let mut scratch = std::mem::take(&mut self.sos_scratch);
         let mut cache = std::mem::take(&mut self.fft_cache);
@@ -379,8 +457,8 @@ impl Session {
         let n_blocks = crop.div_ceil(256);
 
         for g in 0..n_groups {
-            for ear in 0..2 {
-                self.build_room_base_channel(g, ear, &mut sig, &mut scratch);
+            self.build_room_base(g, &mut sig, &mut scratch);
+            for sig in &sig {
                 let plan = self.eq_plans.get(&full_n).unwrap();
                 let take = crop.min(nfft);
                 cache.convolve_real_c(&sig[..take], plan, &mut full);
@@ -621,6 +699,7 @@ impl Session {
     /// js/ash-worker.js `buildRows`: zero-alloc fast path for 44.1k SOFAs/NPYs, memoized
     /// resampled cache for non-44.1k SOFAs.
     pub fn build_rows(&mut self, eis: &[i32], nearest_out: &mut [i32]) {
+        self.cell_norms.clear();
         let full = ELEVS * AZIMS * 2 * HRIR;
         if self.grid.len() != full {
             self.grid.resize(full, 0.0);
@@ -706,6 +785,7 @@ impl Session {
     }
 
     pub fn scale_rows(&mut self, factor: f32) {
+        self.cell_norms.clear();
         for ei in 0..ELEVS {
             if !self.present[ei] {
                 continue;
@@ -716,6 +796,7 @@ impl Session {
     }
 
     pub fn force_symmetry(&mut self, mirror_left: bool) {
+        self.cell_norms.clear();
         let mut tmp = [0f32; HRIR];
         for ei in 0..ELEVS {
             if !self.present[ei] {
@@ -774,6 +855,7 @@ impl Session {
 
     /// js/ash-worker.js `applyFir256`: planned FFT convolution per cell, keep first 256.
     pub fn apply_fir256(&mut self, fir: &[f32], eis: &[i32]) {
+        self.cell_norms.clear();
         let mut cache = std::mem::take(&mut self.fft_cache);
         let plan_n = next_pow2(HRIR + fir.len() - 1);
         let plan = ConvPlan::build(&mut cache, fir, plan_n);
@@ -798,6 +880,7 @@ impl Session {
         if sos.is_empty() {
             return;
         }
+        self.cell_norms.clear();
         let mut tmp = [0f32; HRIR];
         let mut scratch = std::mem::take(&mut self.sos_scratch);
         for &ei in eis {
@@ -829,10 +912,7 @@ impl Session {
         self.fl_az = fl_az;
         self.fr_az = fr_az;
         self.room_nfft = nfft;
-        self.room_fft_cache = RoomFftCache::None;
-        self.room_fft_dirty = true;
-        self.room_eq_cache = None;
-        self.room_eq_dirty = true;
+        self.invalidate_room();
     }
 
     /// Zero-copy direct-write helpers so JS glue can stream large room/grid/sub
@@ -867,10 +947,7 @@ impl Session {
         self.fl_az = fl_az;
         self.fr_az = fr_az;
         self.room_nfft = nfft;
-        self.room_fft_cache = RoomFftCache::None;
-        self.room_fft_dirty = true;
-        self.room_eq_cache = None;
-        self.room_eq_dirty = true;
+        self.invalidate_room();
     }
 
     /// Commit sector-sharded room: `room_sector` holds only `n_slots` sectors
@@ -903,13 +980,11 @@ impl Session {
         self.fl_az = fl_az;
         self.fr_az = fr_az;
         self.room_nfft = nfft;
-        self.room_fft_cache = RoomFftCache::None;
-        self.room_fft_dirty = true;
-        self.room_eq_cache = None;
-        self.room_eq_dirty = true;
+        self.invalidate_room();
     }
 
     pub fn grid_row_write_ptr(&mut self, ei: usize) -> usize {
+        self.cell_norms.clear();
         self.ir_flat = Vec::new();
         self.ir_remap = Vec::new();
         let full = ELEVS * AZIMS * 2 * HRIR;
@@ -938,13 +1013,11 @@ impl Session {
         self.lf_fb = fb;
         self.lf_inv_avg_b = inv_avg_b;
         self.lf_active = active;
-        self.room_fft_cache = RoomFftCache::None;
-        self.room_fft_dirty = true;
-        self.room_eq_cache = None;
-        self.room_eq_dirty = true;
+        self.invalidate_room();
     }
 
     pub fn grid_write_ptr(&mut self) -> usize {
+        self.cell_norms.clear();
         // Free SOFA IRs BEFORE allocating/sizing grid to minimize peak memory.
         self.ir_flat = Vec::new();
         self.ir_remap = Vec::new();
@@ -967,10 +1040,7 @@ impl Session {
         self.lf_fb = fb;
         self.lf_inv_avg_b = inv_avg_b;
         self.lf_active = active;
-        self.room_fft_cache = RoomFftCache::None;
-        self.room_fft_dirty = true;
-        self.room_eq_cache = None;
-        self.room_eq_dirty = true;
+        self.invalidate_room();
     }
 
     pub fn set_eq(&mut self, eq: &[f32], crop: usize, legacy: &[f64]) {
@@ -980,6 +1050,9 @@ impl Session {
         self.eq_fir.clear();
         self.eq_fir.extend_from_slice(eq);
         self.eq_n = plan_n;
+        self.eq_l2 = l2_norm(eq);
+        let (head, rest) = eq.split_at(eq.len().min(HRIR));
+        self.eq_split_l2 = [l2_norm(head), l2_norm(rest)];
         self.eq_plans.clear();
         self.crop = crop;
         self.legacy.clear();
@@ -989,6 +1062,7 @@ impl Session {
     }
 
     pub fn set_grid(&mut self, flat: &[f32]) {
+        self.cell_norms.clear();
         let full = ELEVS * AZIMS * 2 * HRIR;
         if flat.len() == full {
             if self.grid.len() != full {
@@ -1006,7 +1080,12 @@ impl Session {
     /// (NO division) into `out` (DF_HALF). Uses linearity decomposition:
     /// - `!lf_active`: pruned 256->65536 RFFT + transposed precomputed room FFT.
     /// - `lf_active`: sparse SOS cell filter + 65536 realfft + precomputed room FFT.
+    /// The SIMD build uses the split-complex kernel (`df_calib_soa`) instead.
     pub fn df_calib_range(&mut self, ei: usize, az0: usize, az1: usize, out: &mut [f32]) {
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        if self.df_calib_soa(&[ei as i32], az0, az1, out) {
+            return;
+        }
         self.ensure_room_fft();
         let az_end = az1.min(AZIMS);
         let g_scale = self.lf_inv_avg_b as f32;
@@ -1067,40 +1146,29 @@ impl Session {
             let mut sos_scratch = std::mem::take(&mut self.sos_scratch);
             let mut cell_lf = std::mem::take(&mut self.cell_lf_buf);
             let mut spec = std::mem::take(&mut self.spec_scratch);
-            if spec.len() < DF_HALF {
-                spec.resize(DF_HALF, Complex::new(0.0, 0.0));
-            }
             let mut sum_db = vec![0.0f64; DF_HALF];
-            let mut cell = [0.0f32; HRIR];
+            let mut norms = std::mem::take(&mut self.cell_norms);
+            norms.resize(ELEVS * AZIMS * 2, f64::NAN);
 
             for az in az0..az_end {
                 let group = self.linear_group_for_az((az * 5) as f32);
+                let lens = sos_filter_sparse_pair(
+                    self.cell_pair(ei, az),
+                    g_scale,
+                    nfft,
+                    &self.lf_hp,
+                    self.lf_fb,
+                    &mut sos_scratch,
+                    &mut cell_lf,
+                );
                 for ear in 0..2 {
-                    let off = cell_offset(ei, az, ear);
-                    cell.copy_from_slice(&self.grid[off..off + HRIR]);
-                    let active_len = sos_filter_sparse_cell(
-                        &cell,
-                        g_scale,
-                        nfft,
-                        &self.lf_hp,
-                        self.lf_fb,
-                        &mut sos_scratch,
-                        &mut cell_lf,
-                    );
-                    let m = active_len.min(DF_NF);
-                    cache.rfft_c(&cell_lf[..m], DF_NF, &mut spec[..DF_HALF]);
-                    match &self.room_fft_cache {
-                        RoomFftCache::Linear { specs, .. } => {
-                            accum_spec_add_pow_db(
-                                &spec[..DF_HALF],
-                                &specs[group * 2 + ear],
-                                &mut sum_db,
-                            );
-                        }
-                        _ => {
-                            accum_spec_pow_db(&spec[..DF_HALF], &mut sum_db);
-                        }
-                    }
+                    let m = lens[ear].min(DF_NF);
+                    norms[(ei * AZIMS + az) * 2 + ear] = l2_norm(&cell_lf[ear][..lens[ear]]);
+                    let room = match &self.room_fft_cache {
+                        RoomFftCache::Linear { specs } => Some(&specs[group * 2 + ear][..]),
+                        _ => None,
+                    };
+                    cache.accum_rfft64k_pow_db(&cell_lf[ear][..m], room, &mut spec, &mut sum_db);
                 }
             }
             for b in 0..DF_HALF {
@@ -1109,6 +1177,7 @@ impl Session {
             self.fft_cache = cache;
             self.sos_scratch = sos_scratch;
             self.cell_lf_buf = cell_lf;
+            self.cell_norms = norms;
             self.spec_scratch = spec;
             return;
         }
@@ -1146,6 +1215,126 @@ impl Session {
         }
         self.fft_cache = cache;
         self.sos_scratch = scratch;
+    }
+
+    /// dB sum over whole elevations (azimuths `az0..az1`, both ears).
+    pub fn df_calib_sum(&mut self, eis: &[i32], az0: usize, az1: usize, out: &mut [f32]) {
+        out[..DF_HALF].fill(0.0);
+        let mut part = vec![0.0f32; DF_HALF];
+        // Four elevations per pass keep the cells in L2 next to the room.
+        for eis in eis.chunks(4) {
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            if self.df_calib_soa(eis, az0, az1, &mut part) {
+                for (o, p) in out.iter_mut().zip(&part) {
+                    *o += p;
+                }
+                continue;
+            }
+            for &ei in eis {
+                self.df_calib_range(ei as usize, az0, az1, &mut part);
+                for (o, p) in out.iter_mut().zip(&part) {
+                    *o += p;
+                }
+            }
+        }
+    }
+
+    /// Closed form of the current LF high-pass in `df_soa` (kept across
+    /// sessions); false if the filter has none.
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    fn ensure_ring(&mut self) -> bool {
+        use crate::ringdown::RingDown;
+        let st = self.df_soa.get_or_insert_with(|| DfSoaState {
+            fft: DfSoa::new(),
+            key: Vec::new(),
+            ring: None,
+            lf: Vec::new(),
+            rooms: None,
+        });
+        let mut key = self.lf_hp.clone();
+        key.push(self.lf_fb as u8 as f64);
+        if st.key != key {
+            st.ring = if self.lf_hp.is_empty() {
+                None
+            } else {
+                RingDown::new(&mut self.fft_cache, &self.lf_hp, self.lf_fb)
+            };
+            st.lf = st.ring.iter().flat_map(|r| &r.lf).map(|s| DfSoa::lf_basis(s)).collect();
+            st.key = key;
+        }
+        st.ring.is_some()
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    fn df_calib_soa(&mut self, eis: &[i32], az0: usize, az1: usize, out: &mut [f32]) -> bool {
+        use crate::ringdown::BODY;
+        let Some(n_groups) = self.linear_group_count() else {
+            return false;
+        };
+        let filtered = self.lf_active && !self.lf_hp.is_empty();
+        if !self.ensure_ring() && filtered {
+            return false;
+        }
+        let mut st = self.df_soa.take().unwrap();
+        if st.rooms.is_none() {
+            let mut rooms = Vec::new();
+            if n_groups > 0 && self.room_nfft > 0 {
+                let mut sig = [vec![0f32; self.room_nfft], vec![0f32; self.room_nfft]];
+                let mut scratch = std::mem::take(&mut self.sos_scratch);
+                let mut spec = vec![Complex::new(0.0f32, 0.0); DF_HALF];
+                for g in 0..n_groups {
+                    self.build_room_base(g, &mut sig, &mut scratch);
+                    for sig in &sig {
+                        self.fft_cache.rfft_c(&sig[..DF_NF.min(sig.len())], DF_NF, &mut spec);
+                        rooms.push(DfSoa::transpose(&spec));
+                    }
+                }
+                self.sos_scratch = scratch;
+            }
+            st.rooms = Some(rooms);
+        }
+        let rooms = st.rooms.as_ref().unwrap();
+        let ring = if filtered { st.ring.as_ref() } else { None };
+        let nb = ring.map_or(0, |r| r.nb);
+        let len = if filtered { BODY } else { HRIR };
+        let az1 = az1.min(AZIMS);
+        let per = az1.saturating_sub(az0) * 2;
+        let n = per * eis.len();
+        let g_scale = self.lf_inv_avg_b as f32;
+        let mut bodies = vec![0.0f32; n * len];
+        let mut coefs = vec![0.0f32; n * nb];
+        let mut norms = std::mem::take(&mut self.cell_norms);
+        norms.resize(ELEVS * AZIMS * 2, f64::NAN);
+        for i in 0..n {
+            let ei = eis[i / per] as usize;
+            let (az, ear) = (az0 + i % per / 2, i % 2);
+            let cell = self.cell_pair(ei, az)[ear];
+            let body = &mut bodies[i * len..(i + 1) * len];
+            norms[(ei * AZIMS + az) * 2 + ear] = match ring {
+                Some(r) => {
+                    let [head, tail] = r.apply(cell, g_scale, body, &mut coefs[i * nb..(i + 1) * nb]);
+                    head.hypot(tail)
+                }
+                None => {
+                    body.copy_from_slice(cell);
+                    scale_f32_inplace(body, g_scale);
+                    l2_norm(body)
+                }
+            };
+        }
+        self.cell_norms = norms;
+        let items: Vec<Item> = (0..n)
+            .map(|i| Item {
+                x: &bodies[i * len..(i + 1) * len],
+                room: (!rooms.is_empty())
+                    .then(|| &rooms[self.linear_group_for_az(((az0 + i % per / 2) * 5) as f32) * 2 + i % 2][..]),
+                coef: &coefs[i * nb..(i + 1) * nb],
+            })
+            .collect();
+        st.fft.accumulate(&items, &st.lf, out);
+        drop(items);
+        self.df_soa = Some(st);
+        true
     }
 
     /// js/ash-worker.js `dfCalib`: per-elevation fused raw-BrIr + LF + rFFT dB means.
@@ -1429,138 +1618,159 @@ impl Session {
             } else {
                 sos_filter_inplace(sig, &self.lf_hp, None);
             }
-            let nfft = self.room_nfft.max(sig.len());
-            let base = ear * nfft;
-            let avail = self.lf_sub.len().saturating_sub(base);
-            let m = avail.min(sig.len());
-            for (dst, &src) in sig.iter_mut().zip(&self.lf_sub[base..base + m]) {
-                *dst += src;
-            }
+            self.add_lf_sub(sig, ear);
         }
     }
 
-    /// Core per-ear linear-decomposed EQ convolution for a single 256-sample HRIR
-    /// cell. Writes the cell's post-EQ contribution into `full[..eff_len]` and
-    /// returns `eff_len` (`<= crop`).
+    fn add_lf_sub(&self, sig: &mut [f32], ear: usize) {
+        let base = ear * self.room_nfft.max(sig.len());
+        let m = self.lf_sub.len().saturating_sub(base).min(sig.len());
+        if m == 0 {
+            return;
+        }
+        for (dst, &src) in sig.iter_mut().zip(&self.lf_sub[base..base + m]) {
+            *dst += src;
+        }
+    }
+
     #[inline]
-    #[allow(clippy::too_many_arguments)]
-    fn compute_cell_eq(
-        cell: &[f32],
-        g_scale: f32,
-        room_nfft: usize,
-        lf_active: bool,
-        lf_fb: bool,
-        lf_hp: &[f64],
-        eq_fir: &[f32],
-        eq_n: usize,
-        crop: usize,
-        legacy: &[f64],
+    fn cell_pair(&self, ei: usize, az: usize) -> [&[f32]; 2] {
+        [0, 1].map(|ear| {
+            let off = cell_offset(ei, az, ear);
+            &self.grid[off..off + HRIR]
+        })
+    }
+
+    /// Both ears' HRIR cells through level alignment and the LF high-pass
+    /// (room excluded). Returns the active length per ear in `cell_lf`.
+    fn filter_cells(&self, cells: [&[f32]; 2], sos_scratch: &mut Vec<f32>, cell_lf: &mut [Vec<f32>; 2]) -> [usize; 2] {
+        let g_scale = self.lf_inv_avg_b as f32;
+        if self.lf_active {
+            return sos_filter_sparse_pair(cells, g_scale, self.room_nfft, &self.lf_hp, self.lf_fb, sos_scratch, cell_lf);
+        }
+        [0, 1].map(|ear| {
+            let clen = cells[ear].len().min(self.room_nfft);
+            cell_lf[ear].clear();
+            cell_lf[ear].extend(cells[ear][..clen].iter().map(|&v| if g_scale == 1.0 { v } else { v * g_scale }));
+            clen
+        })
+    }
+
+    /// EQ convolution of one filtered cell. Writes the cell's post-EQ
+    /// contribution into `full[..eff_len]` and returns `eff_len` (`<= crop`).
+    fn convolve_cell_eq(
+        &self,
+        cell_lf: &[f32],
         eq_plans: &mut HashMap<usize, ConvPlan>,
         cache: &mut FftCache,
-        sos_scratch: &mut Vec<f32>,
-        cell_lf: &mut Vec<f32>,
         full: &mut Vec<f32>,
     ) -> usize {
-        let active_len = if lf_active {
-            sos_filter_sparse_cell(cell, g_scale, room_nfft, lf_hp, lf_fb, sos_scratch, cell_lf)
-        } else {
-            let clen = cell.len().min(room_nfft);
-            if cell_lf.len() < clen {
-                cell_lf.resize(clen, 0.0);
-            }
-            if g_scale == 1.0 {
-                cell_lf[..clen].copy_from_slice(&cell[..clen]);
-            } else {
-                for i in 0..clen {
-                    cell_lf[i] = cell[i] * g_scale;
-                }
-            }
-            clen
-        };
-        let take = active_len.min(crop);
-        let conv_len = take + eq_fir.len().saturating_sub(1);
-        let small_n = next_pow2(conv_len.max(1)).min(eq_n).max(2);
+        let crop = self.crop;
+        let take = cell_lf.len().min(crop);
+        let conv_len = take + self.eq_fir.len().saturating_sub(1);
+        let small_n = next_pow2(conv_len.max(1)).min(self.eq_n).max(2);
         if full.len() < small_n.max(crop) {
             full.resize(small_n.max(crop), 0.0);
         }
-        let plan = Self::get_or_build_eq_plan(eq_plans, cache, eq_fir, small_n);
+        let plan = Self::get_or_build_eq_plan(eq_plans, cache, &self.eq_fir, small_n);
         cache.convolve_real_c(&cell_lf[..take], plan, full);
         let eff_len = conv_len.min(crop);
-        if !legacy.is_empty() {
+        if !self.legacy.is_empty() {
             if eff_len < crop {
                 full[eff_len..crop].fill(0.0);
             }
-            legacy_eq_inplace(&mut full[..crop], legacy);
+            legacy_eq_inplace(&mut full[..crop], &self.legacy);
             return crop;
         }
         eff_len
     }
 
-    /// Evaluate peak over `(cell_l, cell_r, az_deg)` using linearity decomposition.
-    #[inline]
+    /// Upper bound on `|x * eq|`, close to the true peak: the 256x256 head is
+    /// convolved directly, everything else is bounded by Cauchy-Schwarz.
+    /// `x1`: L2 norm of the samples after the head `x0`.
+    fn cell_eq_bound(&self, x0: &[f32], x1: f64) -> f64 {
+        let mut acc = [0.0f32; 2 * HRIR];
+        for (k, &e) in self.eq_fir.iter().take(HRIR).enumerate() {
+            for (a, &v) in acc[k..].iter_mut().zip(x0) {
+                *a += e * v;
+            }
+        }
+        let norm = l2_norm(x0).hypot(x1);
+        max_abs_f32(&acc) as f64 + x1 * self.eq_split_l2[0] + norm * self.eq_split_l2[1] + 1e-3 * norm * self.eq_l2
+    }
+
+    /// Peak over both ears of one direction using linearity decomposition.
+    /// Ears that provably cannot exceed `floor` are skipped, so results are
+    /// only meaningful above it.
     #[allow(clippy::too_many_arguments)]
     fn post_peak_pair_linear(
         &self,
-        cell_l: &[f32],
-        cell_r: &[f32],
+        cells: [&[f32]; 2],
         az_deg: f32,
+        floor: f32,
+        norms: Option<&[f64]>,
         eq_plans: &mut HashMap<usize, ConvPlan>,
         cache: &mut FftCache,
         sos_scratch: &mut Vec<f32>,
-        cell_lf: &mut Vec<f32>,
+        cell_lf: &mut [Vec<f32>; 2],
         full: &mut Vec<f32>,
     ) -> f32 {
-        let g_scale = self.lf_inv_avg_b as f32;
         let group = self.linear_group_for_az(az_deg);
         let crop = self.crop;
+        let room = |ear: usize| {
+            self.room_eq_cache.as_ref().map(|rc| {
+                let ch = group * 2 + ear;
+                (&rc.sigs[ch], &rc.suffix_max[ch])
+            })
+        };
+        // Cauchy-Schwarz: |x * eq + room| <= |x|_2 |eq|_2 + max|room|, with
+        // headroom far above the f32 convolution error. NaN norms never skip.
+        let hopeless = |ear: usize, cell_bound: f64, peak: f32| {
+            let bound = cell_bound + room(ear).map_or(0.0, |(_, smax)| smax[0] as f64 * 1.001);
+            self.legacy.is_empty() && bound < peak as f64
+        };
+        let norm_bound = |norm: f64| norm * self.eq_l2 * 1.001;
+        if let Some(n) = norms {
+            if hopeless(0, norm_bound(n[0]), floor) && hopeless(1, norm_bound(n[1]), floor) {
+                return 0.0;
+            }
+        }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        if let Some(ring) = self.df_soa.as_ref().and_then(|s| s.ring.as_ref()).filter(|_| self.lf_active) {
+            // Same bound from the closed form, without running the filter.
+            let mut body = [0.0f32; crate::ringdown::BODY];
+            let mut coef = [0.0f32; 16];
+            if (0..2).all(|ear| {
+                let [_, tail] = ring.apply(cells[ear], self.lf_inv_avg_b as f32, &mut body, &mut coef[..ring.nb]);
+                hopeless(ear, self.cell_eq_bound(&body[..HRIR], tail), floor)
+            }) {
+                return 0.0;
+            }
+        }
+        let lens = self.filter_cells(cells, sos_scratch, cell_lf);
         let mut peak = 0.0f32;
         for ear in 0..2 {
-            let cell = if ear == 0 { cell_l } else { cell_r };
-            let eff_len = Self::compute_cell_eq(
-                cell,
-                g_scale,
-                self.room_nfft,
-                self.lf_active,
-                self.lf_fb,
-                &self.lf_hp,
-                &self.eq_fir,
-                self.eq_n,
-                crop,
-                &self.legacy,
-                eq_plans,
-                cache,
-                sos_scratch,
-                cell_lf,
-                full,
-            );
-            if let Some(ref rc) = self.room_eq_cache {
-                let ch = group * 2 + ear;
-                let r_sig = &rc.sigs[ch];
-                let smax = &rc.suffix_max[ch];
+            let x = &cell_lf[ear][..lens[ear]];
+            let room = room(ear);
+            let known = floor.max(peak);
+            if hopeless(ear, norm_bound(l2_norm(x)), known) || hopeless(ear, self.cell_eq_bound(&x[..x.len().min(HRIR)], l2_norm(&x[x.len().min(HRIR)..])), known) {
+                continue;
+            }
+            let eff_len = self.convolve_cell_eq(x, eq_plans, cache, full);
+            if let Some((r_sig, smax)) = room {
                 // Round eff_len up to 256-sample block boundary so suffix_max is exact!
                 let block = eff_len.div_ceil(256).min(smax.len() - 1);
                 let tail_start = (block * 256).min(crop);
                 // Active prefix [0..eff_len]: add cell_eq + room_eq
-                let p_act = max_abs_add_f32(&full[..eff_len], &r_sig[..eff_len]);
-                if p_act > peak {
-                    peak = p_act;
-                }
+                peak = peak.max(max_abs_add_f32(&full[..eff_len], &r_sig[..eff_len]));
                 // Gap [eff_len..tail_start]: room_eq alone
                 if eff_len < tail_start {
-                    let p_gap = max_abs_f32(&r_sig[eff_len..tail_start]);
-                    if p_gap > peak {
-                        peak = p_gap;
-                    }
+                    peak = peak.max(max_abs_f32(&r_sig[eff_len..tail_start]));
                 }
                 // Tail [tail_start..crop]: O(1) precomputed suffix max!
-                if smax[block] > peak {
-                    peak = smax[block];
-                }
+                peak = peak.max(smax[block]);
             } else {
-                let p_act = max_abs_f32(&full[..eff_len]);
-                if p_act > peak {
-                    peak = p_act;
-                }
+                peak = peak.max(max_abs_f32(&full[..eff_len]));
             }
         }
         peak
@@ -1583,9 +1793,10 @@ impl Session {
                 let cell_l = &data[base + 1..base + 1 + HRIR];
                 let cell_r = &data[base + 1 + HRIR..base + 1 + 2 * HRIR];
                 let p = self.post_peak_pair_linear(
-                    cell_l,
-                    cell_r,
+                    [cell_l, cell_r],
                     az_deg,
+                    peak,
+                    None,
                     &mut eq_plans,
                     &mut cache,
                     &mut sos_scratch,
@@ -1611,6 +1822,8 @@ impl Session {
     /// reading HRIR cells directly from `self.grid` with no IPC HRIR payload.
     pub fn post_peak_grid_dirs(&mut self, dirs: &[i32], n_dirs: usize) -> f32 {
         self.ensure_room_eq();
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        self.ensure_ring();
         let mut cache = std::mem::take(&mut self.fft_cache);
         let mut eq_plans = std::mem::take(&mut self.eq_plans);
         let mut sos_scratch = std::mem::take(&mut self.sos_scratch);
@@ -1618,16 +1831,22 @@ impl Session {
         let mut full = std::mem::take(&mut self.full_scratch);
         let mut peak = 0.0f32;
         if self.linear_group_count().is_some() {
-            for d in 0..n_dirs {
-                let ei = dirs[d * 2] as usize;
-                let a_idx = dirs[d * 2 + 1] as usize;
-                let az_deg = (a_idx * 5) as f32;
-                let off_l = cell_offset(ei, a_idx, 0);
-                let off_r = cell_offset(ei, a_idx, 1);
+            // Loudest cells first, so the running peak rules out most others.
+            let mut order: Vec<(f64, usize, usize)> = dirs[..n_dirs * 2]
+                .chunks_exact(2)
+                .map(|d| {
+                    let (ei, az) = (d[0] as usize, d[1] as usize);
+                    let [l, r] = self.cell_pair(ei, az).map(l2_norm);
+                    (l.max(r), ei, az)
+                })
+                .collect();
+            order.sort_by(|a, b| b.0.total_cmp(&a.0));
+            for (_, ei, a_idx) in order {
                 let p = self.post_peak_pair_linear(
-                    &self.grid[off_l..off_l + HRIR],
-                    &self.grid[off_r..off_r + HRIR],
-                    az_deg,
+                    self.cell_pair(ei, a_idx),
+                    (a_idx * 5) as f32,
+                    peak,
+                    self.cell_norms.get((ei * AZIMS + a_idx) * 2..(ei * AZIMS + a_idx) * 2 + 2),
                     &mut eq_plans,
                     &mut cache,
                     &mut sos_scratch,
@@ -1720,7 +1939,6 @@ impl Session {
     ) {
         self.ensure_room_eq();
         let crop = self.crop;
-        let g_scale = self.lf_inv_avg_b as f32;
         let mut cache = std::mem::take(&mut self.fft_cache);
         let mut eq_plans = std::mem::take(&mut self.eq_plans);
         let mut sos_scratch = std::mem::take(&mut self.sos_scratch);
@@ -1739,28 +1957,13 @@ impl Session {
             }
             let az = ((az_deg as i32) / 5).rem_euclid(AZIMS as i32) as usize;
             let group = self.linear_group_for_az(az_deg);
+            let lens = self.filter_cells(self.cell_pair(ei, az), &mut sos_scratch, &mut cell_lf);
             for ear in 0..2 {
-                let off = cell_offset(ei, az, ear);
                 let out_base = it * 2 * crop + ear * crop;
                 let dst = &mut out[out_base..out_base + crop];
                 if self.linear_group_count().is_some() {
-                    let eff_len = Self::compute_cell_eq(
-                        &self.grid[off..off + HRIR],
-                        g_scale,
-                        self.room_nfft,
-                        self.lf_active,
-                        self.lf_fb,
-                        &self.lf_hp,
-                        &self.eq_fir,
-                        self.eq_n,
-                        crop,
-                        &self.legacy,
-                        &mut eq_plans,
-                        &mut cache,
-                        &mut sos_scratch,
-                        &mut cell_lf,
-                        &mut full,
-                    );
+                    let x = &cell_lf[ear][..lens[ear]];
+                    let eff_len = self.convolve_cell_eq(x, &mut eq_plans, &mut cache, &mut full);
                     if let Some(ref rc) = self.room_eq_cache {
                         let r_sig = &rc.sigs[group * 2 + ear];
                         for i in 0..eff_len {

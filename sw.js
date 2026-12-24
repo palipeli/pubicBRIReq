@@ -39,7 +39,7 @@ const PRECACHE_PATHS = [
   "js/briq-worklet.js",
   "js/mushra-loudness-and-generation.js", "js/mushra-audition.js",
   "js/ash-catalog.js", "js/ash-toolset.js", "js/ash-synthesis.js",
-  "js/ash-worker-pool.js", "js/ui-tabs.js", "js/theme.js",
+  "js/ash-worker-pool.js", "js/ash-webgpu.js", "js/ui-tabs.js", "js/theme.js",
   "js/undo-redo.js", "js/preset-library.js", "js/intro-screen.js",
   "js/upmix71.js", "js/upmix71-synth.js", "js/ash-worker.js",
   "vendor/ash-core/ash-core-simd.wasm",
