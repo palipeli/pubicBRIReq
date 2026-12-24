@@ -2,8 +2,7 @@
     // (the matching channels stay resident in the main-thread core).
     let ashPrepared = null;
 
-    // Drop the reuse caches and the WebGPU device after two minutes without
-    // a generation.
+    // Drop the reuse caches after two minutes without a generation.
     let ashReuseTimer = null;
     function scheduleAshReuseRelease() {
       clearTimeout(ashReuseTimer);
@@ -11,7 +10,6 @@
         if (document.getElementById("ashSynthesizeBtn")?.disabled) { scheduleAshReuseRelease(); return; }
         ashPrepared = ashRoomCache = ashTargetFirCache = null;
         releaseAshDatasetCaches();
-        if (typeof ashWebGpu !== "undefined") ashWebGpu.stop();
       }, 120000);
     }
 
@@ -603,7 +601,6 @@
       } finally {
         if (synBtn) synBtn.disabled = false;
         if (workerSession) workerSession.release();
-        if (typeof ashWebGpu !== "undefined") ashWebGpu.start(); // for the next generation
         scheduleAshReuseRelease();
         // Idle-memory lifecycle: listener/room IRs are re-derivable from
         // the parsed IDB cache (or persisted user blob), so drop the

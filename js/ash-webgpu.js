@@ -213,7 +213,7 @@ fn main(@builtin(local_invocation_index) l: u32, @builtin(workgroup_id) w: vec3u
         tw[2 * k + 1] = Math.sin(a);
       }
       gpu = { device, pipelines: new Map(), models: new Map(), grid: null, last: null, ok: false };
-      device.lost.then(() => { if (gpu && gpu.device === device) gpu = starting = null; });
+      device.lost.then(() => { if (gpu && gpu.device === device) gpu = null; });
       gpu.twiddles = upload(tw);
       // 4 modes = default zero-phase crossover, 0 = no LF extension.
       await Promise.all([pipelines(4), pipelines(0)]);
@@ -426,14 +426,8 @@ fn main(@builtin(local_invocation_index) l: u32, @builtin(workgroup_id) w: vec3u
     }
   }
 
-  function stop() {
-    if (gpu) gpu.device.destroy();
-    gpu = starting = null;
-  }
-
   return {
     start,
-    stop,
     ready: () => Boolean(gpu && gpu.ok),
     // Whether the filtered cells of `prep` are still on the GPU for peak().
     holds: (prep) => Boolean(gpu && gpu.ok && gpu.last && gpu.last.prep === prep),
@@ -555,3 +549,6 @@ fn main(@builtin(local_invocation_index) l: u32, @builtin(workgroup_id) w: vec3u
     }
   };
 })();
+// Device setup and shader compilation take ~0.5 s.
+if (typeof requestIdleCallback === "function") requestIdleCallback(() => ashWebGpu.start(), { timeout: 4000 });
+else setTimeout(() => ashWebGpu.start(), 1500);
