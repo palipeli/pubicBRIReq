@@ -222,14 +222,27 @@ pub fn build_min_phase_filter(
     simple: bool,
     out: &mut [f32],
 ) {
+    let ln: Vec<f64> = half_mag.iter().map(|v| v.abs().max(1e-8).ln()).collect();
+    min_phase_from_ln(cache, &ln, nfft, truncate_len, simple, out);
+}
+
+/// `build_min_phase_filter` from the natural log of the half magnitude.
+pub fn min_phase_from_ln(
+    cache: &mut Fft64Cache,
+    ln_mag: &[f64],
+    nfft: usize,
+    truncate_len: usize,
+    simple: bool,
+    out: &mut [f32],
+) {
     if nfft == 0 || !nfft.is_power_of_two() {
         return;
     }
     let half = (nfft >> 1) + 1;
     let mut spec = vec![Complex::new(0.0f64, 0.0f64); half];
     let mut time = vec![0.0f64; nfft];
-    for k in 0..half.min(half_mag.len()) {
-        spec[k].re = half_mag[k].abs().max(1e-8).ln();
+    for (c, &v) in spec.iter_mut().zip(ln_mag) {
+        c.re = v.max(-18.420680743952367); // ln(1e-8)
     }
     // 1. Real even spectrum -> purely real cepstrum via irfft
     cache.irfft(&mut spec, &mut time);

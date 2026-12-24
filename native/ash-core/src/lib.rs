@@ -5,6 +5,9 @@
 //! intermediate `.to_vec()` clones to minimize peak WASM heap growth.
 
 mod analyzer;
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+mod dfsoa;
+mod chain;
 mod dsp;
 
 // talc dynamic WASM allocator (replaces dlmalloc in the shipped build;
@@ -14,12 +17,19 @@ mod dsp;
 static TALC: talc::wasm::WasmDynamicTalc = talc::wasm::new_wasm_dynamic_allocator();
 mod fft;
 mod parametric;
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+mod rfft64k;
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+mod ringdown;
 mod session;
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+mod sos_pair;
 mod spectrum;
 
 use dsp::*;
 use dsp::resample_poly as dsp_resample_poly;
 use dsp::sos_filter_inplace as dsp_sos_filter_inplace;
+use dsp::sos_filter_pair_inplace as dsp_sos_filter_pair_inplace;
 use dsp::sos_filtfilt_inplace as dsp_sos_filtfilt_inplace;
 use fft::*;
 use session::*;
@@ -334,6 +344,120 @@ pub extern "C" fn set_eq(eq_ptr: usize, eq_len: i32, crop: i32, legacy_ptr: usiz
 }
 
 #[no_mangle]
+pub extern "C" fn room_base_spec(group: i32, out_ptr: usize) {
+    let out = unsafe { sl_f32(out_ptr, 4 * DF_HALF + 2 * 1536) };
+    sess().room_base_spec(n32(group), out);
+}
+
+// ---------------- main-thread chain (chain.rs) ----------------
+
+/// `sos`: align-LP, sub-LP, HP sections back to back (`sub_ptr` 0 = no sub).
+/// Writes `[band level, crop index]` to `out_ptr`.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn ts_stage(
+    cells_ptr: usize,
+    room_ptr: usize,
+    sub_ptr: usize,
+    fade_ptr: usize,
+    sos_ptr: usize,
+    n_align: i32,
+    n_lp: i32,
+    n_hp: i32,
+    fb: i32,
+    fc: f64,
+    nfft: i32,
+    crop_db: f64,
+    out_ptr: usize,
+) {
+    let n = n32(nfft);
+    let (a, l, h) = (n32(n_align) * 5, n32(n_lp) * 5, n32(n_hp) * 5);
+    unsafe {
+        let sos = sl_f64_c(sos_ptr, a + l + h);
+        let lf = (sub_ptr != 0).then(|| chain::LfDesign {
+            sub: sl_f32_c(sub_ptr, 2 * n),
+            align_lp: &sos[..a],
+            lp: &sos[a..a + l],
+            hp: &sos[a + l..],
+            fb: fb != 0,
+            fc,
+        });
+        let room = if room_ptr == 0 { &[] } else { sl_f32_c(room_ptr, 5 * n) };
+        let (avg, crop) = sess().ts_stage(sl_f32_c(cells_ptr, 5 * HRIR), room, lf, sl_f64_c(fade_ptr, n), n, crop_db);
+        sl_f64(out_ptr, 2).copy_from_slice(&[avg, crop as f64]);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn ts_sub_ptr() -> usize {
+    sess().chain.sub.as_ptr() as usize
+}
+
+/// EQ FIR from the DF average (dB). `params`: low Hz, high Hz, fs, smoothing
+/// N, factor, FIR length, mode (0 enhanced, 1 simple, 2 = only write the
+/// inverse magnitude to `inv_ptr` for the parametric fit). Returns the length
+/// of the FIR at `eq_ptr()`.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn eq_design(
+    avg_ptr: usize,
+    params_ptr: usize,
+    adj_ptr: usize,
+    ctf_ptr: usize,
+    fir_ptr: usize,
+    fir_len: i32,
+    inv_ptr: usize,
+) -> i32 {
+    unsafe {
+        let v = sl_f64_c(params_ptr, 7);
+        let p = chain::EqParams {
+            low_hz: v[0],
+            high_hz: v[1],
+            fs: v[2],
+            smooth_n: v[3],
+            factor: v[4],
+            fir_len: v[5] as usize,
+            simple: v[6] == 1.0,
+        };
+        let opt = |ptr: usize| if ptr == 0 { &[][..] } else { sl_f64_c(ptr, DF_HALF) };
+        let s = sess();
+        let curve = s.eq_curve(sl_f64_c(avg_ptr, DF_HALF), &p, opt(adj_ptr), opt(ctf_ptr));
+        if v[6] == 2.0 {
+            for (o, &db) in sl_f64(inv_ptr, DF_HALF).iter_mut().zip(&curve) {
+                *o = 10f64.powf(db as f64 / 20.0);
+            }
+            return 0;
+        }
+        s.eq_design(&curve, &p, sl_f32_c(fir_ptr, n32(fir_len)));
+        s.chain.eq.len() as i32
+    }
+}
+
+/// `eq = base * target`; returns its length.
+#[no_mangle]
+pub extern "C" fn eq_finish(base_ptr: usize, base_len: i32, fir_ptr: usize, fir_len: i32) -> i32 {
+    let s = sess();
+    unsafe { s.eq_finish(sl_f32_c(base_ptr, n32(base_len)), sl_f32_c(fir_ptr, n32(fir_len))) };
+    s.chain.eq.len() as i32
+}
+
+#[no_mangle]
+pub extern "C" fn eq_ptr() -> usize {
+    sess().chain.eq.as_ptr() as usize
+}
+
+#[no_mangle]
+pub extern "C" fn ts_apply_eq(crop: i32, legacy_ptr: usize, legacy_elems: i32, keep: i32) -> f32 {
+    let legacy = unsafe { sl_f64_c(legacy_ptr, n32(legacy_elems)) };
+    sess().ts_apply_eq(n32(crop), legacy, keep as u32)
+}
+
+#[no_mangle]
+pub extern "C" fn ts_export(scale_ptr: usize, out_ptr: usize, crop: i32) {
+    unsafe { sess().ts_export(sl_f64_c(scale_ptr, 4), sl_f32(out_ptr, 4 * n32(crop))) };
+}
+
+#[no_mangle]
 pub extern "C" fn set_smooth(ptr: usize, n: i32) {
     let data = unsafe { sl_f32_c(ptr, n32(n)) };
     sess().set_smooth(data);
@@ -363,6 +487,14 @@ pub extern "C" fn ctf_db_sum_dirs(dir_ptr: usize, n: i32, out_ptr: usize) {
 pub extern "C" fn set_grid(ptr: usize, len: i32) {
     let data = unsafe { sl_f32_c(ptr, n32(len)) };
     sess().set_grid(data);
+}
+
+/// dB sum over elevations `eis` and azimuths `az0..az1`, both ears.
+#[no_mangle]
+pub extern "C" fn df_calib_sum(ei_ptr: usize, ei_n: i32, az0: i32, az1: i32, out_ptr: usize) {
+    let eis = unsafe { sl_i32_c(ei_ptr, n32(ei_n)) };
+    let out = unsafe { sl_f32(out_ptr, DF_HALF) };
+    sess().df_calib_sum(eis, n32(az0), n32(az1), out);
 }
 
 #[no_mangle]
@@ -484,6 +616,16 @@ pub extern "C" fn sos_filtfilt_inplace(ptr: usize, n: i32, sos_ptr: usize, nsec:
     let sos = unsafe { sl_f64_c(sos_ptr, n32(nsec) * 5) };
     let mut scratch: Vec<f32> = Vec::new();
     dsp_sos_filtfilt_inplace(buf, sos, &mut scratch);
+}
+
+/// Filter two equal-length channels with the same cascade (`fb` = zero-phase).
+#[no_mangle]
+pub extern "C" fn sos_filter_pair_inplace(l_ptr: usize, r_ptr: usize, n: i32, sos_ptr: usize, nsec: i32, fb: i32) {
+    let l = unsafe { sl_f32(l_ptr, n32(n)) };
+    let r = unsafe { sl_f32(r_ptr, n32(n)) };
+    let sos = unsafe { sl_f64_c(sos_ptr, n32(nsec) * 5) };
+    let mut scratch: Vec<f32> = Vec::new();
+    dsp_sos_filter_pair_inplace(l, r, sos, fb != 0, &mut scratch);
 }
 
 #[no_mangle]

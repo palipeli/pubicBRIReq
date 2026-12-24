@@ -336,6 +336,38 @@ pub fn sos_filter_sparse_cell(
     out_len
 }
 
+/// Filter two equal-length channels: `sos_filtfilt_inplace` if `fb`, else
+/// `sos_filter_inplace`.
+pub fn sos_filter_pair_inplace(l: &mut [f32], r: &mut [f32], sos: &[f64], fb: bool, scratch: &mut Vec<f32>) {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    crate::sos_pair::filter_pair_inplace(l, r, sos, fb, scratch);
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    for buf in [l, r] {
+        if fb {
+            sos_filtfilt_inplace(buf, sos, scratch);
+        } else {
+            sos_filter_inplace(buf, sos, None);
+        }
+    }
+}
+
+/// `sos_filter_sparse_cell` for both ears of one direction.
+pub fn sos_filter_sparse_pair(
+    cells: [&[f32]; 2],
+    scale: f32,
+    logical_len: usize,
+    sos: &[f64],
+    fb: bool,
+    scratch: &mut Vec<f32>,
+    out: &mut [Vec<f32>; 2],
+) -> [usize; 2] {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if let Some(lens) = crate::sos_pair::filter_sparse_pair(cells, scale, logical_len, sos, fb, scratch, out) {
+        return lens;
+    }
+    [0, 1].map(|c| sos_filter_sparse_cell(cells[c], scale, logical_len, sos, fb, scratch, &mut out[c]))
+}
+
 /// One DF2T biquad section over f32 data with f64 state.
 pub fn biquad_inplace(buf: &mut [f32], c: &[f64]) {
     let (b0, b1, b2, a1, a2) = (c[0], c[1], c[2], c[3], c[4]);
@@ -496,7 +528,7 @@ pub fn fast_pow_to_db_f32(p: f32) -> f32 {
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
-unsafe fn fast_pow_to_db_v128(p: core::arch::wasm32::v128) -> core::arch::wasm32::v128 {
+pub unsafe fn fast_pow_to_db_v128(p: core::arch::wasm32::v128) -> core::arch::wasm32::v128 {
     use core::arch::wasm32::*;
     let p = f32x4_pmax(p, f32x4_splat(1e-24f32));
     let u = i32x4_add(p, i32x4_splat(0x004afb0d));
@@ -673,6 +705,11 @@ pub fn max_abs_add_f32(a: &[f32], b: &[f32]) -> f32 {
         i += 1;
     }
     peak
+}
+
+/// Euclidean norm.
+pub fn l2_norm(a: &[f32]) -> f64 {
+    a.iter().map(|&v| v as f64 * v as f64).sum::<f64>().sqrt()
 }
 
 /// Max absolute value of `a[i]`.

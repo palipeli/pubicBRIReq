@@ -262,6 +262,8 @@ pub struct FftCache {
     spec_buf: Vec<Complex<f32>>,
     scratch: Vec<Complex<f32>>,
     pruned_256: Option<Box<Pruned256To65536>>,
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    rfft64k: Option<Box<crate::rfft64k::Rfft64k>>,
 }
 
 impl Default for FftCache {
@@ -278,6 +280,8 @@ impl Default for FftCache {
             spec_buf: Vec::new(),
             scratch: Vec::new(),
             pruned_256: None,
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            rfft64k: None,
         }
     }
 }
@@ -329,6 +333,42 @@ impl FftCache {
         self.c_buf = Vec::new();
         self.spec_buf = Vec::new();
         self.scratch = Vec::new();
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        if let Some(r) = self.rfft64k.as_mut() {
+            r.shrink();
+        }
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    fn rfft64k(&mut self) -> &mut crate::rfft64k::Rfft64k {
+        let planner = &mut self.c_planner;
+        self.rfft64k
+            .get_or_insert_with(|| Box::new(crate::rfft64k::Rfft64k::new(planner)))
+    }
+
+    /// Accumulate the 65536-point spectrum of `x` (plus `room`, if any) as dB
+    /// power into `sum_db[0..=32768]`. `spec` is scratch for the scalar build.
+    pub fn accum_rfft64k_pow_db(
+        &mut self,
+        x: &[f32],
+        room: Option<&[Complex<f32>]>,
+        spec: &mut Vec<Complex<f32>>,
+        sum_db: &mut [f64],
+    ) {
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            let _ = spec;
+            self.rfft64k().accum_pow_db(x, room, sum_db);
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        {
+            spec.resize(32769, Complex::new(0.0, 0.0));
+            self.rfft_c(x, 65536, spec);
+            match room {
+                Some(r) => crate::dsp::accum_spec_add_pow_db(spec, r, sum_db),
+                None => crate::dsp::accum_spec_pow_db(spec, sum_db),
+            }
+        }
     }
 
     /// In-place split-complex FFT (compatible with FFI `fft_forward`).
@@ -367,6 +407,11 @@ impl FftCache {
     /// Real-to-complex FFT of `x` (zero-padded to `n`) -> `out` (length n/2+1).
     /// Zero allocations once scratch is warm.
     pub fn rfft_c(&mut self, x: &[f32], n: usize, out: &mut [Complex<f32>]) {
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        if n == crate::rfft64k::N {
+            self.rfft64k().rfft(x, out);
+            return;
+        }
         let plan = self.plan_r2c(n);
         if self.in_buf.len() < n {
             self.in_buf.resize(n, 0.0);

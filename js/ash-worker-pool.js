@@ -1,12 +1,10 @@
 /**
  * Main-thread side of the ASH worker pool (js/ash-worker.js).
  *
- * Workers import the same DSP kernels the page uses, keep their grid rows
- * resident between stages, and are partitioned by elevation so that the
- * order-sensitive reductions (per-elevation dB means) accumulate in exactly
- * the main thread's order. Any failure (no Worker support, script error,
- * task exception) fails the session and the caller falls back to the
- * original main-thread implementation unchanged.
+ * Workers keep their part of the grid and room resident between stages: grid
+ * building is partitioned by elevation; DF calibration, export peak and
+ * capture pairs by azimuth range. Each session owns its workers. Any failure
+ * (no Worker support, script error, task exception) aborts the generation.
  */
 const ASH_WORKER_SCRIPT_VERSION = (() => {
   try {
@@ -287,6 +285,31 @@ function sosFilterMainWasm(arr, sosSections, zeroPhase) {
   }
 }
 
+// Run `fn` with scratch space on the main-thread core's heap: `put(array)`
+// copies an array in, `out(Type, n)` reserves output; both return pointers.
+function withAshMainHeap(fn) {
+  const ex = ashMainCoreState.ex;
+  const held = [];
+  const alloc = (bytes) => {
+    const ptr = ex.alloc_bytes(bytes);
+    held.push([ptr, bytes]);
+    return ptr;
+  };
+  const heap = {
+    put(arr) {
+      const ptr = alloc(arr.byteLength);
+      new arr.constructor(ex.memory.buffer, ptr, arr.length).set(arr);
+      return ptr;
+    },
+    out: (Type, n) => alloc(n * Type.BYTES_PER_ELEMENT),
+    read: (Type, ptr, n) => new Type(ex.memory.buffer, ptr, n).slice(),
+  };
+  try {
+    return fn(ex, heap);
+  } finally {
+    for (const [ptr, bytes] of held) ex.free_bytes(ptr, bytes);
+  }
+}
 const _ashMainRsTapsCache = new Map();
 function gcdAsh(a, b) {
   a = Math.abs(a); b = Math.abs(b);
@@ -1245,6 +1268,33 @@ function ashWorkerCall(rec, msg, onProgress, transfer) {
   });
 }
 
+// Workers hold one session's grid/room/EQ state, so concurrent sessions (a
+// synthesis and js/upmix71.js's background HRTF grid build) must never share one:
+// take idle workers and spawn the rest.
+function claimAshWorkers(maxWorkers) {
+  const count = Math.min(maxWorkers || ashWorkerTargetCount(), ashWorkerTargetCount());
+  const pool = ensureAshWorkerRecords(count);
+  const recs = pool.filter((r) => !r.claimed).slice(0, count);
+  while (recs.length < count) {
+    const rec = spawnAshWorker();
+    pool.push(rec);
+    recs.push(rec);
+  }
+  for (const rec of recs) rec.claimed = true;
+  return recs;
+}
+function releaseAshWorkers(recs) {
+  for (const rec of recs) {
+    rec.claimed = false;
+    const pool = ashWorkerPool.recs;
+    if (!pool || pool.length <= ashWorkerTargetCount()) continue;
+    // Spawned on top of the pool for an overlapping session.
+    ashWorkerPool.recs = pool.filter((r) => r !== rec);
+    rec.failed = true;
+    try { rec.w.terminate(); } catch (_) {}
+  }
+}
+
 function createAshWorkerSession(maxWorkers) {
   try {
     if (typeof Worker === "undefined") return null;
@@ -1252,8 +1302,8 @@ function createAshWorkerSession(maxWorkers) {
     // usually beat it to it) and is then retained for the page lifetime:
     // synchronous analyzer paths require a live instance.
     initAshMainCore();
-    const recs = ensureAshWorkerRecords(maxWorkers);
-    if (!recs || !recs.length) return null;
+    const recs = claimAshWorkers(maxWorkers);
+    if (!recs.length) return null;
     ashWorkerPool.activeSessions = (ashWorkerPool.activeSessions || 0) + 1;
     const session = {
       recs,
@@ -1279,6 +1329,7 @@ function createAshWorkerSession(maxWorkers) {
         for (const rec of session.recs) {
           try { rec.w.postMessage({ id: 0, type: "reset" }); } catch (_) {}
         }
+        releaseAshWorkers(session.recs);
         // The main-thread Instance is retained (see warmAshCoreModule):
         // synchronous analyzer/IR-prep paths require it live.
         // Return worker JS heaps + WASM linear memory after a short idle
@@ -1398,12 +1449,6 @@ function createAshWorkerSession(maxWorkers) {
           });
         });
         return segments;
-      },
-      scaleRows(factor) {
-        return session.broadcast("scaleRows", { factor });
-      },
-      forceSymmetry(mode) {
-        return session.broadcast("forceSymmetry", { mode });
       },
       async dfEqRows(onProgress) {
         const fracs = new Array(session.recs.length).fill(0);
@@ -1554,18 +1599,6 @@ function createAshWorkerSession(maxWorkers) {
         for (const ch of channels) for (let i = 0; i < ch.length; i++) ch[i] /= avgMag;
         return avgMag;
       },
-      async alignSubBrir(subIr, brirSample, fCrossover, orderVar, nfft) {
-        const subFlat = new Float32Array(2 * nfft);
-        subFlat.set(subIr[0].subarray(0, Math.min(subIr[0].length, nfft)), 0);
-        subFlat.set(subIr[1].subarray(0, Math.min(subIr[1].length, nfft)), nfft);
-        const brirF32 = Float32Array.from(brirSample.subarray(0, Math.min(brirSample.length, nfft)));
-        const res = await session.statelessCall({
-          type: "alignSubBrir", subFlat, brirSample: brirF32, fCrossover, orderVar, nFft: nfft,
-        }, [subFlat.buffer, brirF32.buffer]);
-        if (!res || !Array.isArray(res.subIr) || res.subIr.length !== 2 ||
-            res.subIr.some((ch) => !ch || ch.length !== nfft)) throw new Error("alignSubBrir: bad result");
-        return res.subIr;
-      },
       // Sparse-CTF reference sums (js/ash-toolset.js adjustCtf): stage the reference
       // matrix once per worker, then partial dB sums over dir subsets in
       // parallel (combined in index order by the caller).
@@ -1627,9 +1660,10 @@ function createAshWorkerSession(maxWorkers) {
             customFlat.set(ch.subarray(0, Math.min(ch.length, nFft)), c * nFft);
           }
         }
-        if (payload.sectorChs && payload.sectorChs.length && !customFlat) {
+        // `replicate`: every worker gets every sector (elevation-partitioned
+        // dfCalib touches all azimuths).
+        if (payload.sectorChs && payload.sectorChs.length && !customFlat && !payload.replicate) {
           const nSec = payload.sectorChs.length;
-          session.azShardedRoom = true;
           return Promise.all(session.recs.map((rec, wi) => {
             const [az0, az1] = session.azRangeForWorker(wi);
             const neededSet = new Set();
@@ -1650,7 +1684,6 @@ function createAshWorkerSession(maxWorkers) {
             }, undefined, [sectorFlat.buffer, slotMap.buffer]);
           }));
         }
-        session.azShardedRoom = false;
         let sectorFlat = null, nSec = 0;
         if (payload.sectorChs && payload.sectorChs.length) {
           nSec = payload.sectorChs.length;
@@ -1669,19 +1702,36 @@ function createAshWorkerSession(maxWorkers) {
       setLf(payload) {
         let subFlat = null;
         if (payload.subActive && payload.subIr) {
-          const stride = payload.subIr[0].length;
-          subFlat = new Float32Array(2 * stride);
-          subFlat.set(payload.subIr[0], 0);
-          subFlat.set(payload.subIr[1], stride);
+          subFlat = payload.subIr; // [2][nFft], flat
         }
         return session.broadcast("setLf", {
           subFlat, hpSos: payload.hpSos, fbFiltering: payload.fbFiltering,
           invAvgB: payload.invAvgB, subActive: payload.subActive
         });
       },
+      // Send each worker its own azimuth range (azRangeForWorker) of the
+      // needed elevations. dfCalibMean, postPeak and capturePairs all route
+      // by that range, so no worker needs the rest of the grid.
+      async setGridShards(grid, neededEis) {
+        const eis = [...new Set(neededEis)].sort((a, b) => a - b);
+        const perAz = 2 * ASH_TOTAL_SAMPLES_HRIR;
+        await Promise.all(session.recs.map((rec, wi) => {
+          const [az0, az1] = session.azRangeForWorker(wi);
+          if (az1 <= az0) return null;
+          const perElev = (az1 - az0) * perAz;
+          const flat = new Float32Array(eis.length * perElev);
+          eis.forEach((ei, k) => {
+            for (let az = az0; az < az1; az++) {
+              const off = k * perElev + (az - az0) * perAz;
+              flat.set(grid[ei][az].L, off);
+              flat.set(grid[ei][az].R, off + ASH_TOTAL_SAMPLES_HRIR);
+            }
+          });
+          return ashWorkerCall(rec, { type: "setGrid", flat, eis, az0 }, undefined, [flat.buffer]);
+        }));
+      },
       // Replicate needed grid rows (or full grid if neededElevs is omitted)
-      // to every worker so DF calibration, postPeak, and capturePairs run on
-      // resident WASM grid cells without re-sending HRIR data.
+      // to every worker (fallback for elevation-partitioned dfCalib).
       async setGrid(grid, neededEis = null) {
         const perElev = ASH_GRID_AZIMS.length * 2 * ASH_TOTAL_SAMPLES_HRIR;
         if (Array.isArray(neededEis) && neededEis.length > 0 && neededEis.length < ASH_GRID_ELEVS.length) {
@@ -1701,7 +1751,6 @@ function createAshWorkerSession(maxWorkers) {
             }
           }
           await session.broadcast("setGrid", { flat, eis });
-          session.gridReplicated = true;
           return;
         }
         let flat = grid && grid._flat;
@@ -1716,57 +1765,26 @@ function createAshWorkerSession(maxWorkers) {
           }
         }
         await session.broadcast("setGrid", { flat });
-        session.gridReplicated = true;
       },
-      async dfCalibTiles(elevDegs, onProgress) {
-        const W = session.recs.length;
-        const byWorker = Array.from({ length: W }, () => []);
-        let totalTiles = 0;
-        for (const elevDeg of elevDegs) {
-          const ei = Math.trunc((elevDeg + 60) / 5);
-          for (let wi = 0; wi < W; wi++) {
-            const [az0, az1] = session.azRangeForWorker(wi);
-            if (az1 > az0) {
-              byWorker[wi].push({ ei, elevDeg, az0, az1 });
-              totalTiles++;
-            }
-          }
-        }
-        const fracs = new Array(W).fill(0);
-        const results = await Promise.all(session.recs.map((rec, wi) => {
-          const wt = byWorker[wi];
-          if (!wt.length) return Promise.resolve(null);
-          return ashWorkerCall(rec, { type: "dfCalibTiles", tiles: wt }, (frac, label) => {
-            fracs[wi] = frac || 0;
-            if (onProgress) {
-              const done = byWorker.reduce((acc, t, w2) => acc + t.length * fracs[w2], 0);
-              onProgress(done / Math.max(1, totalTiles), label);
-            }
-          });
+      // DF average (dB per bin) over all directions of `elevDegs`: each worker
+      // sums its own azimuths over every elevation.
+      async dfCalibMean(elevDegs) {
+        const eis = Int32Array.from(elevDegs, (e) => Math.trunc((e + 60) / 5));
+        const parts = await Promise.all(session.recs.map((rec, wi) => {
+          const [az0, az1] = session.azRangeForWorker(wi);
+          return az1 > az0 ? ashWorkerCall(rec, { type: "dfCalibSum", eis, az0, az1 }) : null;
         }));
-        const byElev = new Map();
-        results.forEach((res, wi) => {
-          if (!byWorker[wi].length) return;
-          if (!res || !Array.isArray(res.partials) || res.partials.length !== byWorker[wi].length) throw new Error("dfCalibTiles: bad result");
-          res.partials.forEach((p, pi) => {
-            const t = byWorker[wi][pi];
-            if (!p || p.ei !== t.ei || !p.sumDb || p.sumDb.length !== 32769) throw new Error("dfCalibTiles: bad partial");
-            if (!byElev.has(t.elevDeg)) byElev.set(t.elevDeg, []);
-            byElev.get(t.elevDeg).push({ az0: t.az0, sumDb: p.sumDb, count: p.count });
-          });
-        });
-        return elevDegs.map((elevDeg) => {
-          const parts = (byElev.get(elevDeg) || []).sort((a, b) => a.az0 - b.az0);
-          const avg = new Float64Array(32769);
-          let cnt = 0;
-          for (const part of parts) {
-            for (let b = 0; b < 32769; b++) avg[b] += part.sumDb[b];
-            cnt += part.count;
-          }
-          if (cnt !== ASH_GRID_AZIMS.length * 2) throw new Error("dfCalibTiles: incomplete elevation");
-          for (let b = 0; b < 32769; b++) avg[b] /= cnt;
-          return avg;
-        });
+        const avg = new Float64Array(32769);
+        let cnt = 0;
+        for (const part of parts) {
+          if (!part) continue;
+          if (!part.sumDb || part.sumDb.length !== 32769) throw new Error("dfCalibSum: bad partial");
+          for (let b = 0; b < 32769; b++) avg[b] += part.sumDb[b];
+          cnt += part.count;
+        }
+        if (cnt !== elevDegs.length * ASH_GRID_AZIMS.length * 2) throw new Error("dfCalibSum: incomplete grid");
+        for (let b = 0; b < 32769; b++) avg[b] /= cnt;
+        return avg;
       },
       async dfCalib(elevDegs, onProgress) {
         const byWorker = session.recs.map(() => ({ elevDegs: [], gridEis: [] }));
@@ -1798,72 +1816,38 @@ function createAshWorkerSession(maxWorkers) {
       setEq(payload) {
         return session.broadcast("setEq", payload);
       },
-      // Post-peak work: when the full grid is resident in every worker (after
-      // setGrid), send ONLY tiny Int32Array [ei, aIdx] direction indices (500x
-      // less IPC than sending Float64 HRIR cells). Falls back to postPeakBatch
-      // only if setGrid did not run.
-      async postPeak(postGrid, grid, onProgress) {
-        const dirs = [];
+      // Export peak over the post grid. Each worker holds its azimuths of the
+      // grid (setGridShards/setGrid, queued before this), so only [ei, aIdx]
+      // direction indices are sent.
+      async postPeak(postGrid, onProgress) {
+        const buckets = session.recs.map(() => []);
+        let total = 0;
         for (const elevDeg of postGrid.elevs) {
-          const ei = Math.trunc((elevDeg + 60) / 5);
-          for (const azDeg of postGrid.azims) dirs.push({ ei, azDeg, aIdx: Math.trunc(azDeg / 5) });
+          for (const azDeg of postGrid.azims) {
+            const aIdx = Math.trunc(azDeg / 5);
+            buckets[session.ownerOfAz(aIdx)].push(Math.trunc((elevDeg + 60) / 5), aIdx);
+            total++;
+          }
         }
-        const W = session.recs.length;
-        if (session.gridReplicated) {
-          const buckets = Array.from({ length: W }, () => []);
-          for (const d of dirs) buckets[session.ownerOfAz(d.aIdx)].push(d);
-          let doneDirs = 0;
-          const results = await Promise.all(buckets.map((bucket, wi) => {
-            if (!bucket.length) return Promise.resolve(null);
-            const packed = new Int32Array(bucket.length * 2);
-            for (let k = 0; k < bucket.length; k++) {
-              packed[k * 2] = bucket[k].ei;
-              packed[k * 2 + 1] = bucket[k].aIdx;
-            }
-            return ashWorkerCall(session.recs[wi], { type: "postPeakGridDirs", dirs: packed, count: bucket.length }, undefined, [packed.buffer])
-              .then((res) => {
-                doneDirs += bucket.length;
-                if (onProgress) onProgress(doneDirs / Math.max(1, dirs.length), "Stage 6/6: Computing export peak over post grid...");
-                return res;
-              });
-          }));
-          let peak = 0;
-          for (const res of results) if (res && isFinite(res.peak)) peak = Math.max(peak, res.peak);
-          return peak;
-        }
-        const targetBatches = Math.max(W, W * 6);
-        const chunkSize = Math.max(1, Math.ceil(dirs.length / targetBatches));
-        const batches = [];
-        for (let i = 0; i < dirs.length; i += chunkSize) batches.push(dirs.slice(i, i + chunkSize));
-        const batchWorkers = batches.map((_, bi) => bi % W);
-        const batchFracs = new Array(batches.length).fill(0);
-        const results = await Promise.all(batches.map((batch, bi) => {
-          const wi = batchWorkers[bi];
-          const items = batch.map((d) => ({ azDeg: d.azDeg, L: grid[d.ei][d.aIdx].L, R: grid[d.ei][d.aIdx].R }));
-          return ashWorkerCall(session.recs[wi], { type: "postPeakBatch", items }, (frac, label) => {
-            batchFracs[bi] = frac || 0;
-            if (onProgress) {
-              const done = batches.reduce((acc, b, bj) => acc + b.length * batchFracs[bj], 0);
-              onProgress(done / Math.max(1, dirs.length), label);
-            }
-          });
+        let done = 0;
+        const peaks = await Promise.all(buckets.map(async (bucket, wi) => {
+          if (!bucket.length) return 0;
+          const res = await ashWorkerCall(session.recs[wi], { type: "postPeakGridDirs", dirs: Int32Array.from(bucket), count: bucket.length / 2 });
+          done += bucket.length / 2;
+          if (onProgress) onProgress(done / total, "Stage 6/6: Computing export peak over post grid...");
+          return isFinite(res.peak) ? res.peak : 0;
         }));
-        let peak = 0;
-        for (const res of results) if (res && isFinite(res.peak)) peak = Math.max(peak, res.peak);
-        return peak;
+        return Math.max(0, ...peaks);
       },
-      // Capture pairs (js/ash-synthesis.js captureDirs): grid rows are resident only on
-      // their elevation-owner worker, so items MUST route by ownerOfElev
-      // (round-robin would read zeroed rows). Returns null on any failure
-      // (caller falls back to the main-thread loop; worker state is intact).
+      // Capture pairs (js/ash-synthesis.js captureDirs): grid cells are resident
+      // only on their azimuth-owner worker, so items MUST route accordingly
+      // (round-robin would read zeroed rows). Returns null on any failure.
       async capturePairs(items, exportScale, exportFs, cropSamples) {
         try {
           const W = session.recs.length;
           const buckets = Array.from({ length: W }, () => []);
           items.forEach((item, idx) => {
-            const wi = (session.gridReplicated && session.azShardedRoom)
-              ? session.ownerOfAz(Math.trunc(((item.azDeg % 360) + 360) % 360 / 5))
-              : session.ownerOfElev(item.ei);
+            const wi = session.ownerOfAz(Math.trunc(((item.azDeg % 360) + 360) % 360 / 5));
             buckets[wi].push({ idx, item });
           });
           const results = await Promise.all(session.recs.map((rec, wi) => {
@@ -1932,6 +1916,17 @@ async function computeIntegratedLufsInWorker(channels, fs) {
   }
 }
 
+// [elev][azim] {L,R} views over one flat buffer (kept as grid._flat).
+function ashGridFromFlat(flat) {
+  const n = ASH_TOTAL_SAMPLES_HRIR;
+  const grid = ASH_GRID_ELEVS.map((_, ei) => ASH_GRID_AZIMS.map((__, a) => {
+    const base = (ei * ASH_GRID_AZIMS.length + a) * 2 * n;
+    return { L: flat.subarray(base, base + n), R: flat.subarray(base + n, base + 2 * n) };
+  }));
+  grid._flat = flat;
+  return grid;
+}
+
 // Worker-backed equivalent of buildAshHrirGridDataset's stages. The
 // main-thread-only steps (elevation averaging, min-phase FIR design, sparse
 // CTF adjustment, CTF magnitudes) are replicated here in the same order.
@@ -1940,18 +1935,8 @@ async function buildAshHrirGridDatasetWorker(src, opts, session) {
   const assembleGrid = (segments) => {
     const perElev = ASH_GRID_AZIMS.length * 2 * ASH_TOTAL_SAMPLES_HRIR;
     const flat = new Float32Array(ASH_GRID_ELEVS.length * perElev);
-    for (const seg of segments) {
-      flat.set(seg.flat, seg.ei * perElev);
-    }
-    const grid = ASH_GRID_ELEVS.map((_, ei) => ASH_GRID_AZIMS.map((__, a) => {
-      const base = ei * perElev + a * 2 * ASH_TOTAL_SAMPLES_HRIR;
-      return {
-        L: flat.subarray(base, base + ASH_TOTAL_SAMPLES_HRIR),
-        R: flat.subarray(base + ASH_TOTAL_SAMPLES_HRIR, base + 2 * ASH_TOTAL_SAMPLES_HRIR)
-      };
-    }));
-    grid._flat = flat;
-    return grid;
+    for (const seg of segments) flat.set(seg.flat, seg.ei * perElev);
+    return ashGridFromFlat(flat);
   };
 
   if (opts.onProgress) await opts.onProgress(0, "Stage 1/6: starting workers & loading HRIR dataset...");
