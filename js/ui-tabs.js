@@ -215,6 +215,7 @@
           panel.hidden = !panel.getAttribute("data-ui-tab-panel").split(/\s+/).includes(id);
         }
         window.__uiActiveTab = id;
+        syncSlotChips(true);
         // Re-sync analyser taps immediately: the meter loop may be asleep
         // (js/audio-engine.js rAF sleep), so it cannot be relied on to notice the switch.
         if (typeof syncMeterTap === "function") syncMeterTap();
@@ -272,7 +273,13 @@
         const t = String(s || "");
         return t.length > n ? t.slice(0, n - 1) + "…" : t;
       }
-      function syncSlotChips() {
+      var slotChipsLastSyncTs = 0;
+      function syncSlotChips(force) {
+        // Event-driven (tab switches + recalculateAll via __syncSlotChips);
+        // the recalc hook self-throttles to 700 ms so drags stay free.
+        const nowTs = performance.now();
+        if (!force && nowTs - slotChipsLastSyncTs < 700) return;
+        slotChipsLastSyncTs = nowTs;
         const apoCount = state.apoOverlay?.filters?.length || 0;
         const chipState = {
           iem: {
@@ -315,7 +322,7 @@
         });
       });
 
+      window.__syncSlotChips = () => syncSlotChips(false);
       activateTab(initialTab, false);
-      syncSlotChips();
-      setInterval(syncSlotChips, 700);
+      syncSlotChips(true);
     })();

@@ -511,7 +511,10 @@
         const sClamped = Math.min(srcIdx, nSrc - 1);
         const cClamped = Math.min(chIdx, nCh - 1);
         const offset = (sClamped * nCh + cClamped) * N;
-        const out = new Float64Array(N);
+        // Float32 storage (same rationale as listener IR above): synthesis
+        // casts sectors/fourCh to Float32Array(nFft) immediately, so f64
+        // residency would only double room-sector heap for the page lifetime.
+        const out = new Float32Array(N);
         for (let i = 0; i < N; i++) out[i] = Number(vals[offset + i]) || 0;
         return out;
       };
@@ -1151,46 +1154,6 @@
 
     // =========================================================================
     // 1:1 ASH-TOOLSET DSP HELPERS (IFFT, FFT CONVOLUTION, OCTAVE SMOOTH, CEPSTRUM)
-    // =========================================================================
-    function computeRadix2IFFT(re, im) {
-      const n = re.length;
-      for (let i = 0; i < n; i++) im[i] = -im[i];
-      computeRadix2FFT(re, im);
-      const invN = 1.0 / n;
-      for (let i = 0; i < n; i++) {
-        re[i] *= invN;
-        im[i] = -im[i] * invN;
-      }
-    }
-
-    function convolveFft(a, b) {
-      const outLen = a.length + b.length - 1;
-      const nFft = nextPowerOf2(outLen);
-      const aRe = new Float64Array(nFft);
-      const aIm = new Float64Array(nFft);
-      const bRe = new Float64Array(nFft);
-      const bIm = new Float64Array(nFft);
-      aRe.set(a);
-      bRe.set(b);
-      computeRadix2FFT(aRe, aIm);
-      computeRadix2FFT(bRe, bIm);
-      for (let i = 0; i < nFft; i++) {
-        const re = aRe[i] * bRe[i] - aIm[i] * bIm[i];
-        const im = aRe[i] * bIm[i] + aIm[i] * bRe[i];
-        aRe[i] = re;
-        aIm[i] = im;
-      }
-      computeRadix2IFFT(aRe, aIm);
-      return aRe.slice(0, outLen);
-    }
-
-    // Cached-spectrum convolution plan: FFT of the fixed filter `b` is computed
-    // once and reused. The per-call arithmetic is identical to convolveFft
-    // (same transform, same multiply order), so results are bit-identical.
-    // =========================================================================
-    // 1:1 PORTS OF UPSTREAM ASH-TOOLSET DSP (helper_functions.py /
-    // brir_generation.py). These replace earlier invented approximations
-    // (power-domain smoothing, 1 kHz-anchored clamped inverse, ad-hoc tapers).
     // =========================================================================
     function hannWindowValue(m, k) {
       if (m <= 1) return 1.0;

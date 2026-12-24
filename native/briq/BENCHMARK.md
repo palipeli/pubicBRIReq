@@ -12,11 +12,12 @@ the authority for real-device CPU (see AGENTS.md).
 |---------------------------|-------|------------------|
 | full chain (8 effects)    | 59    | 57               |
 | IR only, latency 1024     | 26.5  | 23.7             |
-| IR only, latency 0        | 59    | 140              |
+| IR only, latency 0        | 53.5  | 140              |
 | PEQ only (4 x 15 bands)    | 58    | 61               |
 | node create               | 4.5   | 47               |
 
-Run-to-run variance on the full chain is +/-5 ms, so the realtime figures are
+The latency-0 head uses `wide::f32x4` with four accumulators (2026-12-24);
+it was 59 ms before that change. Run-to-run variance on the full chain is +/-5 ms, so the realtime figures are
 at parity; the zero-latency IR path is ~2.4x faster, PEQ is faster, and node
 creation is ~10x faster.
 

@@ -125,7 +125,7 @@ function uploadIrs(inst) {
   if (!ptr) throw new Error("ir_reserve returned null");
   new Float32Array(inst.ex.memory.buffer, ptr, PATHS * TAPS).set(irs);
 }
-const inst128 = await makeInstance("vendor/upmix71/upmix71.wasm");
+const inst128 = await makeInstance("vendor/upmix71/upmix71-128simd.wasm");
 const ex = inst128.ex;
 uploadIrs(inst128);
 

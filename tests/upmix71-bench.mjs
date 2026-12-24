@@ -20,7 +20,6 @@ const ONLY = args.only ? String(args.only).split(",") : null;
 const CORES = [
   ["old128", "tests/upmix71-baseline/upmix71.wasm"],
   ["old512", "tests/upmix71-baseline/upmix71-512.wasm"],
-  ["new128", "vendor/upmix71/upmix71.wasm"],
   ["new128simd", "vendor/upmix71/upmix71-128simd.wasm"],
   ["new512", "vendor/upmix71/upmix71-512.wasm"],
 ].filter(([name]) => !ONLY || ONLY.includes(name));

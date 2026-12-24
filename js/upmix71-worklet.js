@@ -107,8 +107,10 @@ class Upmix71Processor extends AudioWorkletProcessor {
       const mem = this.mem32, st = this.stageWords, mf = this.maxFrames;
       // Staging: 8 input slots (0..7), then outL (8), outR (9).
       for (let c = 0; c < 8; c++) {
-        if (input[c]) mem.set(input[c].subarray(0, n), st + c * mf);
-        else mem.fill(0, st + c * mf, st + c * mf + n);
+        if (!input[c]) mem.fill(0, st + c * mf, st + c * mf + n);
+        // Full-buffer fast case: no subarray view allocation in process().
+        else if (input[c].length === n) mem.set(input[c], st + c * mf);
+        else mem.set(input[c].subarray(0, n), st + c * mf);
       }
       const base = this.core.staging_ptr();
       this.core.process(base, base + 8 * mf * 4, base + 9 * mf * 4, n);

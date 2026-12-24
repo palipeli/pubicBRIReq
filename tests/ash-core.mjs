@@ -9,7 +9,7 @@ import path from "path";
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const useSimd = process.argv.includes("--simd");
-const wasmPath = path.join(root, "vendor/ash-core", useSimd ? "ash-core-simd.wasm" : "ash-core.wasm");
+const wasmPath = path.join(root, "vendor/ash-core", "ash-core-simd.wasm"); // SIMD-only build (--simd accepted, ignored)
 const bytes = readFileSync(wasmPath);
 const { instance } = await WebAssembly.instantiate(bytes, {});
 const ex = instance.exports;

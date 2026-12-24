@@ -946,18 +946,18 @@
       }
     }
 
+    // Driven by the main audio meter timer chain (js/audio-engine.js calls
+    // this each meter frame) instead of a second 30 fps timeout chain. The
+    // main chain runs whenever live input is active (wakeAudioMeterLoop), so
+    // readout cadence still follows window.__liveMeterFps.
+    let liveInputMeterHooked = false;
+    const liveInputDbEl = liveEl("liveInputDb");
+    let liveInputLastDbText = null;
     function startLiveInputMeterLoop() {
-      if (liveRoutingState.meterRafId) return;
-      const dbEl = liveEl("liveInputDb");
-      const tick = (ts) => {
-        liveRoutingState.meterRafId = requestAnimationFrame(tick);
-        // Sleep when live input is inactive: stop the rAF chain instead of
-        // waking at display rate forever (startLiveInput re-wakes it).
-        if (!liveRoutingState.active) {
-          cancelAnimationFrame(liveRoutingState.meterRafId);
-          liveRoutingState.meterRafId = null;
-          return;
-        }
+      if (liveInputMeterHooked) return;
+      liveInputMeterHooked = true;
+      window.__liveInputMeterTick = (ts) => {
+        if (!liveRoutingState.active) return;
         if (!liveRoutingState.analyser) return;
         // Input analyser only feeds the Live-tab readout: disconnect it
         // while another tab is shown so it costs no render-thread work.
@@ -965,15 +965,12 @@
         if (!liveTabNow && liveRoutingState.analyserConnected) {
           try { liveRoutingState.gainNode?.disconnect(liveRoutingState.analyser); } catch (_) {}
           liveRoutingState.analyserConnected = false;
-          return;
         }
         if (liveTabNow && !liveRoutingState.analyserConnected) {
           try { liveRoutingState.gainNode?.connect(liveRoutingState.analyser); } catch (_) {}
           liveRoutingState.analyserConnected = true;
         }
         if (!liveRoutingState.analyserConnected) return;
-        const meterGap = window.__liveMeterFps ? 1000 / window.__liveMeterFps : 33;
-        if (ts - (liveRoutingState.lastMeterTs || 0) < meterGap) return;
         liveRoutingState.lastMeterTs = ts;
         liveRoutingState.meterFrames++;
         liveRoutingState.analyser.getFloatTimeDomainData(liveRoutingState.analyserBuf);
@@ -982,13 +979,13 @@
           const a = Math.abs(liveRoutingState.analyserBuf[i]);
           if (a > peak) peak = a;
         }
-        if (dbEl && ts - (liveRoutingState.lastMeterTextTs || 0) >= 100) {
+        if (liveInputDbEl && ts - (liveRoutingState.lastMeterTextTs || 0) >= 100) {
           liveRoutingState.lastMeterTextTs = ts;
           const db = peak > 1e-6 ? 20.0 * Math.log10(peak) : -96;
-          dbEl.textContent = `in ${db <= -90 ? "-∞" : db.toFixed(1) + " dBFS"}`;
+          const txt = `in ${db <= -90 ? "-∞" : db.toFixed(1) + " dBFS"}`;
+          if (txt !== liveInputLastDbText) { liveInputLastDbText = txt; liveInputDbEl.textContent = txt; }
         }
       };
-      liveRoutingState.meterRafId = requestAnimationFrame(tick);
     }
 
     // opts.keepIntent: teardown for unplug/restart paths — live intent
@@ -1457,31 +1454,41 @@
       maybeAutoSuspendContext();
     }
 
+    // Cached-value guards (like setLiveDetail): this runs every 1 s while
+    // the Live tab is shown; unguarded writes feed style recalc and the
+    // Tailwind runtime observer even when nothing changed.
+    const liveLabelCache = {};
+    function setLiveLabel(id, txt) {
+      if (!id || liveLabelCache[id] === txt) return;
+      liveLabelCache[id] = txt;
+      const el = liveEl(id);
+      if (el && el.textContent !== txt) el.textContent = txt;
+    }
+    function setLiveClass(id, cls) {
+      if (!id || liveLabelCache[id] === cls) return;
+      liveLabelCache[id] = cls;
+      const el = liveEl(id);
+      if (el && el.className !== cls) el.className = cls;
+    }
     function refreshLiveControlLabels() {
-      const volLabel = liveEl("liveOutVolLabel");
-      if (volLabel) {
-        volLabel.textContent = audioEngine.muted
-          ? "MUTE"
-          : `${audioEngine.outputGainDb >= 0 ? "+" : ""}${audioEngine.outputGainDb.toFixed(1)} dB`;
-      }
+      setLiveLabel("liveOutVolLabel", audioEngine.muted
+        ? "MUTE"
+        : `${audioEngine.outputGainDb >= 0 ? "+" : ""}${audioEngine.outputGainDb.toFixed(1)} dB`);
       const volSlider = liveEl("liveOutVolSlider");
       if (volSlider && document.activeElement !== volSlider) volSlider.value = String(audioEngine.outputGainDb);
-      const muteBtn = liveEl("liveMuteBtn");
-      if (muteBtn) muteBtn.textContent = audioEngine.muted ? "Unmute" : "Mute";
-      const dspLbl = liveEl("liveDspToggleLabel");
-      const dspDot = liveEl("liveDspToggleDot");
-      const dspBtn = liveEl("liveDspToggleBtn");
-      if (dspLbl) dspLbl.textContent = audioEngine.dspActive ? "DSP: ACTIVE (A/B)" : "DSP: BYPASSED (DRY)";
-      if (dspDot) dspDot.className = "w-2 h-2 rounded-full " + (audioEngine.dspActive
+      setLiveLabel("liveMuteBtn", audioEngine.muted ? "Unmute" : "Mute");
+      setLiveLabel("liveDspToggleLabel", audioEngine.dspActive ? "DSP: ACTIVE (A/B)" : "DSP: BYPASSED (DRY)");
+      setLiveClass("liveDspToggleDot", "w-2 h-2 rounded-full " + (audioEngine.dspActive
         ? "bg-emerald-300 shadow-[0_0_8px_rgba(110,231,183,0.9)]"
-        : "bg-amber-300");
-      if (dspBtn) dspBtn.className = "lg-btn px-3 py-1.5 text-xs font-semibold flex items-center gap-1.5 " + (audioEngine.dspActive ? "lg-btn-emerald" : "lg-btn-amber");
+        : "bg-amber-300"));
+      setLiveClass("liveDspToggleBtn", "lg-btn px-3 py-1.5 text-xs font-semibold flex items-center gap-1.5 " + (audioEngine.dspActive ? "lg-btn-emerald" : "lg-btn-amber"));
+      setLiveLabel("liveLimiterBtn", audioEngine.limiterEnabled ? "Limiter: ON" : "Limiter: OFF");
+      setLiveClass("liveLimiterBtnCls", audioEngine.limiterEnabled
+        ? "lg-btn lg-btn-indigo px-3 py-1.5 text-xs font-mono"
+        : "lg-btn px-3 py-1.5 text-xs font-mono text-slate-300");
       const limBtn = liveEl("liveLimiterBtn");
-      if (limBtn) {
-        limBtn.textContent = audioEngine.limiterEnabled ? "Limiter: ON" : "Limiter: OFF";
-        limBtn.className = audioEngine.limiterEnabled
-          ? "lg-btn lg-btn-indigo px-3 py-1.5 text-xs font-mono"
-          : "lg-btn px-3 py-1.5 text-xs font-mono text-slate-300";
+      if (limBtn && limBtn.className !== liveLabelCache.liveLimiterBtnCls) {
+        limBtn.className = liveLabelCache.liveLimiterBtnCls;
       }
     }
 

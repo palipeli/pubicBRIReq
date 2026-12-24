@@ -250,7 +250,7 @@ const refDirectCenter = jsDirectAttenuation(floats, TAPS, SEARCH_N, gainLin, tru
 const refTail = jsTailDecorrelate(floats, TAPS, FS);
 const refSym = jsSymmetrize(floats, TAPS);
 
-for (const variant of ["upmix71.wasm", "upmix71-128simd.wasm", "upmix71-512.wasm"]) {
+for (const variant of ["upmix71-128simd.wasm", "upmix71-512.wasm"]) {
   const bytes = readFileSync(join(ROOT, "vendor/upmix71", variant));
   const { instance } = await WebAssembly.instantiate(bytes, {});
   const ex = instance.exports;

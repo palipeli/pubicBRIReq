@@ -21,7 +21,7 @@
   <meta name="twitter:image:alt" content="MyBRIR — headphone FR, EffeTune preset, ASH BRIR synth and MUSHRA studio" />
   <link rel="icon" type="image/png" sizes="512x512" href="media/favicon.png" />
   <link rel="apple-touch-icon" href="media/favicon.png" />
-  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="stylesheet" href="css/tailwind.css?v=20261224-14" />
   
   
   <style type="text/css">@font-face {font-family:'VT323';font-style:normal;font-weight:400;font-display:swap;src:url(fonts/vt323.woff2) format('woff2');}</style>
@@ -1611,14 +1611,14 @@
             <div class="flex items-center gap-1.5">
               <span class="text-[10px] font-mono font-bold text-cyan-300 w-3">L</span>
               <div class="flex-1 h-2 rounded-full bg-white/10 border border-white/10 overflow-hidden shadow-inner">
-                <div id="meterBarL" class="h-full w-full rounded-full bg-gradient-to-r from-emerald-400 via-cyan-300 to-amber-300 shadow-[0_0_10px_rgba(34,211,238,0.5)]" style="transform: scaleX(0); transform-origin: left center;"></div>
+                <div id="meterBarL" class="h-full w-full rounded-full bg-gradient-to-r from-emerald-400 via-cyan-300 to-amber-300 shadow-[0_0_10px_rgba(34,211,238,0.5)]" style="transform: scaleX(0); transform-origin: left center; will-change: transform;"></div>
               </div>
               <span id="meterDbL" class="text-[10px] font-mono tabular-nums text-slate-300/80 w-10 text-right">-∞</span>
             </div>
             <div class="flex items-center gap-1.5">
               <span class="text-[10px] font-mono font-bold text-orange-300 w-3">R</span>
               <div class="flex-1 h-2 rounded-full bg-white/10 border border-white/10 overflow-hidden shadow-inner">
-                <div id="meterBarR" class="h-full w-full rounded-full bg-gradient-to-r from-emerald-400 via-orange-300 to-rose-400 shadow-[0_0_10px_rgba(251,146,60,0.5)]" style="transform: scaleX(0); transform-origin: left center;"></div>
+                <div id="meterBarR" class="h-full w-full rounded-full bg-gradient-to-r from-emerald-400 via-orange-300 to-rose-400 shadow-[0_0_10px_rgba(251,146,60,0.5)]" style="transform: scaleX(0); transform-origin: left center; will-change: transform;"></div>
               </div>
               <span id="meterDbR" class="text-[10px] font-mono tabular-nums text-slate-300/80 w-10 text-right">-∞</span>
             </div>
@@ -1701,14 +1701,14 @@
           <div class="flex items-center gap-1.5">
             <span class="text-[10px] font-mono font-bold text-cyan-300 w-3">L</span>
             <div class="flex-1 h-2 rounded-full bg-white/10 border border-white/10 overflow-hidden shadow-inner">
-              <div id="liveMeterBarL" class="h-full w-full rounded-full bg-gradient-to-r from-emerald-400 via-cyan-300 to-amber-300 shadow-[0_0_10px_rgba(34,211,238,0.5)]" style="transform: scaleX(0); transform-origin: left center;"></div>
+              <div id="liveMeterBarL" class="h-full w-full rounded-full bg-gradient-to-r from-emerald-400 via-cyan-300 to-amber-300 shadow-[0_0_10px_rgba(34,211,238,0.5)]" style="transform: scaleX(0); transform-origin: left center; will-change: transform;"></div>
             </div>
             <span id="liveMeterDbL" class="text-[10px] font-mono tabular-nums text-slate-300/80 w-10 text-right">-∞</span>
           </div>
           <div class="flex items-center gap-1.5">
             <span class="text-[10px] font-mono font-bold text-orange-300 w-3">R</span>
             <div class="flex-1 h-2 rounded-full bg-white/10 border border-white/10 overflow-hidden shadow-inner">
-              <div id="liveMeterBarR" class="h-full w-full rounded-full bg-gradient-to-r from-emerald-400 via-cyan-300 to-amber-300 shadow-[0_0_10px_rgba(34,211,238,0.5)]" style="transform: scaleX(0); transform-origin: left center;"></div>
+              <div id="liveMeterBarR" class="h-full w-full rounded-full bg-gradient-to-r from-emerald-400 via-cyan-300 to-amber-300 shadow-[0_0_10px_rgba(34,211,238,0.5)]" style="transform: scaleX(0); transform-origin: left center; will-change: transform;"></div>
             </div>
             <span id="liveMeterDbR" class="text-[10px] font-mono tabular-nums text-slate-300/80 w-10 text-right">-∞</span>
           </div>
@@ -2969,7 +2969,7 @@
       <div class="flex flex-col lg:flex-row lg:items-center justify-between gap-4 border-b border-white/10 pb-4">
         <div>
           <div class="flex flex-wrap items-center gap-2">
-            <span class="lg-pill px-2.5 py-0.5 text-[11px] font-mono bg-purple-400/18 text-purple-200 border-purple-300/40">
+            <span class="lg-pill px-2.5 py-0.5 text-[11px] font-mono bg-purple-400/[0.18] text-purple-200 border-purple-300/40">
               ITU-R BS.1534 MUSHRA
             </span>
             <span id="mushraStatusBadge" class="lg-pill px-2.5 py-0.5 text-[11px] font-mono text-slate-200">
@@ -3423,33 +3423,33 @@
       live-routing, briq, MUSHRA studio, ASH toolset/synthesis/worker-pool,
       ui-tabs, theme, undo-redo, preset-library, intro-screen, upmix71
   -->
-  <script src="js/targets-and-state.js?v=20261224-4"></script>
-  <script src="js/brir-fft-and-parsers.js?v=20261224-4"></script>
-  <script src="js/calculation-engine.js?v=20261224-4"></script>
-  <script src="js/pipeline-rendering.js?v=20261224-4"></script>
-  <script src="js/peq-workbench.js?v=20261224-4"></script>
-  <script src="js/graph-rendering.js?v=20261224-4"></script>
-  <script src="js/ui-wiring.js?v=20261224-4"></script>
-  <script src="js/main-corrections.js?v=20261224-4"></script>
-  <script src="js/graph-interaction.js?v=20261224-4"></script>
-  <script src="js/export-handlers.js?v=20261224-4"></script>
-  <script src="js/audio-engine.js?v=20261224-4"></script>
-  <script src="js/audio-controls.js?v=20261224-4"></script>
-  <script src="js/live-routing.js?v=20261224-4"></script>
-  <script src="js/briq-worklet.js?v=20261224-4"></script>
-  <script src="js/mushra-loudness-and-generation.js?v=20261224-4"></script>
-  <script src="js/mushra-audition.js?v=20261224-4"></script>
-  <script src="js/ash-catalog.js?v=20261224-4"></script>
-  <script src="js/ash-toolset.js?v=20261224-4"></script>
-  <script src="js/ash-synthesis.js?v=20261224-4"></script>
-  <script src="js/ash-worker-pool.js?v=20261224-4"></script>
-  <script src="js/ui-tabs.js?v=20261224-4"></script>
-  <script src="js/theme.js?v=20261224-4"></script>
-  <script src="js/undo-redo.js?v=20261224-4"></script>
-  <script src="js/preset-library.js?v=20261224-4"></script>
-  <script src="js/intro-screen.js?v=20261224-4"></script>
-  <script src="js/upmix71.js?v=20261224-4"></script>
-  <script src="js/upmix71-synth.js?v=20261224-4"></script>
+  <script src="js/targets-and-state.js?v=20261224-14"></script>
+  <script src="js/brir-fft-and-parsers.js?v=20261224-14"></script>
+  <script src="js/calculation-engine.js?v=20261224-14"></script>
+  <script src="js/pipeline-rendering.js?v=20261224-14"></script>
+  <script src="js/peq-workbench.js?v=20261224-14"></script>
+  <script src="js/graph-rendering.js?v=20261224-14"></script>
+  <script src="js/ui-wiring.js?v=20261224-14"></script>
+  <script src="js/main-corrections.js?v=20261224-14"></script>
+  <script src="js/graph-interaction.js?v=20261224-14"></script>
+  <script src="js/export-handlers.js?v=20261224-14"></script>
+  <script src="js/audio-engine.js?v=20261224-14"></script>
+  <script src="js/audio-controls.js?v=20261224-14"></script>
+  <script src="js/live-routing.js?v=20261224-14"></script>
+  <script src="js/briq-worklet.js?v=20261224-14"></script>
+  <script src="js/mushra-loudness-and-generation.js?v=20261224-14"></script>
+  <script src="js/mushra-audition.js?v=20261224-14"></script>
+  <script src="js/ash-catalog.js?v=20261224-14"></script>
+  <script src="js/ash-toolset.js?v=20261224-14"></script>
+  <script src="js/ash-synthesis.js?v=20261224-14"></script>
+  <script src="js/ash-worker-pool.js?v=20261224-14"></script>
+  <script src="js/ui-tabs.js?v=20261224-14"></script>
+  <script src="js/theme.js?v=20261224-14"></script>
+  <script src="js/undo-redo.js?v=20261224-14"></script>
+  <script src="js/preset-library.js?v=20261224-14"></script>
+  <script src="js/intro-screen.js?v=20261224-14"></script>
+  <script src="js/upmix71.js?v=20261224-14"></script>
+  <script src="js/upmix71-synth.js?v=20261224-14"></script>
   <script>
     // Disk app-shell cache (sw.js): repeat loads serve versioned scripts /
     // WASM from Cache Storage instead of revalidating against the CDN on

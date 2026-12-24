@@ -29,7 +29,7 @@
       if (c === "R") {
         return `<span class="lg-pill px-2.5 py-0.5 text-[10px] font-mono font-bold bg-orange-400/20 text-orange-200 border-orange-300/40">RIGHT ONLY (R)</span>`;
       }
-      return `<span class="lg-pill px-2.5 py-0.5 text-[10px] font-mono font-bold bg-emerald-400/18 text-emerald-200 border-emerald-300/35">STEREO (L+R)</span>`;
+      return `<span class="lg-pill px-2.5 py-0.5 text-[10px] font-mono font-bold bg-emerald-400/[0.18] text-emerald-200 border-emerald-300/35">STEREO (L+R)</span>`;
     }
 
     function renderPeqWorkbench() {

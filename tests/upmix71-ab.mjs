@@ -126,7 +126,6 @@ TRUE71[2 * 8 + 2] = 1; TRUE71[2 * 8 + 3] = 1;
 const COEFFS_B_LFE = COEFFS_B.map((c) => [...c]); COEFFS_B_LFE[3] = [0.5, 0.5];
 
 const PAIRS = [
-  ["128", "tests/upmix71-baseline/upmix71.wasm", "vendor/upmix71/upmix71.wasm"],
   ["128simd", "tests/upmix71-baseline/upmix71.wasm", "vendor/upmix71/upmix71-128simd.wasm"],
   ["512", "tests/upmix71-baseline/upmix71-512.wasm", "vendor/upmix71/upmix71-512.wasm"],
 ];

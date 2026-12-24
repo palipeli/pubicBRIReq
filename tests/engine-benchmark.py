@@ -53,7 +53,9 @@ async (reps) => {
       const ctx = new OfflineAudioContext(2, len, fs);
       const srcBuf = mkBuf(ctx);
       const t0 = performance.now();
-      const branch = await tryBuildWorkletBranch(ctx, override ? structuredClone(override) : null);
+      let branch;
+      try { branch = await tryBuildWorkletBranch(ctx, override ? structuredClone(override) : null); }
+      catch (e) { return { error: String(e.message || e), engine: audioEngine.engineInfo }; }
       const t1 = performance.now();
       if (!branch) return { error: "worklet branch unavailable", engine: audioEngine.engineInfo };
       engine = audioEngine.engineInfo;

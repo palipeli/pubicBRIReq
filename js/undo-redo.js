@@ -83,9 +83,21 @@
       for (const k of UNDO_BRIR_SCALAR_KEYS) b[k] = state[k];
       return undoHashKey(JSON.stringify(j), JSON.stringify(b));
     }
+    // Version-counter fast path for the idle poll: every input/change event
+    // and every recalculateAll bumps the counter (js/calculation-engine.js),
+    // so unchanged ticks skip the JSON.stringify hash entirely. A 5 s
+    // safety tick still runs the full hash, catching any mutation path
+    // that neither fires an event nor recalcs.
+    let undoStateVersion = 0;
+    let undoSeenVersion = -1;
+    window.__undoBump = () => { undoStateVersion++; };
+    document.addEventListener("input", () => { undoStateVersion++; }, true);
+    document.addEventListener("change", () => { undoStateVersion++; }, true);
+
     function setUndoLastSnap(snap) {
       undoLastSnap = snap;
       undoLastSnapHash = snap ? undoSnapshotHash(snap) : null;
+      undoSeenVersion = undoStateVersion;
     }
 
     function undoDiffLabel(prev, cur) {
@@ -125,11 +137,13 @@
     function pollUndoState() {
       if (undoApplying || undoSuppressPoll || !undoLastSnap) return;
       if (document.hidden) return; // no editing happens in a hidden tab
-      // Off the Analyze tab the graph/settings are not being edited by hand
-      // (live param patches still land), so poll at ~1.8 s instead of 300 ms to
-      // cut the constant snapshot/hash + settings-build churn.
-      const activeTab = window.__uiActiveTab;
-      if (activeTab && activeTab !== "analyze" && (++undoPollTick % 6) !== 0) return;
+      // 1 s tick: skip entirely while the version counter is unchanged
+      // (the common idle case — no stringify, no settings build). Every
+      // 5th tick runs the full hash as a safety net for mutation paths
+      // that bypass both input events and recalculateAll.
+      undoPollTick++;
+      if (undoStateVersion === undoSeenVersion && (undoPollTick % 5) !== 0) return;
+      undoSeenVersion = undoStateVersion;
       saveSettingsNow();
       let liveHash;
       try { liveHash = undoLiveHash(); } catch (_) { return; }
@@ -746,7 +760,7 @@
 
     setUndoLastSnap(snapshotUndoState());
     syncUndoButtons();
-    setInterval(pollUndoState, 300);
+    setInterval(pollUndoState, 1000);
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "hidden") { saveSettingsNow(); schedulePersistHistory(); }
     });

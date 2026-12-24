@@ -188,7 +188,9 @@ function ashInitWasm(precompiledMod) {
           // Fallback path when the shared compiled module has not arrived
           // yet: same disk-backed Cache Storage cache the main thread uses
           // (js/ash-worker-pool.js), so this copy is local after the first visit too.
-          const file = ashDetectSimd() ? "ash-core-simd.wasm" : "ash-core.wasm";
+          // SIMD-only build (scalar variants dropped).
+          if (!ashDetectSimd()) throw new Error("ash-core requires WebAssembly SIMD (simd128)");
+          const file = "ash-core-simd.wasm";
           const url = new URL(`../vendor/ash-core/${file}${_ashWorkerSfx}`, self.location.href).href;
           let bytes = null;
           try {

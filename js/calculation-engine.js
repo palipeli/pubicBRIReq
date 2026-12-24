@@ -13,46 +13,10 @@
       if (!octaves || octaves <= 1e-5) {
         return new Float64Array(dbArr);
       }
-      const stepOct = Math.log2(freqGrid[1] / freqGrid[0]);
-      const sigmaBins = (octaves / (2.0 * Math.sqrt(2.0 * Math.LN2))) / stepOct;
-      if (sigmaBins < 0.25) {
-        return new Float64Array(dbArr);
-      }
-
-      const radius = Math.min(GRID_SIZE - 1, Math.ceil(sigmaBins * 3.2));
-      const kernel = new Float64Array(2 * radius + 1);
-      let kSum = 0;
-      for (let k = -radius; k <= radius; k++) {
-        const w = Math.exp(-0.5 * (k / sigmaBins) ** 2);
-        kernel[k + radius] = w;
-        kSum += w;
-      }
-      for (let k = 0; k < kernel.length; k++) kernel[k] /= kSum;
-
-      const src = new Float64Array(GRID_SIZE);
-      if (domain === "power") {
-        for (let i = 0; i < GRID_SIZE; i++) {
-          src[i] = Math.pow(10.0, dbArr[i] / 10.0);
-        }
-      } else {
-        src.set(dbArr);
-      }
-
-      const out = new Float64Array(GRID_SIZE);
-      for (let i = 0; i < GRID_SIZE; i++) {
-        let acc = 0.0;
-        let wAcc = 0.0;
-        const kMin = Math.max(-radius, -i);
-        const kMax = Math.min(radius, GRID_SIZE - 1 - i);
-        for (let k = kMin; k <= kMax; k++) {
-          const w = kernel[k + radius];
-          acc += src[i + k] * w;
-          wAcc += w;
-        }
-        const val = acc / Math.max(1e-30, wAcc);
-        out[i] = domain === "power" ? 10.0 * Math.log10(Math.max(1e-30, val)) : val;
-      }
-      return out;
+      // ash-core is mandatory (SIMD-only): the JS kernel is deleted.
+      // Pre-boot recalcs (before the load-handler gate retains the
+      // instance) get an unsmoothed copy; the gated recalc re-smooths.
+      return new Float64Array(dbArr);
     }
 
     const INV_LN10 = 1.0 / Math.LN10;
@@ -109,6 +73,11 @@
     }
 
     function recalculateAll(opts = null) {
+      // Idle-cost hooks (guarded; both are defined by later scripts): bump
+      // the undo version counter so the 1 s undo poll can skip stringifying
+      // unchanged state, and throttled-sync the header source chips.
+      try { if (typeof window.__undoBump === "function") window.__undoBump(); } catch (_) {}
+      try { if (typeof window.__syncSlotChips === "function") window.__syncSlotChips(); } catch (_) {}
       const fs = state.sampleRate || 48000;
 
       // 1. Evaluate & Cache Compensated headphone base curves + base smoothing
@@ -646,7 +615,7 @@
         symBadge.className = "lg-pill inline-flex items-center gap-1.5 px-3 py-1 font-mono text-[11px] text-slate-200";
       } else if (maxDiff < 0.05) {
         symBadge.textContent = "Matched Stereo EQ (L+R Linked)";
-        symBadge.className = "lg-pill inline-flex items-center gap-1.5 px-3 py-1 font-mono text-[11px] bg-emerald-400/18 border-emerald-300/40 text-emerald-100";
+        symBadge.className = "lg-pill inline-flex items-center gap-1.5 px-3 py-1 font-mono text-[11px] bg-emerald-400/[0.18] border-emerald-300/40 text-emerald-100";
       } else {
         symBadge.textContent = `Asymmetric L/R EQ Active (Δmax ${maxDiff.toFixed(2)} dB)`;
         symBadge.className = "lg-pill inline-flex items-center gap-1.5 px-3 py-1 font-mono text-[11px] bg-amber-400/20 border-amber-300/45 text-amber-100";

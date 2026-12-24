@@ -730,6 +730,10 @@ async () => {
   window.__upmix71.setTestHrirs(floats);
   // Realtime-audio probe: deterministic sine into the DSP bus, RMS sampled at
   // the post-output analyser (catches wiring severances the flag checks miss).
+  // Meter analysers are tap-gated while paused (round 4), so playback must
+  // be running for the tap to be connected.
+  if (audioEngine.trackLoaded && audioEl.paused) toggleAudioPlayPause();
+  await new Promise(r => setTimeout(r, 600));
   const probeRms = async (label) => {
     const ctx = audioEngine.ctx;
     await ctx.resume();

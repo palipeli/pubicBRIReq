@@ -1,9 +1,8 @@
 #!/bin/sh
 # Build the upmix71 WASM cores (ABI 5, rustfft/realfft) into vendor/upmix71/.
 # Requires rustup with the wasm32-unknown-unknown target (see rust-toolchain.toml).
-# Variants (selected by js/28: latency variant x SIMD support, briq-style probe):
-#   upmix71.wasm        PART=128 scalar   (low latency, no-SIMD fallback)
-#   upmix71-128simd.wasm PART=128 +simd128 (low latency, SIMD hosts)
+# Variants (selected by js/upmix71.js: partition variant; both need simd128):
+#   upmix71-128simd.wasm PART=128 +simd128 (low latency)
 #   upmix71-512.wasm    PART=512 +simd128 (efficient: fewer partitions/MACs,
 #                       +512-sample block latency drained via the core queue)
 set -eu
@@ -23,10 +22,7 @@ opt_wasm() {
 }
 
 STACK="-C link-arg=-zstack-size=262144"
-RUSTFLAGS="$STACK" cargo build --release --target wasm32-unknown-unknown
-cp target/wasm32-unknown-unknown/release/upmix71_core.wasm "$OUT/upmix71.wasm"
-opt_wasm "$OUT/upmix71.wasm" "--enable-nontrapping-float-to-int --enable-bulk-memory --enable-sign-ext"
-
+rm -f "$OUT/upmix71.wasm"
 RUSTFLAGS="-C target-feature=+simd128 $STACK" \
   cargo build --release --target wasm32-unknown-unknown --features wasm_simd
 cp target/wasm32-unknown-unknown/release/upmix71_core.wasm "$OUT/upmix71-128simd.wasm"
@@ -41,10 +37,10 @@ rm -f "$OUT/upmix71-simd.wasm"
 {
   echo "upmix71 WASM cores (experimental virtual-7.1 upmix + binaural fold, ABI 5)"
   echo "source: native/upmix71/ (Rust, rustfft/realfft, wasm32-unknown-unknown)"
-  echo "variants: upmix71.wasm (PART=128 scalar), upmix71-128simd.wasm (PART=128 +simd128), upmix71-512.wasm (PART=512 +simd128)"
+  echo "variants: upmix71-128simd.wasm (PART=128 +simd128), upmix71-512.wasm (PART=512 +simd128)"
   echo "rustc: $(rustc --version)"
   echo "built: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
 } > "$OUT/VERSION.txt"
-( cd "$OUT" && shasum -a 256 upmix71.wasm upmix71-128simd.wasm upmix71-512.wasm > SHA256SUMS.txt )
-echo "built: $OUT/upmix71.wasm + $OUT/upmix71-128simd.wasm + $OUT/upmix71-512.wasm"
+( cd "$OUT" && shasum -a 256 upmix71-128simd.wasm upmix71-512.wasm > SHA256SUMS.txt )
+echo "built: $OUT/upmix71-128simd.wasm + $OUT/upmix71-512.wasm"
 ls -l "$OUT"

@@ -104,7 +104,7 @@ function cfgFor(mode, method, profile, lfeMuted, gainsDb, delays) {
   };
 }
 
-const variants = ["upmix71.wasm", "upmix71-128simd.wasm", "upmix71-512.wasm"];
+const variants = ["upmix71-128simd.wasm", "upmix71-512.wasm"];
 const gainSets = [
   [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
   [2.5, -3, 1.5, 6, -1, 0.5, -2, 4, 0, 0, 0, 0, 0, 1, 1, 0],

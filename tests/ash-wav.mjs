@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const scalar = process.argv.includes("--scalar");
-const bytes = readFileSync(join(ROOT, "vendor/ash-core", scalar ? "ash-core.wasm" : "ash-core-simd.wasm"));
+const bytes = readFileSync(join(ROOT, "vendor/ash-core", "ash-core-simd.wasm")); // SIMD-only (--scalar accepted, ignored)
 const { instance } = await WebAssembly.instantiate(bytes, {});
 const ex = instance.exports;
 if (typeof ex.wav_info !== "function") { console.log("FAIL wav exports missing"); process.exit(1); }

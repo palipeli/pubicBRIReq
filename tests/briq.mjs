@@ -52,7 +52,7 @@ function inputSignal(signal, ch, len) {
 
 async function main() {
   const golden = JSON.parse(fs.readFileSync(GOLDEN, "utf8"));
-  const wasmPath = path.join(ROOT, "vendor", "briq", scalar ? "briq.wasm" : "briq-simd.wasm");
+  const wasmPath = path.join(ROOT, "vendor", "briq", "briq-simd.wasm"); // SIMD-only (--scalar accepted, ignored)
   const bytes = fs.readFileSync(wasmPath);
   const { instance } = await WebAssembly.instantiate(bytes, {});
   const ex = instance.exports;

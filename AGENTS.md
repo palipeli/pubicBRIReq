@@ -28,9 +28,15 @@ respectfully if a request rests on a wrong premise.
 - **Cache-busting:** script tags carry `?v=YYYYMMDD-N`. Bump the version on
   all script tags whenever you change JS behaviour, otherwise browsers may run
   a stale mix (this has bitten us: dead buttons, missing graph band).
-- Tailwind comes from the CDN Play runtime: utility classes are generated
-  from the DOM at runtime, including classes added later by JS. Still prefer
-  classes already present in the initial HTML for critical styling.
+- Tailwind is a **static build** (`css/tailwind.css`, built by
+  `css/build.sh` from `css/input.css` + `tailwind.config.js`, which scans
+  `index.html` and `js/*.js` text). There is no runtime generation: a class
+  constructed at runtime that never appears literally in a scanned file
+  gets no CSS. Re-run `css/build.sh` after changing class strings, and run
+  `tests/tailwind-coverage.py` (exercises the main flows and fails on any
+  DOM class token that is neither generated nor inline-custom). The WASM
+  cores ship **SIMD128-only** variants (scalar binaries dropped
+  2026-12-24); loaders hard-require the simd128 probe.
 
 ## Where to change what
 
@@ -82,21 +88,28 @@ respectfully if a request rests on a wrong premise.
    via `analyzeBrirSpectraAndTelemetry`, and as bootstrap for the
    synchronous analyzer octave smoothing in `js/calculation-engine.js` until the async
    main-thread ash-core instance is ready.)
-2. **Playback semantics (dual engine):** IR preparation
+2. **Playback semantics (briq mandatory, owner decision 2026-12-24):** IR preparation
    (`prepareBrirEffeTune`, `js/brir-fft-and-parsers.js`) mirrors upstream `prepareIr`
    (leading-silence slice, energy normalization, preset `dw/de/dl/pd/dc/co/dt/tr`).
    Realtime playback/live runs the briq Rust/WASM core (`js/briq-worklet.js`, built from
    `native/briq/` into `vendor/briq/`) via `pipelineToBriqChain` + the f32 IR
-   channels from that same preparation; ANY load/conversion failure falls
-   back to the WebAudio mirror branch (`js/audio-engine.js` `buildDspBranch`, RBJ PEQs with
-   shelf-Q clamp 2.0, balance law), which also remains the engine for analyzer
-   math (`js/calculation-engine.js`). MUSHRA renders/audition use the worklet path first
-   (`renderBriqOffline`, js/briq-worklet.js) with mirror fallback. Param-only preset
+   channels from that same preparation; the WebAudio mirror branch
+   (`buildDspBranch`/`prepareBrirConvolverBuffers`) was deleted — load/conversion
+   failures throw, rebuilds keep the previous branch playing and surface
+   `engineInfo.kind === "error"` (no silent fallback, no audio cut). The JS
+   analyzer math in `js/calculation-engine.js` is unaffected (graph math, not
+   audio nodes) and remains the analyzer engine until/unless ported behind
+   its oracle. The Equalizer APO overlay is compiled into the briq chain
+   (end position) except in upmix71 surround mode, where the upmix71
+   post-correction WebAudio chain owns it (that chain and the upmix71 JS
+   mirror remain; `window.__forceWebAudioEngine` now selects only the
+   upmix71 JS mirror). MUSHRA renders/audition use `renderBriqOffline`
+   (js/briq-worklet.js) exclusively. Param-only preset
    edits patch the live node via `setParam` (no recreation); structural/IR/
    latency changes rebuild. The Live tab Details shows the
-   active engine + latency (`liveDetailEngine`); `window.__forceWebAudioEngine`
-   forces the mirror. `tests/worklet-equivalence.py` gates worklet-vs-mirror
-   residual (≤ −80 dB rel); `tests/equivalence.py` gates the mirror itself.
+   active engine + latency (`liveDetailEngine`).
+   `tests/equivalence.py` gates briq offline vs the frozen mirror baseline
+   (≤ −100 dB rel RMS; do not `--save-baseline`).
    `tests/briq.mjs` gates the briq core against the frozen reference-engine
    goldens (`tests/effetune-golden.json`, captured by `tests/effetune-probe.py`
    before the vendor engine was removed); `tests/engine-benchmark.py` measures
@@ -124,8 +137,8 @@ python3 -m http.server 8123                                     # serve repo roo
 ```
 
 Then exercise the change in a real browser engine (headless Chromium via
-Playwright has been used throughout: serve on 8123, allow
-`cdn.tailwindcss.com`, abort other external requests unless testing the ASH
+Playwright has been used throughout: serve on 8123, abort
+other external requests unless testing the ASH
 fetch paths, assert zero `pageerror`s, and screenshot-verify visual changes).
 Notes from experience:
 
@@ -147,9 +160,10 @@ lands on listening impressions alone.
 
 - **Harnesses live in `tests/`** (not session temp dirs):
   `tests/equivalence.py` renders the factory preset + reference BRIR
-  offline and diffs against `tests/equivalence-baseline.json`
-  (`--save-baseline` refreezes; default compare must pass `--max-diff 0`
-  for bit-identical changes). `tests/live-regression.py` is the consolidated
+  offline through briq and diffs against the frozen mirror baseline in
+  `tests/equivalence-baseline.json` (gate ≤ −100 dB rel RMS; never
+  `--save-baseline` — that would refreeze from briq itself).
+  `tests/live-regression.py` is the consolidated
   live/tab/library/autostart/replug/suspend suite. `tests/perf-audit.js`
   is a paste-in-console inventory snippet (nodes by type, IR tail stats,
   heap, ctx latency).

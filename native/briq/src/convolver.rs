@@ -13,6 +13,7 @@
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
 use rustfft::num_complex::Complex;
 use std::sync::Arc;
+use wide::f32x4;
 
 pub const DIRECT_HEAD: usize = 128;
 pub const MAX_BLOCK: usize = 4096;
@@ -444,40 +445,38 @@ impl Convolver {
     }
 }
 
-/// 128-tap dot product; SIMD on wasm32 with simd128.
+/// 128-tap dot product using the `wide` SIMD crate (maps to wasm simd128).
+/// Four independent accumulators shorten the dependency chain; the result is
+/// summed lane- and accumulator-wise (float summation order only, well inside
+/// the -80 dB golden gate).
 #[inline]
 fn fir_dot(taps: &[f32], hist: &[f32]) -> f32 {
     debug_assert_eq!(taps.len(), DIRECT_HEAD);
     debug_assert_eq!(hist.len(), DIRECT_HEAD);
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    unsafe {
-        use core::arch::wasm32::*;
-        let tp = taps.as_ptr();
-        let hp = hist.as_ptr();
-        let mut acc = f32x4_splat(0.0);
-        let mut i = 0usize;
-        while i < DIRECT_HEAD {
-            acc = f32x4_add(
-                acc,
-                f32x4_mul(
-                    v128_load(tp.add(i) as *const v128),
-                    v128_load(hp.add(i) as *const v128),
-                ),
-            );
-            i += 4;
-        }
-        let lo = f32x4_add(acc, i32x4_shuffle::<2, 3, 0, 1>(acc, acc));
-        let total = f32x4_add(lo, i32x4_shuffle::<1, 0, 3, 2>(lo, lo));
-        return f32x4_extract_lane::<0>(total);
+    let tp = taps.as_ptr();
+    let hp = hist.as_ptr();
+    let mut a0 = f32x4::ZERO;
+    let mut a1 = f32x4::ZERO;
+    let mut a2 = f32x4::ZERO;
+    let mut a3 = f32x4::ZERO;
+    let mut i = 0usize;
+    while i < DIRECT_HEAD {
+        // DIRECT_HEAD is a multiple of 16 and both slices have that length.
+        let t0 = f32x4::from_array(unsafe { *(tp.add(i) as *const [f32; 4]) });
+        let h0 = f32x4::from_array(unsafe { *(hp.add(i) as *const [f32; 4]) });
+        let t1 = f32x4::from_array(unsafe { *(tp.add(i + 4) as *const [f32; 4]) });
+        let h1 = f32x4::from_array(unsafe { *(hp.add(i + 4) as *const [f32; 4]) });
+        let t2 = f32x4::from_array(unsafe { *(tp.add(i + 8) as *const [f32; 4]) });
+        let h2 = f32x4::from_array(unsafe { *(hp.add(i + 8) as *const [f32; 4]) });
+        let t3 = f32x4::from_array(unsafe { *(tp.add(i + 12) as *const [f32; 4]) });
+        let h3 = f32x4::from_array(unsafe { *(hp.add(i + 12) as *const [f32; 4]) });
+        a0 += t0 * h0;
+        a1 += t1 * h1;
+        a2 += t2 * h2;
+        a3 += t3 * h3;
+        i += 16;
     }
-    #[allow(unreachable_code)]
-    {
-        let mut acc = 0.0f32;
-        for k in 0..DIRECT_HEAD {
-            acc += taps[k] * hist[k];
-        }
-        acc
-    }
+    ((a0 + a1) + (a2 + a3)).reduce_add()
 }
 
 /// Stage ladder: (block, offset, partitions).

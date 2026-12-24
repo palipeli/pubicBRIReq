@@ -3,15 +3,19 @@
      * 27. BRIQ WASM ENGINE (native/briq, vendored under vendor/briq/)
      * ============================================================================
      * Realtime playback/live path runs the briq Rust/WASM DSP core inside a
-     * single AudioWorklet node instead of the WebAudio node graph (js/audio-engine.js
-     * buildDspBranch). The preset pipeline is first converted to a semantic
+     * single AudioWorklet node. The preset pipeline is first converted to a semantic
      * Chain v1 document (pipelineToBriqChain), then compiled to the flat briq
      * program by js/briq-program.js; the prepared BRIR is uploaded as raw
      * f32 channels (no asset container).
-     * Hybrid by design: MUSHRA offline renders also use the briq worklet, and
-     * the analyzer mirror stays on buildDspBranch. ANY failure here (load,
-     * validation, unsupported stage) falls back to that branch for the rebuild.
-     * Set window.__forceWebAudioEngine = true to force the fallback path.
+     * briq is mandatory for the main DSP chain and MUSHRA renders
+     * (owner decision 2026-12-24): load/validation/unsupported-stage
+     * failures throw instead of falling back to a WebAudio mirror branch
+     * (deleted). Callers keep the previous branch on rebuild failure (no
+     * audio cut) and surface the error via engineInfo/summary. The
+     * Equalizer APO overlay is compiled into the chain (end position,
+     * mirror parity) except in upmix71 surround mode, where the upmix
+     * post-correction chain owns it. window.__forceWebAudioEngine now
+     * only selects the upmix71 JS mirror (js/upmix71.js).
      */
     const BRIQ_ABI_VERSION = 1;
     let briqModulePromise = null;
@@ -47,14 +51,16 @@
       if (briqModuleError) return Promise.reject(briqModuleError);
       if (!briqModulePromise) {
         briqModulePromise = (async () => {
+          // SIMD-only build (scalar variants dropped).
           const simd = detectWasmSimd();
-          const wasmUrl = new URL(simd ? "vendor/briq/briq-simd.wasm" : "vendor/briq/briq.wasm", document.baseURI).href;
+          if (!simd) throw new Error("briq requires WebAssembly SIMD (simd128) — please use a current browser");
+          const wasmUrl = new URL("vendor/briq/briq-simd.wasm", document.baseURI).href;
           const resp = await fetch(wasmUrl);
           if (!resp.ok) throw new Error(`briq wasm fetch failed: ${resp.status}`);
           return {
             wasmBytes: await resp.arrayBuffer(),
             simd,
-            processorUrl: new URL("js/briq-processor.js", document.baseURI).href
+            processorUrl: new URL("js/briq-processor.js?v=20261224-14", document.baseURI).href
           };
         })().catch((err) => {
           briqModuleError = err;
@@ -80,18 +86,64 @@
     const BRIQ_PEQ_TYPES = new Set(["peaking", "lowPass", "highPass", "lowShelf", "highShelf", "bandPass", "notch", "allPass"]);
     const BRIQ_SKIP_STAGES = new Set(["Level Meter", "Spectrum Analyzer"]);
 
+    // Equalizer APO overlay -> briq chain stages, mirroring the former
+    // WebAudio mirror position/semantics (end of chain): preamp Volume,
+    // then enabled filters grouped both/L/R in file order, chunked into
+    // 15-band PEQ stages. Gain types with ~0 gain are skipped (no-gain
+    // filter types never are), exactly as appendIirBiquad did.
+    const BRIQ_APO_TYPEMAP = {
+      pk: "peaking", ls: "lowShelf", hs: "highShelf", lp: "lowPass",
+      hp: "highPass", bp: "bandPass", no: "notch", nt: "notch", ap: "allPass"
+    };
+    const BRIQ_APO_NOGAIN = new Set(["lp", "hp", "bp", "no", "notch", "ap"]);
+    function appendApoOverlayToChain(chain, apo) {
+      if (!apo || !apo.enabled) return;
+      const pre = Number(apo.preampDb) || 0;
+      let seq = 0;
+      if (Math.abs(pre) > 1e-5) {
+        chain.push({ id: `apo${seq++}`, type: "Volume", channel: "all", parameters: { volume: pre } });
+      }
+      const active = (Array.isArray(apo.filters) ? apo.filters : []).filter((f) => f && f.enabled
+        && (BRIQ_APO_NOGAIN.has(String(f.type || "pk").toLowerCase()) || Math.abs(Number(f.gainDb) || 0) >= 1e-5));
+      const groups = [
+        ["all", active.filter((f) => f.channel !== "L" && f.channel !== "R")],
+        ["left", active.filter((f) => f.channel === "L")],
+        ["right", active.filter((f) => f.channel === "R")]
+      ];
+      for (const [channel, list] of groups) {
+        for (let off = 0; off < list.length; off += 15) {
+          const chunk = list.slice(off, off + 15);
+          const frequencies = [], gains = [], qValues = [], filterTypes = [], enabledBands = [];
+          for (let b = 0; b < 15; b++) {
+            const f = chunk[b];
+            frequencies.push(f ? Math.max(1, Number(f.f0) || 1000) : 1000);
+            gains.push(f ? Number(f.gainDb) || 0 : 0);
+            qValues.push(f ? Number(f.q) || 1 : 1);
+            filterTypes.push(f ? (BRIQ_APO_TYPEMAP[String(f.type || "pk").toLowerCase()] || "peaking") : "peaking");
+            enabledBands.push(!!f);
+          }
+          chain.push({
+            id: `apo${seq++}`, type: "FifteenBandPEQ", channel,
+            parameters: { frequencies, gains, qValues, filterTypes, enabledBands, masterGain: 0 }
+          });
+        }
+      }
+    }
+
     // Convert an app preset pipeline to a Chain v1 document. Returns null when
-    // an enabled, in-section stage has no briq equivalent (caller falls back
-    // to the WebAudio branch). Meter/analyzer stages are skipped: the
-    // WebAudio analyser taps after the node still feed those readouts.
-    function pipelineToBriqChain(preset, hasBrir) {
-      if (!preset || !Array.isArray(preset.pipeline)) return null;
+    // an enabled, in-section stage has no briq equivalent. A null/missing
+    // preset is the flat no-preset state: empty chain (implicit BRIR below
+    // still applies when a BRIR is loaded), matching the former mirror.
+    // Meter/analyzer stages are skipped: the WebAudio analyser taps after
+    // the node still feed those readouts.
+    function pipelineToBriqChain(preset, hasBrir, opts = null) {
+      const pipeline = (preset && Array.isArray(preset.pipeline)) ? preset.pipeline : [];
       const chain = [];
       let sectionOn = true;
       let hasIr = false;
       let hasAnyIrStage = false;
       const irParams = (typeof getEffeTuneIrStageParams === "function") ? getEffeTuneIrStageParams(preset) : null;
-      preset.pipeline.forEach((stage, idx) => {
+      pipeline.forEach((stage, idx) => {
         if (stage.name === "IR Reverb") hasAnyIrStage = true;
         if (stage.name === "Section") { sectionOn = stage.enabled !== false; return; }
         if (!stage.enabled || !sectionOn || BRIQ_SKIP_STAGES.has(stage.name)) return;
@@ -101,7 +153,7 @@
         if (stage.name === "Volume") {
           chain.push({ id, type: "Volume", channel: ch, parameters: { volume: Number(p.vl) || 0 } });
         } else if (stage.name === "IR Reverb") {
-          if (!hasBrir) return; // transparent without a BRIR, like buildDspBranch
+          if (!hasBrir) return; // transparent without a BRIR
           const cmRaw = String(irParams?.cm || p.cm || "auto");
           const channelMode = ["automatic", "mono", "independent", "trueStereo", "matrix"].includes(cmRaw)
             ? cmRaw : "automatic";
@@ -149,7 +201,7 @@
         }
       });
       if (chain.some((e) => e.type === "__unsupported__")) return null;
-      // Match js/audio-engine.js buildDspBranch: when a BRIR is loaded and the preset has
+      // When a BRIR is loaded and the preset has
       // no IR Reverb stage at all (e.g. fresh load + ASH BRIR + EQ draw / Auto EQ),
       // append an implicit true-stereo IRReverb stage at the end. An explicit
       // disabled IR Reverb stage keeps the BRIR bypassed.
@@ -177,12 +229,16 @@
         });
         hasIr = true;
       }
+      // Equalizer APO overlay at the end (former mirror position), unless
+      // upmix71 surround mode owns it in the post-correction chain.
+      if (!(opts && opts.skipApo) && typeof state !== "undefined" && state.apoOverlay) {
+        appendApoOverlayToChain(chain, state.apoOverlay);
+      }
       return { doc: { version: 1, chain }, hasIr };
     }
 
-    // Prepared BRIR channels for briq: same preparation as the convolver
-    // buffers (js/audio-engine.js prepareBrirConvolverBuffers incl. auditory window +
-    // effective length trim), resampled to ctx rate. Returns
+    // Prepared BRIR channels for briq: upstream prepareIr + auditory window
+    // + effective length trim, resampled to ctx rate. Returns
     // { channels: [LL, LR, RL, RR], frames } or null.
     async function buildBriqIr(ctxRate, source = null) {
       const rawChs = source?.channels || state.brirRawChannels;
@@ -198,6 +254,9 @@
       if (hit) return hit;
       const idxLR = state.channelOrder === "LL_LR_RL_RR" ? 1 : 2;
       const idxRL = state.channelOrder === "LL_LR_RL_RR" ? 2 : 1;
+      // Ensure the main ash-core instance is live first (boot race guard;
+      // prepareBrirEffeTune is synchronous and mandatory-WASM).
+      if (typeof initAshMainCore === "function") await initAshMainCore();
       const prepared = prepareBrirEffeTune(
         [rawChs[0], rawChs[idxLR], rawChs[idxRL], rawChs[3]],
         srcFs, irParams || {}
@@ -328,7 +387,11 @@
         const names = new Set([...Object.keys(a.parameters || {}), ...Object.keys(b.parameters || {})]);
         for (const name of names) {
           const va = a.parameters?.[name], vb = b.parameters?.[name];
-          if (JSON.stringify(va) === JSON.stringify(vb)) continue;
+          if (va === vb) continue;
+          // Numeric/array equality (params are scalars orflat arrays);
+          // the former JSON.stringify compare ran per param per rebuild.
+          if (Array.isArray(va) && Array.isArray(vb) && va.length === vb.length
+            && va.every((v, j) => v === vb[j])) continue;
           if (rebuildSet && rebuildSet.has(name)) return null;
           patch.push({ id: b.id, name, value: vb });
         }
@@ -470,30 +533,23 @@
       return true;
     }
 
-    // Returns a branch-shaped object for rebuildAudioDspChain, or null to fall
-    // back to buildDspBranch. Never throws.
+    // Returns a branch-shaped object for rebuildAudioDspChain. briq is
+    // mandatory: any failure throws an Error with a user-facing reason
+    // (callers keep the previous branch and surface engineInfo error).
     async function tryBuildWorkletBranch(ctx, presetOverride = null, source = null, opts = null) {
-      const fallback = (reason) => {
-        setEngineInfo({ kind: "webaudio", version: "briq 1.0.0", reason: String(reason).slice(0, 90) });
-        return null;
-      };
-      if (window.__forceWebAudioEngine) return fallback("forced WebAudio");
+      const fail = (reason) => { throw new Error(`briq: ${String(reason).slice(0, 120)}`); };
       if (!window.AudioWorkletNode || !window.AudioContext || !window.isSecureContext) {
-        return fallback("worklet/secure-context unavailable");
-      }
-      if (state.apoOverlay && state.apoOverlay.enabled
-        && Array.isArray(state.apoOverlay.filters) && state.apoOverlay.filters.some((f) => f.enabled)) {
-        return fallback("APO overlay not in WASM engine");
+        fail("AudioWorklet/secure context unavailable");
       }
       const preset = presetOverride || state.preset;
       const hasBrir = !(opts && opts.bypassBrir) && !!(source?.channels || state.brirLoaded);
-      const converted = pipelineToBriqChain(preset, hasBrir);
-      if (!converted) return fallback("unsupported preset stage");
+      const converted = pipelineToBriqChain(preset, hasBrir, { skipApo: !!(opts && opts.skipApo) });
+      if (!converted) fail("unsupported preset stage");
       let mod;
       try {
         mod = await loadBriqModule();
       } catch (err) {
-        return fallback(err?.message || "module load failed");
+        fail(err?.message || "module load failed");
       }
       try {
         const irInfo = converted.hasIr ? await buildBriqIr(ctx.sampleRate, source) : null;
@@ -507,7 +563,7 @@
         postGain.gain.value = 0.0;
         // MUSHRA LUFS match gain (opts.matchGainDb): separate node before
         // postGain so the caller's 0->1 fade ramp on branch.output (the
-        // postGain) does not clobber it. Mirror-branch parity.
+        // postGain) does not clobber it.
         let matchGain = null;
         const matchDb = opts && isFinite(opts.matchGainDb) ? Number(opts.matchGainDb) : 0.0;
         if (Math.abs(matchDb) > 1e-4) {
@@ -547,7 +603,8 @@
           }
         };
       } catch (err) {
-        return fallback(err?.message || "worklet create failed");
+        if (err && err.message && err.message.startsWith("briq:")) throw err;
+        fail(err?.message || "worklet create failed");
       }
     }
 
@@ -562,20 +619,17 @@
     // Offline render for MUSHRA stimulus generation (js/mushra-loudness-and-generation.js): same converted
     // chain + IR, rendered in an OfflineAudioContext with headroom for the
     // node's latency, then latency-aligned back to source timing.
-    // Returns an AudioBuffer, or null to fall back to the WebAudio branch.
+    // briq is mandatory: failures throw (no mirror fallback).
     async function renderBriqOffline(decodedBuffer, presetObj = null, brirOverride = null) {
-      if (window.__forceWebAudioEngine) return null;
-      if (!window.AudioWorkletNode || !window.isSecureContext) return null;
-      if (state.apoOverlay && state.apoOverlay.enabled
-        && Array.isArray(state.apoOverlay.filters) && state.apoOverlay.filters.some((f) => f.enabled)) {
-        return null;
+      if (!window.AudioWorkletNode || !window.isSecureContext) {
+        throw new Error("briq: AudioWorklet/secure context unavailable");
       }
       const fs = decodedBuffer.sampleRate;
       const len = decodedBuffer.length;
       const preset = presetObj || state.preset;
       const hasBrir = !!(brirOverride?.channels || state.brirLoaded);
       const converted = pipelineToBriqChain(preset, hasBrir);
-      if (!converted) return null;
+      if (!converted) throw new Error("briq: unsupported preset stage");
       const source = brirOverride?.channels
         ? {
             channels: brirOverride.channels,
@@ -613,7 +667,8 @@
           out.getChannelData(c).set(rendered.getChannelData(c).subarray(lat, lat + len));
         }
         return out;
-      } catch (_) {
-        return null;
+      } catch (err) {
+        if (err && err.message && err.message.startsWith("briq:")) throw err;
+        throw new Error(`briq: offline render failed (${err?.message || err})`);
       }
     }

@@ -11,7 +11,7 @@
      * gain_adjust 0.6237: front 0.62, side 0.44, rear 0.31, center 0.44;
      * sides/rears are pure difference signals; SUB row silent).
      * ============================================================================ */
-    const UPMIX71_ASSET_V = "20261223-1";
+    const UPMIX71_ASSET_V = "20261224-14";
     const UPMIX71_SPEAKERS = ["FL", "FR", "C", "LFE", "SL", "SR", "RL", "RR"];
     const UPMIX71_DEFAULTS = {
       FL:  { gainDb: 0.0, muted: false, azimuthDeg: -30, elevationDeg: 0 },
@@ -343,34 +343,12 @@
           }
         } catch (_) {}
       }
-      const nFft = Math.max(65536, nextPowerOf2(2 * taps));
-      const half = (nFft >> 1) + 1;
-      let peakDb = -120;
-      for (let ear = 0; ear < 2; ear++) {
-        const re = new Float64Array(nFft), im = new Float64Array(nFft);
-        for (let s = 0; s < 8; s++) {
-          const w = upmix71SpeakerGainLin(cfg, s, layout);
-          if (!w) continue;
-          const src = ir.floats.subarray((s * 2 + ear) * taps, (s * 2 + ear + 1) * taps);
-          for (let i = 0; i < taps; i++) re[i] += src[i] * w;
-        }
-        computeRadix2FFT(re, im);
-        const binHz = rate / nFft;
-        const loBin = Math.max(0, Math.floor(range[0] / binHz));
-        const hiBin = Math.min(half - 1, Math.floor(range[1] / binHz));
-        let mx = 0;
-        for (let b = 0; b < half; b++) {
-          // level_spectrum_ends: outside-band bins take the edge values.
-          const bb = b < loBin ? loBin : b >= hiBin ? Math.max(loBin, hiBin - 1) : b;
-          const mag = Math.hypot(re[bb], im[bb]);
-          if (mag > mx) mx = mag;
-        }
-        if (mx > 0) peakDb = Math.max(peakDb, 20.0 * Math.log10(mx));
-      }
-      peakDb = typeof roundHalfEven === "function" ? roundHalfEven(peakDb * 10) / 10 : peakDb;
-      upmix71PeakCache = { key, db: peakDb };
-      return peakDb;
+      // WASM core is mandatory: warm it and let the caller use the
+      // conservative worst-case estimate until the instance is live.
+      try { ensureUpmix71Core(); } catch (_) {}
+      return null;
     }
+
 
     function computeUpmix71PeakDb(layout, freqMode) {
       try {
@@ -1296,11 +1274,10 @@
         if (!batch) break;
         spectra.push(...batch);
       }
-      for (; p < 16; p++) {
-        const re = new Float64Array(nFft), im = new Float64Array(nFft);
-        re.set(wins[p]);
-        computeRadix2FFT(re, im);
-        spectra.push(mapComplexFftToLogGrid(re, im, nFft, fs, freqGrid));
+      if (p < 16) {
+        // ash-core main instance not live: retry next recalc once warmed.
+        try { if (typeof initAshMainCore === "function") initAshMainCore(); } catch (_) {}
+        return null;
       }
       if (symKey.startsWith("symC")) {
         // Mirror the prep symmetrization spectrally: both center-ear spectra
@@ -1457,23 +1434,25 @@
       const badge = document.getElementById("sumSurroundBadge");
       const body = document.getElementById("sumSurroundBody");
       if (!badge || !body) return;
+      const setText = (el, t) => { if (el.textContent !== t) el.textContent = t; };
+      const setCls = (el, c) => { if (el.className !== c) el.className = c; };
       const cfg = state.upmix71;
       if (!cfg.enabled) {
-        badge.textContent = "OFF";
-        badge.className = "lg-pill px-2 py-0.5 text-[10px] bg-slate-500/25 text-slate-300";
-        body.textContent = "Enable Virtual Surround to sum its BRIR set into the graph (diffuse-field average, Ear Summation above).";
+        setText(badge, "OFF");
+        setCls(badge, "lg-pill px-2 py-0.5 text-[10px] bg-slate-500/25 text-slate-300");
+        setText(body, "Enable Virtual Surround to sum its BRIR set into the graph (diffuse-field average, Ear Summation above).");
         return;
       }
-      badge.textContent = "ON";
-      badge.className = "lg-pill px-2 py-0.5 text-[10px] bg-emerald-400/20 text-emerald-200 border-emerald-300/35";
+      setText(badge, "ON");
+      setCls(badge, "lg-pill px-2 py-0.5 text-[10px] bg-emerald-400/20 text-emerald-200 border-emerald-300/35");
       const backend = upmix71StageBackend() || "…";
       if (cfg.source === "brir" && typeof getUpmix71BrirSet === "function" && getUpmix71BrirSet()) {
         const m = cfg.brirSetMeta;
-        body.textContent = `Room set: ${m?.spaceId || "?"} × ${m?.listenerName || "?"} · ${m?.taps || getUpmix71BrirSet().taps} taps @${((m?.fs || getUpmix71BrirSet().fs) / 1000).toFixed(1)} kHz · ${backend}. Graph: diffuse-field average of all paths (${state.brirSumMode}; toggle “Surround DF”).`;
+        setText(body, `Room set: ${m?.spaceId || "?"} × ${m?.listenerName || "?"} · ${m?.taps || getUpmix71BrirSet().taps} taps @${((m?.fs || getUpmix71BrirSet().fs) / 1000).toFixed(1)} kHz · ${backend}. Graph: diffuse-field average of all paths (${state.brirSumMode}; toggle “Surround DF”).`);
       } else if (cfg.source === "brir") {
-        body.textContent = `No room BRIR set loaded — graph is pre-upmix stereo. Generate the set in the Virtual Surround card.`;
+        setText(body, `No room BRIR set loaded — graph is pre-upmix stereo. Generate the set in the Virtual Surround card.`);
       } else {
-        body.textContent = `Anechoic HRIR preview · ${backend}. Generate a room BRIR set for the diffuse-field graph.`;
+        setText(body, `Anechoic HRIR preview · ${backend}. Generate a room BRIR set for the diffuse-field graph.`);
       }
     }
 
@@ -1599,9 +1578,11 @@
       return upmix71SimdOkCache;
     }
     function upmix71FetchWasmBytes(variant = "128") {
+      // SIMD-only builds (scalar variant dropped): both partitions need simd128.
+      if (!upmix71WasmSimdOk()) throw new Error("upmix71 requires WebAssembly SIMD (simd128)");
       const file = variant === "512"
         ? "vendor/upmix71/upmix71-512.wasm"
-        : (upmix71WasmSimdOk() ? "vendor/upmix71/upmix71-128simd.wasm" : "vendor/upmix71/upmix71.wasm");
+        : "vendor/upmix71/upmix71-128simd.wasm";
       if (!upmix71WasmBytesPromises[file]) {
         const url = new URL(file, document.baseURI).href + `?v=${UPMIX71_ASSET_V}`;
         // Cache Storage when available (deployment revalidates every load);
@@ -2663,6 +2644,10 @@
       setInterval(async () => {
         if (!document.getElementById("upmix71Panel")) return;
         if (document.hidden) return; // status/retry/reconciler work is pointless off-screen
+        // Cold idle (nothing enabled, no listener/BRIR set/HRIR grid/stage):
+        // every branch below is a no-op, so skip the wake-up entirely.
+        if (!state.upmix71.enabled && !state.upmix71.brirSetMeta && !upmix71GridWanted
+          && !ashState.loadedListenerSofa && !upmix71TestHrirs && !upmix71Stage && !upmix71Wired) return;
         upmix71RefreshStatus();
         const cfg = state.upmix71;
         // Background-prep the HRIR grid once a listener is loaded and the
@@ -2700,9 +2685,16 @@
       upmix71InitPanel();
     }
 
-    // Warm the estimator core at boot (resolved once). Failures stay silent
-    // and leave the JS peak path in charge.
-    try { ensureUpmix71Core(); } catch (_) {}
+    // Estimator core warms on first panel intent (pointerdown/focusin on
+    // the panel), not at boot — idle heap stays free of the instance for
+    // users who never open Virtual Surround. Failures stay silent and
+    // leave the JS peak path in charge.
+    try {
+      const panel = document.getElementById("upmix71Panel");
+      const warm = () => { try { ensureUpmix71Core(); } catch (_) {} };
+      panel?.addEventListener("pointerdown", warm, { once: true, passive: true });
+      panel?.addEventListener("focusin", warm, { once: true });
+    } catch (_) {}
 
     // Test/debug hooks (window.__forceWebAudioEngine precedent).
     window.__upmix71 = {

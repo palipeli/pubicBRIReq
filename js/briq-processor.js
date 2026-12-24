@@ -99,7 +99,11 @@ class BriqProcessor extends AudioWorkletProcessor {
         for (let c = 0; c < 2; c++) {
           const base = (this.inPtr >> 2) + c * 128;
           const src = input[c];
-          if (src) mem.set(src.subarray(off, off + n), base);
+          // Full-quantum fast case (the common 128-frame render): copy the
+          // host array directly — no subarray view allocation per quantum
+          // on the realtime thread.
+          if (src && off === 0 && n === src.length) mem.set(src, base);
+          else if (src) mem.set(src.subarray(off, off + n), base);
           else mem.fill(0, base, base + n);
           if (n < 128) mem.fill(0, base + n, base + 128);
         }

@@ -63,7 +63,17 @@ def main():
             check("mushra: meter tap disconnected", page.evaluate("audioEngine.meterTapConnected === false"))
             page.evaluate("document.getElementById('uiTabBtn-analyze').click()")
             page.wait_for_timeout(900)
-            check("analyze: meter tap reconnected", page.evaluate("audioEngine.meterTapConnected === true"))
+            # Paused-gated taps (round 4): with nothing playing the meter
+            # loop sleeps, so the peak analysers stay disconnected on the
+            # Analyze tab; play re-syncs the tap before the first read.
+            check("analyze: meter tap disconnected while paused",
+                  page.evaluate("audioEngine.meterTapConnected === false"))
+            page.evaluate("toggleAudioPlayPause()")
+            wait_for(page, "audioEngine.meterTapConnected === true && !audioEl.paused")
+            check("analyze: meter tap reconnected on play",
+                  page.evaluate("audioEngine.meterTapConnected === true && !audioEl.paused"))
+            page.evaluate("toggleAudioPlayPause()")
+            page.wait_for_timeout(600)
             page.evaluate("document.getElementById('uiTabBtn-live').click()")
             page.wait_for_timeout(600)
 
@@ -432,13 +442,30 @@ def main():
             check("devicechange keeps single ctx + live attachment",
                   wait_for(page, "audioEngine.ctx === window.__onlyCtx && liveRoutingState.active && liveRoutingState.sourceNode?.context === audioEngine.ctx", 10))
 
-            # --- Forced WebAudio fallback (js/briq-worklet.js kill switch) and restore ---
-            page.evaluate("window.__forceWebAudioEngine = true; scheduleAudioDspUpdate()")
-            check("forced fallback to mirror branch",
-                  wait_for(page, "audioEngine.engineInfo?.kind === 'webaudio' && (audioEngine.activeBranch?.nodes?.length || 0) > 10 && !audioEngine.activeBranch?.workletNode", 8),
+            # --- briq mandatory (2026-12-24): unsupported stage surfaces an
+            # error and keeps the previous branch; no mirror fallback ---
+            page.evaluate("""async () => {
+              try {
+                await tryBuildWorkletBranch(audioEngine.ctx,
+                  { pipeline: [{ name: "BogusStageXYZ", enabled: true, parameters: {}, channel: "all" }] },
+                  null, { bypassBrir: true });
+                window.__briqFail = null;
+              } catch (e) { window.__briqFail = String(e.message || e); }
+            }""")
+            check("briq mandatory: unsupported stage throws",
+                  page.evaluate("!!window.__briqFail"), str(page.evaluate("window.__briqFail || ''")))
+            page.evaluate("""() => {
+              window.__presetBackup = structuredClone(state.preset);
+              // Head of pipeline: inside the initial on-section (a trailing
+              // stage could land after a disabled Section and be skipped).
+              state.preset.pipeline.unshift({ name: "BogusStageXYZ", enabled: true, parameters: {}, channel: "all" });
+              scheduleAudioDspUpdate();
+            }""")
+            check("briq mandatory: rebuild error keeps previous branch",
+                  wait_for(page, "audioEngine.engineInfo?.kind === 'error' && !!audioEngine.activeBranch?.workletNode", 8),
                   str(page.evaluate("audioEngine.engineInfo")))
-            page.evaluate("window.__forceWebAudioEngine = false; scheduleAudioDspUpdate()")
-            check("worklet engine restored after fallback",
+            page.evaluate("state.preset = window.__presetBackup; scheduleAudioDspUpdate()")
+            check("briq mandatory: worklet restored after removing bogus stage",
                   wait_for(page, "audioEngine.engineInfo?.kind === 'worklet' && !!audioEngine.activeBranch?.workletNode", 8),
                   str(page.evaluate("audioEngine.engineInfo")))
 

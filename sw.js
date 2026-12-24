@@ -18,7 +18,7 @@
  * Keep APP_ASSET_V in sync with the `?v=` cache-buster on the script tags
  * in index.html; bump both together on every JS/WASM change.
  */
-const APP_ASSET_V = "20261224-4";
+const APP_ASSET_V = "20261224-14";
 const APP_CACHE = `mybrir-app-${APP_ASSET_V}`;
 // "ash-core-v2" is owned by js/ash-worker-pool.js/js/ash-worker.js (fetch-controlled WASM cache) and
 // must survive service-worker updates.
@@ -42,9 +42,10 @@ const PRECACHE_PATHS = [
   "js/ash-worker-pool.js", "js/ui-tabs.js", "js/theme.js",
   "js/undo-redo.js", "js/preset-library.js", "js/intro-screen.js",
   "js/upmix71.js", "js/upmix71-synth.js", "js/ash-worker.js",
-  "vendor/ash-core/ash-core.wasm", "vendor/ash-core/ash-core-simd.wasm",
-  "vendor/briq/briq.wasm", "vendor/briq/briq-simd.wasm",
-  "vendor/app-core/app-core.wasm"
+  "vendor/ash-core/ash-core-simd.wasm",
+  "vendor/briq/briq-simd.wasm",
+  "vendor/app-core/app-core.wasm",
+  "css/tailwind.css"
 ];
 
 self.addEventListener("install", (event) => {
@@ -78,6 +79,7 @@ self.addEventListener("fetch", (event) => {
   if (path === "/sw.js" || path.endsWith("/sw.js")) return;
   const cacheable =
     path.startsWith("/js/") ||
+    path.startsWith("/css/") ||
     path.startsWith("/vendor/") ||
     path.startsWith("/fonts/") ||
     path.startsWith("/media/");

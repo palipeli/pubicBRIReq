@@ -9,50 +9,6 @@
       return p;
     }
 
-    function computeRadix2FFT(re, im) {
-      const n = re.length;
-      let j = 0;
-      for (let i = 0; i < n; i++) {
-        if (i < j) {
-          const tr = re[i]; re[i] = re[j]; re[j] = tr;
-          const ti = im[i]; im[i] = im[j]; im[j] = ti;
-        }
-        let m = n >> 1;
-        while (m >= 1 && j >= m) {
-          j -= m;
-          m >>= 1;
-        }
-        j += m;
-      }
-
-      for (let size = 2; size <= n; size <<= 1) {
-        const half = size >> 1;
-        const theta = (-2.0 * Math.PI) / size;
-        const wStepRe = Math.cos(theta);
-        const wStepIm = Math.sin(theta);
-
-        for (let start = 0; start < n; start += size) {
-          let wRe = 1.0;
-          let wIm = 0.0;
-          for (let k = 0; k < half; k++) {
-            const evenIdx = start + k;
-            const oddIdx = evenIdx + half;
-            const tRe = wRe * re[oddIdx] - wIm * im[oddIdx];
-            const tIm = wRe * im[oddIdx] + wIm * re[oddIdx];
-
-            re[oddIdx] = re[evenIdx] - tRe;
-            im[oddIdx] = im[evenIdx] - tIm;
-            re[evenIdx] += tRe;
-            im[evenIdx] += tIm;
-
-            const nextWRe = wRe * wStepRe - wIm * wStepIm;
-            wIm = wRe * wStepIm + wIm * wStepRe;
-            wRe = nextWRe;
-          }
-        }
-      }
-    }
-
     function applyAuditoryWindow(samples, fs, windowMode) {
       const len = samples.length;
       const out = new Float64Array(len);
@@ -102,46 +58,6 @@
      * Maps dense linear FFT spectrum onto the 1024-point log-frequency grid using
      * energy-conserving fractional-bin pooling so high-frequency comb energy is exact.
      */
-    function mapComplexFftToLogGrid(re, im, nFft, fs, freqGridArr) {
-      const gridSize = freqGridArr.length;
-      const halfBins = nFft >> 1;
-      const binHz = fs / nFft;
-      const outRe = new Float64Array(gridSize);
-      const outIm = new Float64Array(gridSize);
-      const outMagSq = new Float64Array(gridSize);
-
-      for (let i = 0; i < gridSize; i++) {
-        const fCenter = freqGridArr[i];
-        const fLo = i === 0 ? fCenter * 0.98 : Math.sqrt(freqGridArr[i - 1] * fCenter);
-        const fHi = i === gridSize - 1 ? fCenter * 1.02 : Math.sqrt(fCenter * freqGridArr[i + 1]);
-
-        const exactBin = fCenter / binHz;
-        const b0 = Math.floor(exactBin);
-        const b1 = Math.min(halfBins, b0 + 1);
-        const frac = exactBin - b0;
-        const cRe = re[b0] * (1 - frac) + re[b1] * frac;
-        const cIm = im[b0] * (1 - frac) + im[b1] * frac;
-        outRe[i] = cRe;
-        outIm[i] = cIm;
-
-        const loBin = Math.max(1, Math.floor(fLo / binHz));
-        const hiBin = Math.min(halfBins, Math.ceil(fHi / binHz));
-        if (hiBin <= loBin) {
-          outMagSq[i] = cRe * cRe + cIm * cIm;
-        } else {
-          let sumSq = 0.0;
-          let count = 0;
-          for (let b = loBin; b <= hiBin; b++) {
-            sumSq += re[b] * re[b] + im[b] * im[b];
-            count++;
-          }
-          outMagSq[i] = count > 0 ? sumSq / count : cRe * cRe + cIm * cIm;
-        }
-      }
-
-      return { re: outRe, im: outIm, magSq: outMagSq };
-    }
-
     /**
      * Computes exact zero-padded FFT spectra and ISO 3382 acoustic telemetry for the loaded BRIR.
      */
@@ -150,112 +66,15 @@
     // getEffeTuneIrStageParams() result or null; freqGridArr is the log grid.
     function computeBrirSpectraData(params) {
       const { rawChs, fs, channelOrder, timeWindow, irParams, freqGridArr } = params;
-      // ash-core main instance (js/ash-worker-pool.js) when ready: windowed FFT spectra +
-      // telemetry in Rust; JS radix-2 path below is the bootstrap fallback.
+      // ash-core main instance (js/ash-worker-pool.js): windowed FFT spectra +
+      // telemetry in Rust. Mandatory — null only in the boot compile window.
       if (typeof analyzeBrirMainWasm === "function") {
         const wasmData = analyzeBrirMainWasm(rawChs, fs, channelOrder, timeWindow, irParams, freqGridArr);
         if (wasmData) return wasmData;
       }
-      const L = rawChs[0].length;
-      const nFft = nextPowerOf2(Math.max(2 * L, 65536));
-
-      const energy = rawChs.map((ch) => {
-        let e = 0;
-        for (let i = 0; i < ch.length; i++) e += ch[i] * ch[i];
-        return e;
-      });
-      const outerEner = energy[0] + energy[3];
-      const innerEner = energy[1] + energy[2];
-      const outerGreater = outerEner >= innerEner;
-
-      const idxLL = 0;
-      const idxLR = channelOrder === "LL_LR_RL_RR" ? 1 : 2;
-      const idxRL = channelOrder === "LL_LR_RL_RR" ? 2 : 1;
-      const idxRR = 3;
-      const mapIndices = [idxLL, idxLR, idxRL, idxRR];
-
-      // When an enabled EffeTune IR Reverb stage is loaded, spectra describe
-      // the EffeTune-prepared IR (leading-silence slice + energy
-      // normalization + cut/decay/trim), matching the audible wet path.
-      const mappedRawForSpectra = mapIndices.map((idx) => rawChs[idx]);
-      const spectraSourceChs = irParams
-        ? prepareBrirEffeTune(mappedRawForSpectra, fs, irParams).channels
-        : mappedRawForSpectra;
-
-      const spectra = [];
-      for (let m = 0; m < 4; m++) {
-        const winSamples = applyAuditoryWindow(spectraSourceChs[m], fs, timeWindow);
-        const re = new Float64Array(nFft);
-        const im = new Float64Array(nFft);
-        re.set(winSamples);
-        computeRadix2FFT(re, im);
-        spectra.push(mapComplexFftToLogGrid(re, im, nFft, fs, freqGridArr));
-      }
-
-      const spectraByKey = {
-        LL: spectra[0],
-        LR: spectra[1],
-        RL: spectra[2],
-        RR: spectra[3]
-      };
-
-      const findPeakSample = (arr) => {
-        let maxV = 0, maxI = 0;
-        for (let i = 0; i < arr.length; i++) {
-          const a = Math.abs(arr[i]);
-          if (a > maxV) { maxV = a; maxI = i; }
-        }
-        return maxI;
-      };
-      const peakLL = findPeakSample(rawChs[idxLL]);
-      const peakRR = findPeakSample(rawChs[idxRR]);
-      const itdMs = ((peakRR - peakLL) / fs) * 1000.0;
-
-      const calcC50 = (arr) => {
-        const split = Math.min(arr.length, Math.round(0.050 * fs));
-        let eEarly = 0, eLate = 0;
-        for (let i = 0; i < arr.length; i++) {
-          const sq = arr[i] * arr[i];
-          if (i < split) eEarly += sq;
-          else eLate += sq;
-        }
-        return eLate > 1e-24 ? 10.0 * Math.log10(Math.max(1e-24, eEarly) / eLate) : 40.0;
-      };
-      const c50L = calcC50(rawChs[idxLL]);
-      const c50R = calcC50(rawChs[idxRR]);
-
-      const ll = rawChs[idxLL];
-      let totE = 0;
-      for (let i = 0; i < ll.length; i++) totE += ll[i] * ll[i];
-      let remE = totE;
-      let idxM5 = -1, idxM25 = -1;
-      for (let i = 0; i < ll.length; i++) {
-        remE -= ll[i] * ll[i];
-        const db = 10.0 * Math.log10(Math.max(1e-30, remE) / Math.max(1e-30, totE));
-        if (idxM5 < 0 && db <= -5.0) idxM5 = i;
-        if (idxM25 < 0 && db <= -25.0) { idxM25 = i; break; }
-      }
-      const rt60Ms = idxM5 >= 0 && idxM25 > idxM5 ? ((idxM25 - idxM5) / fs) * 3.0 * 1000.0 : (L / fs) * 1000.0;
-
-      let eL1k = 0, eR1k = 0, cnt1k = 0;
-      for (let i = 0; i < freqGridArr.length; i++) {
-        if (freqGridArr[i] >= 891.0 && freqGridArr[i] <= 1122.0) {
-          eL1k += spectra[0].magSq[i] + spectra[2].magSq[i];
-          eR1k += spectra[3].magSq[i] + spectra[1].magSq[i];
-          cnt1k++;
-        }
-      }
-      const gain1kDb = 10.0 * Math.log10(Math.max(1e-24, (eL1k + eR1k) / Math.max(1, 2 * cnt1k)));
-      const ild1kDb = 10.0 * Math.log10(Math.max(1e-24, eR1k) / Math.max(1e-24, eL1k));
-
-      return {
-        spectraByKey,
-        spectraList: spectra,
-        telemetry: { itdMs, ild1kDb, c50L, c50R, gain1kDb, binRes: fs / nFft, rt60Ms },
-        nFft,
-        preparedFromPreset: Boolean(irParams),
-        outerGreater
-      };
+      // ash-core is mandatory (SIMD-only build): no JS spectra kernel.
+      // Null -> analyzeBrirSpectraAndTelemetry retries after boot init.
+      return null;
     }
 
     function applyBrirSpectraData(data, fs) {
@@ -278,7 +97,7 @@
       document.getElementById("fftStatusBadge").textContent = `FFT: ${data.nFft.toLocaleString()} pts (${(fs / data.nFft).toFixed(2)} Hz/bin)`;
     }
 
-    function analyzeBrirSpectraAndTelemetry() {
+    function analyzeBrirSpectraAndTelemetry(_retried) {
       if (!state.brirLoaded || !state.brirRawChannels) {
         state.brirGridSpectra = null;
         state.brirTelemetry = null;
@@ -295,6 +114,14 @@
         irParams: getEffeTuneIrStageParams(),
         freqGridArr: freqGrid
       });
+      if (!data) {
+        // Main ash-core instance not live yet: retry once when the
+        // boot-gated init resolves (keeps pre-gate calls crash-free).
+        if (!_retried && typeof initAshMainCore === "function") {
+          initAshMainCore().then(() => analyzeBrirSpectraAndTelemetry(true)).catch(() => {});
+        }
+        return;
+      }
       applyBrirSpectraData(data, fs);
     }
 
@@ -314,85 +141,6 @@
      * preset with an enabled IR Reverb stage is loaded, the analyzer spectra.
      * ============================================================================
      */
-    function detectEffeTuneLeadingSilence(frameEnergies, sampleRate) {
-      let leading = 0;
-      while (leading < frameEnergies.length && frameEnergies[leading] <= 1e-20) leading++;
-      if (leading === frameEnergies.length) return { onsetFrame: 0, leadingSilenceFrames: 0 };
-      const windowFrames = Math.max(8, Math.round(sampleRate * 0.001));
-      const windowEnergy = new Float64Array(frameEnergies.length);
-      let running = 0, peak = 0;
-      for (let f = 0; f < frameEnergies.length; f++) {
-        running += frameEnergies[f];
-        if (f >= windowFrames) running -= frameEnergies[f - windowFrames];
-        windowEnergy[f] = running;
-        if (running > peak) peak = running;
-      }
-      const threshold = peak * 0.01;
-      let onset = leading;
-      while (onset < windowEnergy.length && windowEnergy[onset] < threshold) onset++;
-      if (onset === windowEnergy.length) onset = leading;
-      return { onsetFrame: onset, leadingSilenceFrames: leading };
-    }
-
-    function effeTuneFrameEnergies(channels, channelGains = null) {
-      const energies = new Float64Array(channels[0].length);
-      for (let ci = 0; ci < channels.length; ci++) {
-        const gain = channelGains ? channelGains[ci] : 1;
-        const ch = channels[ci];
-        for (let f = 0; f < ch.length; f++) { const s = ch[f] * gain; energies[f] += s * s; }
-      }
-      return energies;
-    }
-
-    function effeTuneChannelEnergies(channels) {
-      return channels.map((ch) => { let e = 0; for (let i = 0; i < ch.length; i++) e += ch[i] * ch[i]; return e; });
-    }
-
-    function effeTuneNormGainsFromEnergies(energies, trueStereo) {
-      if (trueStereo) {
-        let total = 0;
-        for (const e of energies) total += e;
-        const g = total > 0 ? Math.sqrt(energies.length / total) : 1;
-        return new Float64Array(energies.length).fill(g);
-      }
-      return Float64Array.from(energies, (e) => (e > 0 ? 1 / Math.sqrt(e) : 1));
-    }
-
-    function estimateEffeTuneRt60(channels, sampleRate, channelGains = null) {
-      const energies = effeTuneFrameEnergies(channels, channelGains);
-      const accumulated = new Float64Array(energies.length);
-      let total = 0;
-      for (let f = energies.length - 1; f >= 0; f--) { total += energies[f]; accumulated[f] = total; }
-      if (!(total > 0)) return null;
-      let count = 0, sumT = 0, sumDb = 0, sumTDb = 0, sumT2 = 0;
-      for (let f = 0; f < accumulated.length; f++) {
-        const db = 10 * Math.log10(accumulated[f] / total);
-        if (db > -5 || db < -35) continue;
-        const t = f / sampleRate;
-        count++; sumT += t; sumDb += db; sumTDb += t * db; sumT2 += t * t;
-      }
-      const den = count * sumT2 - sumT * sumT;
-      if (count < 8 || den === 0) return null;
-      const slope = (count * sumTDb - sumT * sumDb) / den;
-      return slope < 0 ? -60 / slope : null;
-    }
-
-    function effeTuneDecayShape(frames, sampleRate, decayPercent, rt60Seconds) {
-      if (decayPercent === 100 || !(rt60Seconds > 0)) return null;
-      const extraSlope = (-60 / rt60Seconds) * (100 / decayPercent - 1);
-      const endDb = extraSlope * (frames - 1) / sampleRate;
-      return { extraSlope, offsetDb: endDb > 0 ? endDb : 0 };
-    }
-
-    function effeTuneDecayGain(shape, frame, sampleRate) {
-      return shape ? Math.pow(10, (shape.extraSlope * frame / sampleRate - shape.offsetDb) / 20) : 1;
-    }
-
-    function effeTuneFadeOutGain(index, fadeFrames) {
-      const phase = fadeFrames === 1 ? 1 : index / (fadeFrames - 1);
-      return 0.5 + 0.5 * Math.cos(Math.PI * phase);
-    }
-
     // Resolved EffeTune IR Reverb parameters from the loaded preset (null when
     // no effectively-enabled IR Reverb stage exists).
     function getEffeTuneIrStageParams(presetObj = null) {
@@ -434,8 +182,8 @@
       ) {
         return cacheHit.result;
       }
-      // ash-core prepare_ir (js/ash-worker-pool.js) when the main instance is ready; the JS
-      // implementation below remains the bootstrap fallback mirroring it.
+      // ash-core prepare_ir (js/ash-worker-pool.js). Mandatory-WASM: async
+      // callers await initAshMainCore() first; a miss here is a load failure.
       if (typeof prepareIrMainWasm === "function") {
         const wasmResult = prepareIrMainWasm(mappedChs, fs, { dc: dcNorm, co: coNorm, dt: dtNorm, tr: trNorm });
         if (wasmResult) {
@@ -443,97 +191,7 @@
           return wasmResult;
         }
       }
-      const fullFrames = mappedChs[0].length;
-      const maxFrames = fullFrames;
-      const trueStereo = mappedChs.length === 4;
-      const dc = dcNorm;
-      const co = coNorm;
-      const dt = dtNorm;
-      const tr = trNorm;
-      const detected = detectEffeTuneLeadingSilence(effeTuneFrameEnergies(mappedChs), fs);
-      const leading = detected.leadingSilenceFrames;
-      let startFrame = leading;
-      if (dc) {
-        const cutFrame = detected.onsetFrame + Math.round((co * fs) / 1000);
-        const afterCut = cutFrame + 1;
-        if (afterCut > startFrame) startFrame = afterCut;
-      }
-      if (startFrame >= fullFrames) startFrame = fullFrames - 1;
-
-      let reference = null;
-      if (dc) {
-        const refChs = mappedChs.map((c) => c.subarray(leading));
-        const initialGains = effeTuneNormGainsFromEnergies(effeTuneChannelEnergies(refChs), trueStereo);
-        const rt60 = estimateEffeTuneRt60(refChs, fs, initialGains);
-        let outFramesReq = Math.round((refChs[0].length * tr) / 100);
-        if (outFramesReq < 1) outFramesReq = 1;
-        if (outFramesReq > maxFrames) outFramesReq = maxFrames;
-        const shape = effeTuneDecayShape(refChs[0].length, fs, dt, rt60);
-        const truncated = outFramesReq < refChs[0].length;
-        const fadeFrames = truncated ? Math.min(2048, outFramesReq) : 0;
-        const fadeStart = outFramesReq - fadeFrames;
-        const energies = new Float64Array(refChs.length);
-        for (let f = 0; f < outFramesReq; f++) {
-          const dg = effeTuneDecayGain(shape, f, fs);
-          let fg = 1;
-          if (truncated && f >= fadeStart) fg = effeTuneFadeOutGain(f - fadeStart, fadeFrames);
-          for (let ci = 0; ci < refChs.length; ci++) {
-            const s = refChs[ci][f] * initialGains[ci] * dg * fg;
-            energies[ci] += s * s;
-          }
-        }
-        reference = {
-          initialGains,
-          finalGains: effeTuneNormGainsFromEnergies(Array.from(energies), trueStereo),
-          shape
-        };
-      }
-
-      let channels = mappedChs.map((c) => Float64Array.from(c.subarray(startFrame)));
-      if (dc) {
-        const fadeFrames = Math.min(64, channels[0].length);
-        for (let f = 0; f < fadeFrames; f++) {
-          const phase = fadeFrames === 1 ? 1 : f / (fadeFrames - 1);
-          const g = 0.5 - 0.5 * Math.cos(Math.PI * phase);
-          for (const ch of channels) ch[f] *= g;
-        }
-      }
-      const initialGains = reference ? reference.initialGains : effeTuneNormGainsFromEnergies(effeTuneChannelEnergies(channels), trueStereo);
-      channels.forEach((ch, i) => {
-        const g = initialGains[i];
-        if (g !== 1) for (let f = 0; f < ch.length; f++) ch[f] *= g;
-      });
-
-      const shape = reference ? reference.shape : effeTuneDecayShape(channels[0].length, fs, dt, estimateEffeTuneRt60(channels, fs));
-      const decayOffset = reference ? startFrame - leading : 0;
-      if (shape) {
-        for (let f = 0; f < channels[0].length; f++) {
-          const g = effeTuneDecayGain(shape, f + decayOffset, fs);
-          for (const ch of channels) ch[f] *= g;
-        }
-      }
-
-      let outputFrames = Math.round((channels[0].length * tr) / 100);
-      if (outputFrames < 1) outputFrames = 1;
-      if (outputFrames > maxFrames) outputFrames = maxFrames;
-      const truncated = outputFrames < channels[0].length;
-      if (truncated) {
-        channels = channels.map((c) => c.slice(0, outputFrames));
-        const fadeFrames = Math.min(2048, channels[0].length);
-        const fadeStart = channels[0].length - fadeFrames;
-        for (let idx = 0; idx < fadeFrames; idx++) {
-          const g = effeTuneFadeOutGain(idx, fadeFrames);
-          for (const ch of channels) ch[fadeStart + idx] *= g;
-        }
-      }
-      const finalGains = reference ? reference.finalGains : effeTuneNormGainsFromEnergies(effeTuneChannelEnergies(channels), trueStereo);
-      channels.forEach((ch, i) => {
-        const g = finalGains[i];
-        if (g !== 1) for (let f = 0; f < ch.length; f++) ch[f] *= g;
-      });
-      const result = { channels, leadingSilenceFrames: leading, startFrame, initialGains, finalGains };
-      _prepareBrirEffeTuneCache = { srcs: Array.from(mappedChs), fs, dc: dcNorm, co: coNorm, dt: dtNorm, tr: trNorm, result };
-      return result;
+      throw new Error("ash-core unavailable (IR preparation)");
     }
 
     function parseCompensatedIemText(rawText, targetChannel = "BOTH", label = "Compensated headphone FR") {

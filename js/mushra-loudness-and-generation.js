@@ -119,38 +119,9 @@
     }
 
     async function renderPresetAndMeasureLufs(decodedBuffer, presetObj, brirOverride = null) {
-      // Primary: upstream WASM engine offline render (js/briq-worklet.js), latency-aligned.
-      // Any failure falls through to the WebAudio mirror branch below.
-      if (typeof renderBriqOffline === "function") {
-        let wkRendered = null;
-        try { wkRendered = await renderBriqOffline(decodedBuffer, presetObj, brirOverride); } catch (_) { wkRendered = null; }
-        if (wkRendered) {
-          const chs = wkRendered.numberOfChannels > 1
-            ? [wkRendered.getChannelData(0), wkRendered.getChannelData(1)]
-            : [wkRendered.getChannelData(0)];
-          const lufs = await computeIntegratedLufsInWorker(chs, wkRendered.sampleRate);
-          return { lufs, buffer: wkRendered };
-        }
-      }
-      const fs = decodedBuffer.sampleRate;
-      const len = decodedBuffer.length;
-      const offCtx = new OfflineAudioContext(2, len, fs);
-      const offBrir = brirOverride?.channels
-        ? await prepareBrirConvolverBuffers(fs, offCtx, {
-            channels: brirOverride.channels,
-            srcFs: brirOverride.fs,
-            cacheKey: `mushra:${mushraState.stimulusSetId || 0}:${brirOverride.id}`,
-            presetObj: presetObj || null
-          })
-        : (state.brirLoaded ? await prepareBrirConvolverBuffers(fs, offCtx) : null);
-      const src = offCtx.createBufferSource();
-      src.buffer = decodedBuffer;
-      const branch = buildDspBranch(offCtx, offBrir, presetObj, 0.0);
-      branch.output.gain.value = 1.0;
-      src.connect(branch.input);
-      branch.output.connect(offCtx.destination);
-      src.start(0);
-      const rendered = await offCtx.startRendering();
+      // briq WASM offline render (js/briq-worklet.js), latency-aligned.
+      // briq is mandatory: failures throw to the caller's error toast.
+      const rendered = await renderBriqOffline(decodedBuffer, presetObj, brirOverride);
       const chs = rendered.numberOfChannels > 1
         ? [rendered.getChannelData(0), rendered.getChannelData(1)]
         : [rendered.getChannelData(0)];
@@ -161,7 +132,7 @@
     // NOTE: rendered stimulus buffers are NOT retained or gain-baked.
     // Audition re-renders live through the DSP chain with the LUFS match
     // gain applied as a gain stage (js/audio-engine.js mushraMatchDb ->
-    // mirror match-gain node / briq matchGainDb), so baking gains into
+    // briq matchGainDb node), so baking gains into
     // cached AudioBuffers only cost ~66 MB per stimulus of dead RAM.
 
     async function loudnessMatchMushraStimuli(onProgress = null) {

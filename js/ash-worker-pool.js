@@ -97,7 +97,9 @@ function initAshMainCore() {
   if (!ashMainCoreState.ready) {
     ashMainCoreState.ready = (async () => {
       try {
-        const file = ashDetectMainSimd() ? "ash-core-simd.wasm" : "ash-core.wasm";
+        // SIMD-only build (scalar variants dropped): hard-require simd128.
+        if (!ashDetectMainSimd()) throw new Error("ash-core requires WebAssembly SIMD (simd128) — please use a current browser");
+        const file = "ash-core-simd.wasm";
         const qs = ASH_WORKER_SCRIPT_VERSION ? `?v=${ASH_WORKER_SCRIPT_VERSION}` : "";
         const url = new URL(`vendor/ash-core/${file}${qs}`, document.baseURI).href;
         const res = await fetchWasmResponse(url);
@@ -126,45 +128,35 @@ function initAshMainCore() {
         return ex;
       } catch (err) {
         ashMainCoreState.failed = true;
-        try { console.warn("ash-core main-thread unavailable, JS octave smoothing:", err); } catch (_) {}
+        try { console.warn("ash-core main-thread unavailable:", err); } catch (_) {}
+        try { if (typeof showToast === "function") showToast(`Audio engine core unavailable: ${err?.message || err}`, "error"); } catch (_) {}
         return null;
       }
     })();
   }
   return ashMainCoreState.ready;
 }
-function dropAshMainInstance() {
-  if (!ashMainCoreState.ex) return;
-  ashMainCoreState.ex = null;
-  ashMainCoreState.scratchIn = null;
-  ashMainCoreState.scratchOut = null;
-  ashMainCoreState.scratchCap = 0;
-  ashMainCoreState.analyzerScratch = null;
-}
+// The main-thread Instance is RETAINED for the page lifetime once created:
+// the synchronous analyzer/IR-prep paths (recalculateAll, prepareBrirEffeTune,
+// spectra) have no JS fallbacks (2026-12-24 round 2), so dropping it after a
+// synthesis session broke every subsequent recalc/playback until re-init.
+// Idle cost is one instance's linear memory (boot gate retains it anyway);
+// workers still tear down on release/idle.
 
-// Warm the compiled Module early (listener-load time) without holding an
-// Instance: fetch+compile overlaps the dataset load, workers spawned later
-// receive the shared Module, and the Instance is dropped as soon as it is
-// ready (re-instantiated cheaply at first synthesis). Idle cost is the
-// shared compiled code only — less than per-worker compiles.
+// Warm the compiled Module early (listener-load time): fetch+compile overlaps
+// the dataset load and workers spawned later receive the shared Module.
 function warmAshCoreModule() {
   if (ashMainCoreState.mod || ashMainCoreState.ready) return ashMainCoreState.ready;
-  const p = initAshMainCore();
-  try {
-    p.finally(() => {
-      if ((ashWorkerPool.activeSessions || 0) === 0) dropAshMainInstance();
-    });
-  } catch (_) {}
-  return p;
+  return initAshMainCore();
 }
 function showToast(message, type = "info") {
   const container = document.getElementById("toastContainer");
   if (!container) return;
   const styles = {
     success: "bg-emerald-500/20 border-emerald-300/45 text-emerald-100",
-    error: "bg-rose-500/22 border-rose-300/45 text-rose-100",
-    warn: "bg-amber-500/22 border-amber-300/45 text-amber-100",
-    info: "bg-sky-500/18 border-sky-300/40 text-sky-100"
+    error: "bg-rose-500/[0.22] border-rose-300/45 text-rose-100",
+    warn: "bg-amber-500/[0.22] border-amber-300/45 text-amber-100",
+    info: "bg-sky-500/[0.18] border-sky-300/40 text-sky-100"
   };
   const el = document.createElement("div");
   el.className = `pointer-events-auto lg-pill px-4 py-2.5 text-xs font-medium shadow-2xl transition-all duration-300 max-w-sm ${styles[type] || styles.info}`;
@@ -376,9 +368,10 @@ function applyOctaveSmoothingWasm(dbArr, octaves, domain = "power") {
 }
 
 // ---- Analyzer kernels (ash-core additive exports, js/dsp-utilities.js + js/brir-fft-and-parsers.js ports) ----
-// Synchronous main-thread wrappers: return false/null when the instance or
-// exports are unavailable (older cached core, still loading) so callers fall
-// back to the retained JS kernels (bootstrap contract, as octave smoothing).
+// Synchronous main-thread wrappers: return false/null only when the instance
+// is not live yet (boot compile window, or hard load failure). Callers treat
+// a miss as a hard error — the instance is retained for the page lifetime
+// once loaded (no JS kernels remain).
 // Scratch/trig tables are cached by array identity in grow-only WASM slots.
 function ashAnalyzerState(ex) {
   let s = ashMainCoreState.analyzerScratch;
@@ -1255,11 +1248,9 @@ function ashWorkerCall(rec, msg, onProgress, transfer) {
 function createAshWorkerSession(maxWorkers) {
   try {
     if (typeof Worker === "undefined") return null;
-    // Main-thread ash-core initializes lazily here (first synthesis), not at
-    // page load: idle pages keep only the disk-cached bytes, and workers
-    // compile their own instance from Cache Storage until the shared
-    // module arrives. Analyzer smoothing uses the retained JS kernel until
-    // the instance exists (js/calculation-engine.js bootstrap path).
+    // Main-thread ash-core initializes here (first synthesis; the boot gate
+    // usually beat it to it) and is then retained for the page lifetime:
+    // synchronous analyzer paths require a live instance.
     initAshMainCore();
     const recs = ensureAshWorkerRecords(maxWorkers);
     if (!recs || !recs.length) return null;
@@ -1288,12 +1279,8 @@ function createAshWorkerSession(maxWorkers) {
         for (const rec of session.recs) {
           try { rec.w.postMessage({ id: 0, type: "reset" }); } catch (_) {}
         }
-        // Idle-memory lifecycle: drop the main-thread Instance (its linear
-        // memory is the resident cost; the compiled Module is kept for
-        // worker sharing and cheap re-instantiation next session).
-        // Analyzer smoothing/helpers fall back to their JS kernels while
-        // no instance is live.
-        dropAshMainInstance();
+        // The main-thread Instance is retained (see warmAshCoreModule):
+        // synchronous analyzer/IR-prep paths require it live.
         // Return worker JS heaps + WASM linear memory after a short idle
         // window instead of holding the whole pool resident forever.
         scheduleAshPoolTeardown();
@@ -2106,19 +2093,12 @@ try {
     synBtnPre.addEventListener("focus", () => prewarmAshWorkers(), { passive: true });
   }
 } catch (_) {}
-// Spawn the warm pair immediately (not idle-gated): importScripts +
-// instantiate then overlap listener/room staging instead of gating the
-// first Generate. The 3 s linger scheduled inside prewarmAshWorkers still
-// bounds idle residency when no session follows.
-try { prewarmAshWorkers(); } catch (_) {}
-// Prefetch EQ/LF assets for the current selections immediately (small,
-// deduped and IDB-cached) so their latency overlaps page settling and any
-// later listener staging instead of gating on the worker prewarm.
-try { prefetchAshEqSub(); } catch (_) {}
-// The main-thread Instance is not held at load (idle memory): the compiled
-// Module warms at listener-load time (warmAshCoreModule, Instance dropped
-// immediately), the Instance is created in createAshWorkerSession, and the
-// analyzer's synchronous recalculateAll uses the retained JS smoothing
-// kernel whenever no instance is live.
+// No workers spawn and no EQ/LF prefetch runs at load (idle memory first):
+// the pointerdown/focus intent above triggers prewarmAshWorkers (which also
+// prefetches) so the spawn overlaps the Generate click; sessions spawn on
+// demand regardless. Disk caches keep that first spawn cheap.
+// The main-thread Instance is retained once created (boot gate at load):
+// synchronous recalculateAll/IR-prep/spectra paths are mandatory-WASM with
+// no JS kernels, so the instance must stay live (see warmAshCoreModule).
 // Release all worker memory when the page goes away.
 try { document.addEventListener("pagehide", () => terminateAshWorkerPool()); } catch (_) {}
