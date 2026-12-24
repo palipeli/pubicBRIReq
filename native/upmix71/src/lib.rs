@@ -19,7 +19,55 @@
 
 mod convolver;
 
+// talc dynamic WASM allocator (replaces dlmalloc in the shipped build;
+// host tests keep the system allocator via the cfg).
+#[cfg(all(not(target_feature = "atomics"), target_family = "wasm"))]
+#[global_allocator]
+static TALC: talc::wasm::WasmDynamicTalc = talc::wasm::new_wasm_dynamic_allocator();
+
 use convolver::{Convolver, DelayFrac, SPK};
+
+// Test-only counting allocator guard: proves `process` performs zero heap
+// allocations. Counting is thread-local, so parallel tests cannot pollute
+// a guard window; the wrapper is cfg(test)-only and never ships in WASM.
+#[cfg(test)]
+mod alloc_counter {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    thread_local! {
+        static ALLOC_ENABLED: Cell<bool> = const { Cell::new(false) };
+        static ALLOC_COUNT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub struct CountingAlloc;
+
+    unsafe impl GlobalAlloc for CountingAlloc {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let _ = ALLOC_ENABLED.try_with(|e| {
+                if e.get() {
+                    let _ = ALLOC_COUNT.try_with(|c| c.set(c.get() + 1));
+                }
+            });
+            unsafe { System.alloc(layout) }
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(ptr, layout) }
+        }
+    }
+
+    #[global_allocator]
+    static GLOBAL_COUNTER: CountingAlloc = CountingAlloc;
+
+    pub fn start() {
+        let _ = ALLOC_COUNT.try_with(|c| c.set(0));
+        let _ = ALLOC_ENABLED.try_with(|e| e.set(true));
+    }
+    pub fn stop() -> usize {
+        let _ = ALLOC_ENABLED.try_with(|e| e.set(false));
+        ALLOC_COUNT.try_with(|c| c.get()).unwrap_or(0)
+    }
+}
 
 const SLOTS: usize = 8;
 const MAXTAPS: usize = 65536;
@@ -120,7 +168,10 @@ impl Engine {
             lp_y1: 0.0,
             lp_y2: 0.0,
             route_off: [0; SPK + 1],
-            route_entries: Vec::new(),
+            // Pre-reserved to the dense-matrix maximum (SPK x SLOTS) so
+            // ensure_plan's rebuild on a param change never allocates on
+            // the audio thread.
+            route_entries: Vec::with_capacity(SPK * SLOTS),
             param_snapshot: [f32::NAN; PARAM_WORDS],
         }
     }
@@ -230,6 +281,28 @@ impl Engine {
             for e in ent[..n_ent].iter() {
                 let coef = e.coef;
                 let slot_base = e.slot as usize * MAXF + off;
+                // Vectorize across samples (each output sample keeps its
+                // own mul+add, so results are bit-identical to scalar;
+                // no FMA contraction without relaxed-simd). The slot
+                // stride (MAXF) keeps each row's samples contiguous.
+                #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                unsafe {
+                    use core::arch::wasm32::*;
+                    let sp = self.sigbuf.as_mut_ptr();
+                    let cv = f32x4_splat(coef);
+                    let mut i = 0usize;
+                    while i + 4 <= take {
+                        let xv = v128_load(in_ptr.add(slot_base + i) as *const v128);
+                        let sv = v128_load(sp.add(i) as *const v128);
+                        v128_store(sp.add(i) as *mut v128, f32x4_add(sv, f32x4_mul(cv, xv)));
+                        i += 4;
+                    }
+                    while i < take {
+                        *sp.add(i) += coef * *in_ptr.add(slot_base + i);
+                        i += 1;
+                    }
+                }
+                #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
                 for i in 0..take {
                     self.sigbuf[i] += coef * *in_ptr.add(slot_base + i);
                 }
@@ -1199,6 +1272,48 @@ pub extern "C" fn calib_trims(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `process` must not allocate (AudioWorklet render thread). The
+    /// engine is initialized, IR loaded, and warmed (routing plan built,
+    /// FFT stages settled) before the guard window; the window spans
+    /// 32 quanta so larger convolver stages come due inside it.
+    #[test]
+    fn process_does_not_allocate() {
+        init(48000.0);
+        let p = unsafe { core::slice::from_raw_parts_mut(params_ptr(), PARAM_WORDS) };
+        for v in p.iter_mut() { *v = 0.0; }
+        p[PARAM_COEF] = 0.5; // speaker 0 <- slot 0
+        p[PARAM_COEF + SLOTS + 1] = 0.5; // speaker 1 <- slot 1
+        p[PARAM_GAIN] = 1.0;
+        p[PARAM_GAIN + 1] = 1.0;
+        p[PARAM_PREAMP] = 1.0;
+        p[PARAM_TAPS] = 256.0;
+        p[PARAM_FRAC] = 0.25;
+        let taps = 256usize;
+        let ir_ptr = ir_reserve((SPK * 2 * taps) as u32);
+        assert!(!ir_ptr.is_null());
+        let ir = unsafe { core::slice::from_raw_parts_mut(ir_ptr, SPK * 2 * taps) };
+        for v in ir.iter_mut() { *v = 0.0; }
+        ir[0] = 1.0;
+        ir[3] = 0.2;
+        load_ir();
+        let base = staging_ptr() as usize;
+        let stage = unsafe { core::slice::from_raw_parts_mut(staging_ptr(), 10 * MAXF) };
+        for v in stage.iter_mut() { *v = 0.0; }
+        for i in 0..128 {
+            stage[i] = ((i as f32) * 0.01).sin() * 0.5;
+            stage[MAXF + i] = ((i as f32) * 0.013).cos() * 0.5;
+        }
+        let out_l = base + 8 * MAXF * 4;
+        let out_r = base + 9 * MAXF * 4;
+        process(base, out_l, out_r, Q as i32); // warm: plan + lazy stages
+        alloc_counter::start();
+        for _ in 0..32 {
+            process(base, out_l, out_r, Q as i32);
+        }
+        let n = alloc_counter::stop();
+        assert_eq!(n, 0, "process allocated {n} time(s)");
+    }
 
     #[test]
     fn dezipper_matches_closed_form() {

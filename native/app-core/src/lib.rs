@@ -5,6 +5,12 @@
 //! cores); JS keeps all DOM/device/timer side effects and applies the
 //! decisions returned here.
 
+// talc dynamic WASM allocator (replaces dlmalloc in the shipped build;
+// host tests keep the system allocator via the cfg).
+#[cfg(all(not(target_feature = "atomics"), target_family = "wasm"))]
+#[global_allocator]
+static TALC: talc::wasm::WasmDynamicTalc = talc::wasm::new_wasm_dynamic_allocator();
+
 #[no_mangle]
 pub extern "C" fn abi_version() -> u32 {
     1

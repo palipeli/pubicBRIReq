@@ -5,7 +5,8 @@
      * Realtime playback/live path runs the briq Rust/WASM DSP core inside a
      * single AudioWorklet node. The preset pipeline is first converted to a semantic
      * Chain v1 document (pipelineToBriqChain), then compiled to the flat briq
-     * program by js/briq-program.js; the prepared BRIR is uploaded as raw
+     * program by compileBriqProgramRust (native/briq/src/compiler.rs); the
+     * prepared BRIR is uploaded as raw
      * f32 channels (no asset container).
      * briq is mandatory for the main DSP chain and MUSHRA renders
      * (owner decision 2026-12-24): load/validation/unsupported-stage
@@ -60,7 +61,7 @@
           return {
             wasmBytes: await resp.arrayBuffer(),
             simd,
-            processorUrl: new URL("js/briq-processor.js?v=20261224-14", document.baseURI).href
+            processorUrl: new URL("js/briq-processor.js?v=20261224-15", document.baseURI).href
           };
         })().catch((err) => {
           briqModuleError = err;

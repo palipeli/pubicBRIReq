@@ -29,6 +29,55 @@
 mod compiler;
 mod convolver;
 
+// talc dynamic WASM allocator (replaces dlmalloc in the shipped build;
+// host tests keep the system allocator via the cfg).
+#[cfg(all(not(target_feature = "atomics"), target_family = "wasm"))]
+#[global_allocator]
+static TALC: talc::wasm::WasmDynamicTalc = talc::wasm::new_wasm_dynamic_allocator();
+
+// Test-only counting allocator guard: proves the audio-thread entry points
+// (process / patch_params) perform zero heap allocations. Counting is
+// thread-local, so parallel tests cannot pollute a guard window; the
+// wrapper is cfg(test)-only and never ships in the WASM build.
+#[cfg(test)]
+mod alloc_counter {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    thread_local! {
+        static ALLOC_ENABLED: Cell<bool> = const { Cell::new(false) };
+        static ALLOC_COUNT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub struct CountingAlloc;
+
+    unsafe impl GlobalAlloc for CountingAlloc {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let _ = ALLOC_ENABLED.try_with(|e| {
+                if e.get() {
+                    let _ = ALLOC_COUNT.try_with(|c| c.set(c.get() + 1));
+                }
+            });
+            unsafe { System.alloc(layout) }
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(ptr, layout) }
+        }
+    }
+
+    #[global_allocator]
+    static GLOBAL_COUNTER: CountingAlloc = CountingAlloc;
+
+    pub fn start() {
+        let _ = ALLOC_COUNT.try_with(|c| c.set(0));
+        let _ = ALLOC_ENABLED.try_with(|e| e.set(true));
+    }
+    pub fn stop() -> usize {
+        let _ = ALLOC_ENABLED.try_with(|e| e.set(false));
+        ALLOC_COUNT.try_with(|c| c.get()).unwrap_or(0)
+    }
+}
+
 use convolver::{Convolver, Path};
 
 const MAX_FRAMES: usize = 128;
@@ -1920,5 +1969,65 @@ impl IrOp {
             right[f] = (wet[1] as f64 * wg + dr as f64 * dg) as f32;
         }
         self.pre_ramp.advance(frames);
+    }
+}
+
+#[cfg(test)]
+mod alloc_guard_tests {
+    use super::*;
+
+    /// `process` and `patch_params` must not allocate: they run on the
+    /// AudioWorklet render thread, where a heap allocation risks a
+    /// growth stall / priority inversion. The whole chain (volume, PEQ,
+    /// tilt, crossfeed, IR convolver with a 512-frame IR) is warmed up
+    /// first so lazy one-time setup is excluded, then guarded.
+    #[test]
+    fn process_and_patch_do_not_allocate() {
+        let doc = br#"{"version":1,"chain":[
+            {"id":"v","type":"Volume","channel":"all","parameters":{"volume":-3}},
+            {"id":"p","type":"FifteenBandPEQ","channel":"all","parameters":{"masterGain":1,
+             "frequencies":[1000],"gains":[3],"qValues":[1.4],"enabledBands":[true],"filterTypes":["peaking"]}},
+            {"id":"t","type":"TiltEQ","channel":"all","parameters":{"pivotFrequency":1000,"slope":2}},
+            {"id":"x","type":"CrossfeedFilter","channel":"all","parameters":{"level":-12,"delay":0.3,"lowPassFrequency":700}},
+            {"id":"i","type":"IRReverb","channel":"all","parameters":{"wetLevel":-15,"dryLevel":0}}
+        ]}"#;
+        let compiled = compiler::compile_program(doc, 48000.0, 2, 512, -1).unwrap();
+        let ir_ptr = ir_reserve(2 * 512);
+        assert!(!ir_ptr.is_null());
+        let ir = unsafe { core::slice::from_raw_parts_mut(ir_ptr, 2 * 512) };
+        for v in ir.iter_mut() { *v = 0.0; }
+        ir[0] = 1.0;
+        ir[7] = 0.3;
+        ir[512] = 0.8;
+        ir[512 + 300] = 0.2;
+        let prog = unsafe { &mut *core::ptr::addr_of_mut!(PROGRAM) };
+        prog[..compiled.bytes.len()].copy_from_slice(&compiled.bytes);
+        assert_eq!(load_program(compiled.bytes.len() as u32), 0);
+        assert_eq!(op_count(), 5);
+
+        let mut inp = [0.0f32; MAX_CHANNELS * MAX_FRAMES];
+        let mut out = [0.0f32; MAX_CHANNELS * MAX_FRAMES];
+        for i in 0..MAX_FRAMES {
+            inp[i] = ((i as f32) * 0.01).sin();
+            inp[MAX_FRAMES + i] = ((i as f32) * 0.013).cos() * 0.5;
+        }
+        // Warm (lazy plans/ramps settle), then guard.
+        unsafe { process(inp.as_ptr(), out.as_mut_ptr(), MAX_FRAMES as u32) };
+        let vol = [-6.0f64];
+        assert_eq!(patch_params(0, 0, vol.as_ptr(), 1), 0);
+        unsafe { process(inp.as_ptr(), out.as_mut_ptr(), MAX_FRAMES as u32) };
+
+        alloc_counter::start();
+        for _ in 0..64 {
+            unsafe { process(inp.as_ptr(), out.as_mut_ptr(), MAX_FRAMES as u32) };
+        }
+        let mg = [2.0f64];
+        assert_eq!(patch_params(1, 0, mg.as_ptr(), 1), 0);
+        let slope = [3.0f64];
+        assert_eq!(patch_params(2, 1, slope.as_ptr(), 1), 0);
+        let xf = [-9.0f64];
+        assert_eq!(patch_params(3, 0, xf.as_ptr(), 1), 0);
+        let n = alloc_counter::stop();
+        assert_eq!(n, 0, "process/patch_params allocated {n} time(s)");
     }
 }

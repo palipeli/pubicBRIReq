@@ -10,6 +10,11 @@ crate-type = ["cdylib"]
 [dependencies]
 base64 = "0.22"
 
+# WASM-only: replaces dlmalloc with talc's dynamic allocator (smaller +
+# faster per talc's wasm benchmarks; measured at adoption time).
+[target.'cfg(target_family = "wasm")'.dependencies]
+talc = "5"
+
 [profile.release]
 opt-level = 3
 lto = "fat"

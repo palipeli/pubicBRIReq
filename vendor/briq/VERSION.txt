@@ -2,4 +2,4 @@ briq WASM DSP core (BRIR convolution, PEQ, tilt, crossfeed, blend, balance, volu
 source: native/briq/ (Rust, wasm32-unknown-unknown)
 variants: briq-simd.wasm (+simd128, only shipped variant)
 rustc: rustc 1.100.1 (20ddd0171 2026-11-25)
-built: 2026-12-24T05:04:25Z
+built: 2026-12-24T07:25:29Z

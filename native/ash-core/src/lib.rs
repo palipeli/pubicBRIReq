@@ -6,6 +6,12 @@
 
 mod analyzer;
 mod dsp;
+
+// talc dynamic WASM allocator (replaces dlmalloc in the shipped build;
+// host tests keep the system allocator via the cfg).
+#[cfg(all(not(target_feature = "atomics"), target_family = "wasm"))]
+#[global_allocator]
+static TALC: talc::wasm::WasmDynamicTalc = talc::wasm::new_wasm_dynamic_allocator();
 mod fft;
 mod parametric;
 mod session;

@@ -9,7 +9,8 @@
  *   reset {}
  *   close {}
  * The program (ops + f64 params) is compiled on the main thread by
- * js/briq-program.js; the IR is channel-major f32 already prepared at the
+ * compileBriqProgramRust (native/briq/src/compiler.rs); the IR is
+ * channel-major f32 already prepared at the
  * context sample rate.
  * ============================================================================
  */
