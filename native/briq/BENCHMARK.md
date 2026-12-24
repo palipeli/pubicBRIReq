@@ -8,18 +8,21 @@ the authority for real-device CPU (see AGENTS.md).
 
 ## Results (5 s stereo render, ms)
 
-| workload                  | briq  | reference engine |
-|---------------------------|-------|------------------|
-| full chain (8 effects)    | 59    | 57               |
-| IR only, latency 1024     | 26.5  | 23.7             |
-| IR only, latency 0        | 53.5  | 140              |
-| PEQ only (4 x 15 bands)    | 58    | 61               |
-| node create               | 4.5   | 47               |
+Rerun 2026-12-24 on the SIMD128-only tree (`tests/readme-dsp-bench.py`, 5 reps):
+
+| workload                  | briq  | EffeTune reference engine |
+|---------------------------|-------|---------------------------|
+| full chain (factory preset) | 60.9 | 57.3                     |
+| IR only, latency 1024     | 28.1  | 24.0                      |
+| IR only, latency 0        | 52.3  | 138.9                     |
+| PEQ only (4 x 15 bands)   | 60.2  | 57.3                      |
+| node create               | 4.4   | 47.0                      |
 
 The latency-0 head uses `wide::f32x4` with four accumulators (2026-12-24);
-it was 59 ms before that change. Run-to-run variance on the full chain is +/-5 ms, so the realtime figures are
-at parity; the zero-latency IR path is ~2.4x faster, PEQ is faster, and node
-creation is ~10x faster.
+it was 59 ms before that change. Run-to-run variance is a few ms, so the
+realtime full chain and PEQ are at parity (within 5-7%), the latency-1024
+convolver is ~15% behind, the zero-latency IR path is ~2.7x faster, and node
+creation is ~11x faster.
 
 Silent-input renders (same harness, zero-filled source; silence fast paths
 skip convolver stages whose retained windows are all zero and flush decayed
@@ -52,9 +55,8 @@ swing 55-322 MB run to run); the engine-level figures below are deterministic.
 
 | metric                         | briq          | reference engine |
 |--------------------------------|---------------|------------------|
-| wasm binary (SIMD)             | 688 KB        | 5.6 MB           |
-| wasm binary (scalar)           | 302 KB        | 5.1 MB           |
-| wasm compile (SIMD)            | ~2 ms         | 13.9 ms          |
+| wasm binary (SIMD)             | 715 KB        | 5.6 MB           |
+| wasm compile (SIMD)            | 0.9 ms        | 5.4 ms           |
 | memory at instantiate          | 0.38 MB       | 8 MB initial     |
 | memory, full IR chain loaded   | 3.4 MB        | 8 MB + assets    |
 

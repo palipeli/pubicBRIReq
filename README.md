@@ -10,7 +10,7 @@
 </p>
 
 <p align="center"><strong>Measure it. Synthesize it. Blind-test it.</strong><br>
-One dependency-free browser page that calibrates your headphones against speaker targets, synthesizes 4ch binaural BRIRs from real room/HRTF data, and runs loudness-matched MUSHRA listening tests — all with a real-time EffeTune DSP chain (upstream WASM engine, verified WebAudio mirror fallback).<br>
+One dependency-free browser page that calibrates your headphones against speaker targets, synthesizes 4ch binaural BRIRs from real room/HRTF data, and runs loudness-matched MUSHRA listening tests — all with a real-time Rust/WASM DSP chain (briq core, golden-verified against EffeTune).<br>
 <strong>Powered by a Rust → WebAssembly engine core</strong> (<code>native/ash-core</code>): packed real FFT, planned convolution, diffuse-field calibration, parametric EQ fitting, BS.1770 loudness and analyzer smoothing run as native-speed WASM across a worker pool.</p>
 
 <p align="center">
@@ -23,16 +23,22 @@ One dependency-free browser page that calibrates your headphones against speaker
 <h2 id="performance">Performance</h2>
 
 <p align="center">
-  <img src="media/readme/perf-vs-ash-toolset.png" alt="Bar chart: BRIR synthesis time of upstream ASH-Toolset (Python) vs MyBRIR (Rust/WASM) with the same SADIE-KEMAR listener and settings across five configurations — 6.9× faster at low resolution, 10.2× at medium, 9.9× at high, 11.0× on the long-room space and 7.1× on the 5-sector studio" width="100%">
+  <img src="media/readme/perf-vs-ash-toolset.png" alt="Bar chart: BRIR synthesis time of upstream ASH-Toolset (Python) vs MyBRIR (Rust/WASM) with the same SADIE-KEMAR listener and settings across five configurations — 10.4× faster at low resolution, 10.9× at medium, 12.4× at high, 16.3× on the long-room space and 9.4× on the 5-sector studio" width="100%">
 </p>
 
-- **7–11× faster than upstream ASH-Toolset itself**: same listener (SADIE-KEMAR), same acoustic spaces and settings, same machine, five configurations (upstream → MyBRIR medians):
-  AS-043 low res 1.72 s → 0.25 s (**6.9×**), medium 4.20 s → 0.41 s (**10.2×**), high 5.07 s → 0.51 s (**9.9×**),
-  AS-003 long room 3.84 s → 0.35 s (**11.0×**), AS-015 5-sector studio 1.93 s → 0.27 s (**7.1×**).
+- **9–16× faster than upstream ASH-Toolset itself**: same listener (SADIE-KEMAR), same acoustic spaces and settings, same machine, five configurations (upstream → MyBRIR medians):
+  AS-043 low res 2.28 s → 0.22 s (**10.4×**), medium 4.40 s → 0.41 s (**10.9×**), high 5.93 s → 0.48 s (**12.4×**),
+  AS-003 long room 4.34 s → 0.27 s (**16.3×**), AS-015 5-sector studio 1.86 s → 0.20 s (**9.4×**).
   Upstream is the single-process Python reference; MyBRIR runs the Rust/WASM core across a worker pool in the browser.
+
+<p align="center">
+  <img src="media/readme/perf-dsp-briq-vs-effetune.png" alt="Bar chart: DSP time of upstream EffeTune SIMD WASM vs briq Rust/WASM for full chain, IR-only latency 1024, IR-only latency 0, PEQ only, and node creation — briq is 2.7× faster on the zero-latency IR path, 10.7× faster at node creation, and at parity on full chain and PEQ, with a 0.7 MB wasm binary vs 5.6 MB" width="100%">
+</p>
+
+- **DSP efficiency vs upstream EffeTune** (factory preset + reference BRIR, 5 s stereo render, 5-rep medians): briq is at parity on the realtime full chain (60.9 ms vs 57.3 ms) and 15-band PEQ (60.2 ms vs 57.3 ms), **2.7× faster on the zero-latency IR path** (52.3 ms vs 138.9 ms), and **10.7× faster at node creation** (4.4 ms vs 47.0 ms), with a **0.7 MB WASM binary vs 5.6 MB** (compile 0.9 ms vs 5.4 ms). The latency-1024 IR path is ~15% behind EffeTune (28.1 ms vs 24.0 ms).
 - **Parallel by design:** elevation-partitioned worker sessions; DF calibration tiled by direction across every worker; SOFA IRs sharded per worker; independent spectrum-shaping tasks round-robin so they overlap.
 - **Accuracy is gated, not hand-waved:** the WASM core targets the upstream ASH-Toolset pipeline and is verified against the golden fixtures in `golden/` (−89 … −112 dB rel. RMS across spaces, resolutions and export rates; exact frame counts, crop and peaks).
-- **Real-time playback** stays on the upstream EffeTune SIMD WASM engine, so live monitoring and MUSHRA renders keep upstream semantics and latency.
+- **Real-time playback** runs on the briq Rust/WASM core (`native/briq`, SIMD128) in an AudioWorklet, golden-verified against the previous EffeTune reference engine at ≤ −127 dB rel. RMS; load/conversion failures surface explicitly instead of silently falling back.
 
 ### Performance contributions
 
@@ -70,7 +76,7 @@ Everything on one graph: compensated headphone response, EffeTune preset / Equal
 - **Draw your EQ** right on the canvas (drag · right-click dot = filter type · wheel = Q · right-drag = pan), or let **Auto EQ** steer broad tonal balance into the bounds while preserving narrow detail
 - **15-band PEQ workbench** + pipeline utilities (Volume, Tilt, Crossfeed, Stereo Blend, Balance), SUM Config for BRIR channel summing
 - Four independent slots: compensated headphone FR · `.effetune_preset` · 4ch BRIR `.wav` · Equalizer APO `.txt`
-- **briq Rust/WASM worklet engine** (`native/briq`, published to `vendor/briq/`) does realtime playback and MUSHRA renders; any failure falls back to the bit-verified WebAudio mirror — residual gates in `tests/` prove the two agree to ≈ −127 dB, and the core is golden-verified against the previous reference engine at ≤ −127 dB
+- **briq Rust/WASM worklet engine** (`native/briq`, published to `vendor/briq/`) does realtime playback and MUSHRA renders; the core is golden-verified against the previous EffeTune reference engine at ≤ −127 dB, and load/conversion failures surface explicitly instead of silently falling back
 - Export: EffeTune preset, APO `.txt`, synthesized 4ch IR WAV, graph PNG, CSV
 
 ## ASH binaural studio
@@ -111,7 +117,7 @@ ITU-R BS.1534-style blind testing, rendered and loudness-matched (BS.1770) in-pa
 </p>
 
 - **Arbitrary input → processed output:** any input device (virtual loopback, interface, mic) through your headphone preset, BRIR and surround stage, out to any output device (Chromium `setSinkId`), with gain, safety limiter and live meters.
-- **Runs on the WASM DSP engine** (upstream EffeTune SIMD core, in an AudioWorklet): engine + total latency readout, **IR latency** override (0–1024 samples), and live `setParam` patching so preset tweaks never rebuild the graph.
+- **Runs on the briq Rust/WASM DSP engine** (in an AudioWorklet): engine + total latency readout, **IR latency** override (0–1024 samples), and live `setParam` patching so preset tweaks never rebuild the graph.
 - **Self-healing routing:** verified sink-rebind/resume ladder recovers automatically after unplug/replug or device changes, plus a manual **Reset audio output** for wedged OS streams.
 - **Power-aware:** meter fps, power saver, keep-awake and idle auto-suspend keep the always-on processing light.
 

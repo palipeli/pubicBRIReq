@@ -1,0 +1,134 @@
+{
+  "reps": 5,
+  "briq": {
+    "engine": {
+      "kind": "worklet",
+      "version": "briq 1.0.0",
+      "variant": "SIMD",
+      "latencySamples": 1024,
+      "latencyMs": 21.333333333333332,
+      "effects": 6,
+      "irFrames": 26424
+    },
+    "reps": 5,
+    "seconds": 5,
+    "workloads": {
+      "full": {
+        "renderMsMedian": 60.90000003576279,
+        "createMsMedian": 4.399999976158142,
+        "renderMsAll": [
+          78.69999998807907,
+          60.90000003576279,
+          60.5,
+          60.80000001192093,
+          61
+        ]
+      },
+      "ir": {
+        "renderMsMedian": 28.100000023841858,
+        "createMsMedian": 3.899999976158142,
+        "renderMsAll": [
+          28.30000001192093,
+          28.100000023841858,
+          27.899999976158142,
+          27.899999976158142,
+          28.399999976158142
+        ]
+      },
+      "ir_l0": {
+        "renderMsMedian": 52.30000001192093,
+        "createMsMedian": 3.699999988079071,
+        "renderMsAll": [
+          52,
+          51.80000001192093,
+          52.5,
+          52.30000001192093,
+          52.5
+        ]
+      },
+      "peq": {
+        "renderMsMedian": 60.200000047683716,
+        "createMsMedian": 4,
+        "renderMsAll": [
+          60.09999996423721,
+          60,
+          60.39999997615814,
+          60.200000047683716,
+          63.5
+        ]
+      }
+    },
+    "artifacts": {
+      "vendor/briq/briq-simd.wasm": {
+        "bytes": 714990,
+        "compileMs": 0.8999999761581421
+      }
+    }
+  },
+  "effetune": {
+    "engine": {
+      "kind": "worklet",
+      "version": "0.23.0",
+      "variant": "SIMD",
+      "latencySamples": 1024,
+      "latencyMs": 21.333333333333332,
+      "effects": 6,
+      "irFrames": 26424
+    },
+    "reps": 5,
+    "seconds": 5,
+    "workloads": {
+      "full": {
+        "renderMsMedian": 57.30000001192093,
+        "createMsMedian": 47,
+        "renderMsAll": [
+          61,
+          57.30000001192093,
+          58,
+          56.90000003576279,
+          57.30000001192093
+        ]
+      },
+      "ir": {
+        "renderMsMedian": 24,
+        "createMsMedian": 43.09999996423721,
+        "renderMsAll": [
+          24.19999998807907,
+          23.600000023841858,
+          27,
+          24,
+          24
+        ]
+      },
+      "ir_l0": {
+        "renderMsMedian": 138.89999997615814,
+        "createMsMedian": 52.89999997615814,
+        "renderMsAll": [
+          139.20000004768372,
+          137.30000001192093,
+          137.30000001192093,
+          138.89999997615814,
+          142.89999997615814
+        ]
+      },
+      "peq": {
+        "renderMsMedian": 57.30000001192093,
+        "createMsMedian": 40.80000001192093,
+        "renderMsAll": [
+          56.69999998807907,
+          59.30000001192093,
+          57.30000001192093,
+          57.39999997615814,
+          56.80000001192093
+        ]
+      }
+    },
+    "artifacts": {
+      "vendor/@effetune/dsp/dist/assets/effetune-dsp.simd.wasm": {
+        "bytes": 5595618,
+        "compileMs": 5.400000035762787
+      }
+    }
+  },
+  "effetuneRev": "b1709da^"
+}
