@@ -94,11 +94,6 @@
         const lfXover = parseFloat(document.getElementById("ashLfXoverSlider").value) || 0;
         const roomTarget = document.getElementById("ashRoomTargetSelect").value;
 
-        // Never overlap the background HRIR-grid build (js/upmix71.js): both share
-        // the worker pool, whose session reset would corrupt the other
-        // (mirrors the js/upmix71-synth.js surround-synth guard).
-        try { if (typeof upmix71GridBuildPromise !== "undefined" && upmix71GridBuildPromise) await upmix71GridBuildPromise; } catch (_) {}
-
         // ---- Start the worker session and EQ/LF prefetches up front so
         // worker spawn + importScripts + cache latency overlap listener /
         // room staging instead of serializing after it (cold first

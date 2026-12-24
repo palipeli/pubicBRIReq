@@ -1245,6 +1245,33 @@ function ashWorkerCall(rec, msg, onProgress, transfer) {
   });
 }
 
+// Workers hold one session's grid/room/EQ state, so concurrent sessions (a
+// synthesis and js/upmix71.js's background HRTF grid build) must never share one:
+// take idle workers and spawn the rest.
+function claimAshWorkers(maxWorkers) {
+  const count = Math.min(maxWorkers || ashWorkerTargetCount(), ashWorkerTargetCount());
+  const pool = ensureAshWorkerRecords(count);
+  const recs = pool.filter((r) => !r.claimed).slice(0, count);
+  while (recs.length < count) {
+    const rec = spawnAshWorker();
+    pool.push(rec);
+    recs.push(rec);
+  }
+  for (const rec of recs) rec.claimed = true;
+  return recs;
+}
+function releaseAshWorkers(recs) {
+  for (const rec of recs) {
+    rec.claimed = false;
+    const pool = ashWorkerPool.recs;
+    if (!pool || pool.length <= ashWorkerTargetCount()) continue;
+    // Spawned on top of the pool for an overlapping session.
+    ashWorkerPool.recs = pool.filter((r) => r !== rec);
+    rec.failed = true;
+    try { rec.w.terminate(); } catch (_) {}
+  }
+}
+
 function createAshWorkerSession(maxWorkers) {
   try {
     if (typeof Worker === "undefined") return null;
@@ -1252,8 +1279,8 @@ function createAshWorkerSession(maxWorkers) {
     // usually beat it to it) and is then retained for the page lifetime:
     // synchronous analyzer paths require a live instance.
     initAshMainCore();
-    const recs = ensureAshWorkerRecords(maxWorkers);
-    if (!recs || !recs.length) return null;
+    const recs = claimAshWorkers(maxWorkers);
+    if (!recs.length) return null;
     ashWorkerPool.activeSessions = (ashWorkerPool.activeSessions || 0) + 1;
     const session = {
       recs,
@@ -1279,6 +1306,7 @@ function createAshWorkerSession(maxWorkers) {
         for (const rec of session.recs) {
           try { rec.w.postMessage({ id: 0, type: "reset" }); } catch (_) {}
         }
+        releaseAshWorkers(session.recs);
         // The main-thread Instance is retained (see warmAshCoreModule):
         // synchronous analyzer/IR-prep paths require it live.
         // Return worker JS heaps + WASM linear memory after a short idle
