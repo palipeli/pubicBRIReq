@@ -56,7 +56,12 @@
       meterFrames: 0,
       meterFpsMeasured: 0,
       lastFpsTs: 0,
-      lastFpsFrames: 0
+      lastFpsFrames: 0,
+      // R3 capability probes (feature detection only; the current
+      // MediaStreamSource + timer watchdog path remains the explicit
+      // fallback until SAB transport lands in R5).
+      sabAvailable: false,
+      mstpAvailable: false
     };
     let livePrefsCache = null;
 
@@ -159,26 +164,18 @@
     // (inputDeviceId/inputLabel/outputLabel) are read as fallback and kept
     // updated alongside the identity objects.
     function getSavedInputIdentity() {
-      const p = loadLivePrefs();
-      if (p.inputDevice && (p.inputDevice.label || p.inputDevice.deviceId)) return p.inputDevice;
-      if (p.inputDeviceId || p.inputLabel) return { deviceId: p.inputDeviceId || "", label: p.inputLabel || "", groupId: "" };
-      return null;
+      return (typeof appLiveSavedIdentity === "function") ? appLiveSavedIdentity(loadLivePrefs(), 0) : null;
     }
 
     function getSavedOutputIdentity() {
-      const p = loadLivePrefs();
-      if (p.outputDevice && (p.outputDevice.label || p.outputDevice.deviceId)) return p.outputDevice;
-      if (p.outputLabel) return { deviceId: "", label: p.outputLabel, groupId: "" };
-      return null;
+      return (typeof appLiveSavedIdentity === "function") ? appLiveSavedIdentity(loadLivePrefs(), 1) : null;
     }
 
     function matchLiveDevice(devices, kind, saved) {
       if (!saved || !devices?.length) return null;
       const list = devices.filter((d) => d.kind === kind);
-      return list.find((d) => saved.label && d.label === saved.label && saved.groupId && d.groupId === saved.groupId)
-        || list.find((d) => saved.deviceId && d.deviceId === saved.deviceId)
-        || list.find((d) => saved.label && d.label === saved.label)
-        || null;
+      const rustIdx = (typeof appMatchLiveDevice === "function") ? appMatchLiveDevice(devices, kind, saved) : null;
+      return rustIdx !== null && rustIdx >= 0 ? (list[rustIdx] || null) : null;
     }
 
     function persistSelectionIdentities() {
@@ -217,11 +214,12 @@
       if (!liveRoutingState.wantActive || liveRoutingState.active || liveRoutingState.busy) return;
       if (liveRoutingState.restartTimer) return;
       liveRoutingState.restartAttempt = (liveRoutingState.restartAttempt || 0) + 1;
-      const delay = Math.min(5000, 800 * Math.pow(1.6, liveRoutingState.restartAttempt - 1));
+      const rustDelay = (typeof appLiveRestartDelay === "function") ? appLiveRestartDelay(liveRoutingState.restartAttempt) : null;
+      const delayMs = rustDelay !== null ? rustDelay : 1000;
       liveRoutingState.restartTimer = setTimeout(() => {
         liveRoutingState.restartTimer = null;
         if (liveRoutingState.wantActive && !liveRoutingState.active && !liveRoutingState.busy) startLiveInput();
-      }, Math.round(delay));
+      }, delayMs);
     }
 
     // Chrome suspends the AudioContext itself when the output/input device
@@ -370,14 +368,17 @@
       let s = await sampleWindow();
       if (!s) return { ok: false, why: "ctx-replaced" };
       let ok;
-      if (!shouldFlow) ok = s.state === "running" || s.state === "suspended";
-      else if (windowOk(s)) ok = true;
-      else if (s.state === "running" && s.dt > 0.03) {
+      const probeStateCode = s.state === "running" ? 0 : s.state === "suspended" ? 1 : s.state === "interrupted" ? 2 : s.state === "closed" ? 3 : 4;
+      const probeCls = (typeof appProbeClassify === "function")
+        ? appProbeClassify(probeStateCode, s.dt, s.cdt, waitMs, shouldFlow) : null;
+      if (probeCls === 1 || probeCls === 3) ok = true;
+      else if (probeCls === 2) {
         const s2 = await sampleWindow();
         wedgeLog("probe", { label: label + "-ext", ok: windowOk(s2), state: s2?.state || null, dt: s2 ? +s2.dt.toFixed(3) : null, cdt: s2 && s2.cdt != null ? +s2.cdt.toFixed(3) : null, minDt: +minDt.toFixed(3), sinkId: s2?.sinkId || "" });
         ok = windowOk(s2);
         if (s2) s = s2;
-      } else ok = false;
+      } else if (probeCls === null) ok = shouldFlow ? windowOk(s) : (s.state === "running" || s.state === "suspended");
+      else ok = false;
       wedgeLog("probe", { label, ok, state: s.state, dt: +s.dt.toFixed(3), cdt: s.cdt == null ? null : +s.cdt.toFixed(3), minDt: +minDt.toFixed(3), sinkId: s.sinkId || "" });
       return { ok, state: s.state, dt: s.dt, cdt: s.cdt };
     }
@@ -462,7 +463,8 @@
       if (!info?.targetId) return;
       const appearedTs = liveRoutingState.outputAppearedTs || 0;
       if (!appearedTs) return;
-      const wait = Math.min(2000, Math.max(0, 1200 - (Date.now() - appearedTs)));
+      const rustWait = (typeof appLiveSettleWaitMs === "function") ? appLiveSettleWaitMs(appearedTs, Date.now()) : null;
+      const wait = rustWait !== null ? rustWait : 0;
       if (wait > 0) {
         wedgeLog("output-settle-wait", { waitMs: Math.round(wait) });
         await liveSleep(wait);
@@ -636,132 +638,7 @@
       }
     }
 
-    async function refreshLiveDeviceLists() {
-      const inputSel = liveEl("liveInputSelect");
-      const outputSel = liveEl("liveOutputSelect");
-      if (!inputSel || !navigator.mediaDevices?.enumerateDevices) return;
-      let devices = [];
-      try { devices = await navigator.mediaDevices.enumerateDevices(); } catch (_) { return; }
-      liveRoutingState.devicesKnown = devices.length > 0;
-
-      const fill = (sel, kind, fallbackLabel) => {
-        const prev = sel.value;
-        const prevLabel = sel.selectedOptions?.[0]?.dataset?.deviceLabel || "";
-        const list = devices.filter((d) => d.kind === kind);
-        sel.innerHTML = "";
-        list.forEach((d, i) => {
-          const opt = document.createElement("option");
-          opt.value = d.deviceId;
-          opt.dataset.deviceLabel = d.label || "";
-          opt.dataset.groupId = d.groupId || "";
-          opt.textContent = d.label || `${fallbackLabel} ${i + 1}`;
-          sel.appendChild(opt);
-        });
-        const savedIn = kind === "audioinput" ? getSavedInputIdentity() : null;
-        const savedMatch = savedIn ? matchLiveDevice(devices, kind, savedIn) : null;
-        const wanted = (savedMatch && savedMatch.deviceId)
-          || (prev && list.some((d) => d.deviceId === prev) ? prev : "")
-          || (prevLabel && list.find((d) => d.label === prevLabel)?.deviceId)
-          || list.find((d) => /blackhole/i.test(d.label || ""))?.deviceId
-          || list[0]?.deviceId || "";
-        if (wanted) sel.value = wanted;
-        sel.disabled = list.length === 0;
-        return list;
-      };
-
-      fill(inputSel, "audioinput", "Audio input");
-
-      const sinkSupported = typeof AudioContext !== "undefined" && "setSinkId" in AudioContext.prototype;
-      if (outputSel) {
-        outputSel.innerHTML = "";
-        const def = document.createElement("option");
-        def.value = "";
-        def.dataset.deviceLabel = "";
-        def.textContent = "System default output";
-        outputSel.appendChild(def);
-        const outs = devices.filter((d) => d.kind === "audiooutput");
-        outs.forEach((d, i) => {
-          if (d.deviceId === "default") return;
-          const opt = document.createElement("option");
-          opt.value = d.deviceId;
-          opt.dataset.deviceLabel = d.label || "";
-          opt.dataset.groupId = d.groupId || "";
-          opt.textContent = d.label || `Audio output ${i + 1}`;
-          outputSel.appendChild(opt);
-        });
-        outputSel.disabled = !sinkSupported;
-        // Remembered output survives unplug: absent from the list simply
-        // leaves the saved identity untouched (and the select on default)
-        // until the device reappears, when it is re-selected + re-applied.
-        const savedOut = getSavedOutputIdentity();
-        const matchOut = matchLiveDevice(devices, "audiooutput", savedOut);
-        // Remembered output vanished: its sink stream is dead; flag a
-        // forced unbind/rebind cycle when it reappears (even same-id).
-        if (savedOut && !matchOut) liveRoutingState.sinkNeedsRebind = true;
-        // Track (re)appearance time: a just-replugged USB device enumerates
-        // before CoreAudio can open a clean stream; the ladder waits for a
-        // short settle window before binding (see waitForOutputSettle).
-        const presentNow = !!matchOut;
-        if (presentNow && !liveRoutingState.outputPresentPrev) {
-          liveRoutingState.outputAppearedTs = Date.now();
-          wedgeLog("output-appeared", { deviceId: matchOut.deviceId });
-        }
-        liveRoutingState.outputPresentPrev = presentNow;
-        if (matchOut && matchOut.deviceId !== "default") {
-          outputSel.value = matchOut.deviceId;
-          const ctxNow = audioEngine.ctx;
-          if (ctxNow && "setSinkId" in ctxNow && (ctxNow.sinkId !== matchOut.deviceId || liveRoutingState.sinkNeedsRebind)) {
-            requestAudioRecovery("device-list");
-          }
-        }
-        const note = liveEl("liveOutputNote");
-        if (note) note.textContent = sinkSupported
-          ? "Output device (Chromium)"
-          : "Output selection needs Chromium — using system default";
-      }
-
-      // Watchdog + sinkchange listeners attach once the context exists
-      // (ensureCtxWatchdog owns both; sinkchange never triggers a refresh).
-      ensureCtxWatchdog();
-
-      // Active input vanished (unplugged): keep intent, go to waiting so
-      // replug (devicechange or retry) restarts without a button press.
-      if (liveRoutingState.active && liveRoutingState.activeDeviceId) {
-        const stillThere = devices.some((d) => d.kind === "audioinput" && d.deviceId === liveRoutingState.activeDeviceId);
-        if (!stillThere) {
-          stopLiveInput({ keepIntent: true });
-          setLiveRoutingStatus(`Waiting for ${waitingForLabel()}…`, false);
-          scheduleLiveRestart();
-        }
-      }
-    }
-
-    function updateLiveLatencyReadout() {
-      const readout = liveEl("liveLatencyReadout");
-      const note = liveEl("liveCtxReloadNote");
-      const ctx = audioEngine.ctx;
-      if (readout) {
-        if (!ctx) {
-          readout.textContent = "Context not created yet";
-        } else {
-          const baseMs = ((ctx.baseLatency || 0) * 1000).toFixed(1);
-          const outMs = ctx.outputLatency != null ? (ctx.outputLatency * 1000).toFixed(1) : "n/a";
-          const total = ctx.outputLatency != null ? (((ctx.baseLatency || 0) + ctx.outputLatency) * 1000).toFixed(1) : "n/a";
-          const quantum = typeof ctx.renderQuantumSize === "number" ? ` · q${ctx.renderQuantumSize}` : "";
-          readout.textContent = `ctx ${ctx.sampleRate} Hz${quantum} · base ${baseMs} ms · out ${outMs} ms · ≈${total} ms`;
-        }
-      }
-      if (note) {
-        const srSel = liveEl("liveCtxSampleRateSelect");
-        const lhSel = liveEl("liveLatencyHintSelect");
-        const applied = audioEngine.ctxPrefsApplied;
-        const mismatch = ctx && applied && srSel && lhSel && (
-          parseInt(srSel.value, 10) !== applied.sampleRate ||
-          lhSel.value !== applied.latencyHint);
-        note.classList.toggle("hidden", !mismatch);
-        if (mismatch) note.textContent = "Sample-rate/latency changes apply on reload (the audio context is created once).";
-      }
-    }
+    // refreshLiveDeviceLists + updateLiveLatencyReadout: ui-core live_island.rs (window-registered).
 
     function applyLiveOutputSink() {
       const sel = liveEl("liveOutputSelect");
@@ -831,16 +708,9 @@
           return;
         }
         const deviceId = savedMatch?.deviceId || sel?.value || "";
-        const stream = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            deviceId: deviceId ? { exact: deviceId } : undefined,
-            echoCancellation: false,
-            noiseSuppression: false,
-            autoGainControl: false,
-            channelCount: 2,
-            sampleRate: { ideal: prefs.sampleRate }
-          }
-        });
+        const gumAudio = (typeof appLiveGumConstraints === "function") ? appLiveGumConstraints(deviceId, prefs.sampleRate) : null;
+        if (gumAudio === null) throw new Error("app-core unavailable (live constraints)");
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: gumAudio });
         const track = stream.getAudioTracks()[0];
         liveRoutingState.inputLabel = track?.label || sel?.selectedOptions?.[0]?.textContent || "";
         try { liveRoutingState.activeDeviceId = track?.getSettings?.().deviceId || deviceId || ""; }
@@ -962,7 +832,7 @@
         if (!liveRoutingState.analyser) return;
         // Input analyser only feeds the Live-tab readout: disconnect it
         // while another tab is shown so it costs no render-thread work.
-        const liveTabNow = (window.__uiActiveTab || "analyze") === "live";
+        const liveTabNow = (window.__uiActiveTab || "analyze") === "live" && !document.hidden;
         if (!liveTabNow && liveRoutingState.analyserConnected) {
           try { liveRoutingState.gainNode?.disconnect(liveRoutingState.analyser); } catch (_) {}
           liveRoutingState.analyserConnected = false;
@@ -1044,11 +914,13 @@
     // Auto-start after reload when the previous session left live input on
     // (persisted liveWasActive). Permission previously granted = no prompt;
     // a suspended context (autoplay policy) resumes on first gesture.
-    function maybeAutoStartLiveInput() {
-      if (!loadLivePrefs().liveWasActive) return;
+    async function maybeAutoStartLiveInput() {
       let savedTab = "";
       try { savedTab = localStorage.getItem("biriUiActiveTab") || ""; } catch (_) {}
-      if (savedTab === "mushra" || (window.__uiActiveTab || "") === "mushra") return;
+      try { if (typeof initAppCore === "function") await initAppCore(); } catch (_) {}
+      const rustAllow = (typeof appLiveAutoStart === "function")
+        ? appLiveAutoStart(loadLivePrefs().liveWasActive, savedTab === "mushra", (window.__uiActiveTab || "") === "mushra") : null;
+      if (!rustAllow) return;
       armGestureResume();
       setTimeout(() => {
         if (liveRoutingState.active || liveRoutingState.busy) return;
@@ -1110,21 +982,6 @@
       srSel?.addEventListener("change", onCtxPrefChange);
       lhSel?.addEventListener("change", onCtxPrefChange);
 
-      if (navigator.mediaDevices?.addEventListener) {
-        navigator.mediaDevices.addEventListener("devicechange", async () => {
-          // Device replug can leave the sink stream dead while ctx looks
-          // healthy; force a single rebind on the next refresh when audio should flow.
-          if (liveRoutingState.wantActive || !audioEl.paused) {
-            liveRoutingState.sinkNeedsRebind = true;
-          }
-          await refreshLiveDeviceLists();
-          // Replug while waiting: start immediately (the backoff retry
-          // would also catch it within a few seconds).
-          if (liveRoutingState.wantActive && !liveRoutingState.active && !liveRoutingState.busy) {
-            startLiveInput();
-          }
-        });
-      }
       // Restore the saved output sink once the (single) context exists.
       const restoreSink = setInterval(() => {
         if (!audioEngine.ctx) return;
@@ -1138,21 +995,30 @@
         updateLiveLatencyReadout();
       }, 400);
 
-      refreshLiveDeviceLists();
-      updateLiveLatencyReadout();
+      if (typeof refreshLiveDeviceLists === "function") refreshLiveDeviceLists();
+      if (typeof updateLiveLatencyReadout === "function") updateLiveLatencyReadout();
       setLiveRoutingStatus("Live input idle", false);
     }
 
     // =========================================================================
     // POWER / PERFORMANCE SETTINGS + LIVE DETAILS INSTRUMENTATION
     // =========================================================================
+    // R3 capability probes: SAB watchdog transport is only available on
+    // cross-origin-isolated origins (R5); MediaStreamTrackProcessor
+    // worker capture only in Chromium-class engines. Both are recorded
+    // for the takeover; neither changes the audio path today.
+    function liveSabAvailable() {
+      return typeof SharedArrayBuffer !== "undefined" && self.crossOriginIsolated === true;
+    }
+    function liveMstpAvailable() {
+      return typeof MediaStreamTrackProcessor !== "undefined";
+    }
+
     function effectiveLiveMeterFps() {
       const prefs = loadLivePrefs();
-      let fps = parseInt(prefs.meterFps, 10);
-      if (![60, 30, 10].includes(fps)) fps = 30;
-      const b = liveRoutingState.battery;
-      if (prefs.powerSaver && b && !b.charging) fps = Math.min(fps, 10);
-      return fps;
+      const rustFps = (typeof appEffectiveMeterFps === "function")
+        ? appEffectiveMeterFps(prefs.meterFps, prefs.powerSaver, liveRoutingState.battery ? liveRoutingState.battery.charging : null) : null;
+      return rustFps !== null ? rustFps : 30;
     }
 
     function applyLiveMeterFps() {
@@ -1160,7 +1026,9 @@
     }
 
     async function refreshWakeLock() {
-      const want = loadLivePrefs().keepAwake && liveRoutingState.active;
+      const rustWant = (typeof appLiveWakeLockWant === "function")
+        ? appLiveWakeLockWant(loadLivePrefs().keepAwake, liveRoutingState.active) : null;
+      const want = rustWant === true;
       try {
         if (want && !liveRoutingState.wakeLock && navigator.wakeLock) {
           liveRoutingState.wakeLock = await navigator.wakeLock.request("screen");
@@ -1179,9 +1047,7 @@
       if (typeof appShouldAutoSuspend === "function") {
         should = appShouldAutoSuspend(!!ctx && ctx.state === "running", loadLivePrefs().suspendIdle !== false, liveRoutingState.active, audioEl.paused, idleMs);
       }
-      if (should === null) {
-        should = !!ctx && ctx.state === "running" && loadLivePrefs().suspendIdle !== false && !liveRoutingState.active && !!audioEl.paused && idleMs >= 60000;
-      }
+
       if (!should) return;
       ctx.suspend().then(() => {
         // Conditions may have changed while suspend() was in flight
@@ -1277,23 +1143,7 @@
     //      frozen (destination not pulling frames).
     // Two consecutive stuck samples trigger the coordinator ladder.
     // Wedge classification lives in app-core (wedge_decide); JS owns the
-    // detector state writes, logging and the recovery ladder. The inline
-    // classifier below mirrors it exactly as the bootstrap fallback.
-    function wedgeClassifyJs(gateOpen, stateCode, hasLast, advanced, wallDelta, outTsDelta, stuckCount, busy, sinceRecovery) {
-      if (!gateOpen) return 0;
-      let stuck = false;
-      if (stateCode === 1) stuck = true;
-      else if (stateCode === 0) {
-        if (!hasLast) return 1;
-        if (advanced < 0.05) stuck = true;
-        else if (wallDelta >= 400 && isFinite(outTsDelta) && outTsDelta < 0.02) stuck = true;
-      } else return 0;
-      if (!stuck) return 0;
-      if (stuckCount + 1 < 2) return 2;
-      if (busy) return 2;
-      if (sinceRecovery < 8000) return 2;
-      return 3;
-    }
+    // detector state writes, logging and the recovery ladder.
     function detectAndRecoverWedge() {
       const ctx = audioEngine.ctx;
       const shouldFlow = liveRoutingState.active || (!audioEl.paused && !audioEl.ended);
@@ -1330,9 +1180,7 @@
       if (typeof appWedgeDecide === "function") {
         action = appWedgeDecide(true, stateCode, hasLast, advanced, wallDelta, outTsDelta, liveRoutingState.wedgeStuckCount || 0, busy, sinceRecovery);
       }
-      if (action === null || action === undefined) {
-        action = wedgeClassifyJs(true, stateCode, hasLast, advanced, wallDelta, outTsDelta, liveRoutingState.wedgeStuckCount || 0, busy, sinceRecovery);
-      }
+      if (action === null || action === undefined) return; // app-core down: reset-on-next-sample is unsafe without a classifier, skip this tick
       if (action === 0) { // RESET (not stuck / unusable state)
         reset();
         return;
@@ -1364,134 +1212,7 @@
       requestAudioRecovery("detector");
     }
 
-    function refreshLiveDetails() {
-      const ctx = audioEngine.ctx;
-      // Context line
-      if (!ctx) {
-        setLiveDetail("liveDetailCtx", "not created");
-      } else {
-        const totalMs = ctx.outputLatency != null ? (((ctx.baseLatency || 0) + ctx.outputLatency) * 1000).toFixed(1) : "n/a";
-        let extra = "";
-        try {
-          const ps = ctx.playbackStats;
-          if (ps && ps.totalFramesCount != null) extra = ` · ${ps.totalFramesCount.toLocaleString()} fr`;
-        } catch (_) {}
-        setLiveDetail("liveDetailCtx", `${ctx.state} · ${(ctx.sampleRate / 1000).toFixed(1)} kHz · ≈${totalMs} ms${extra}`);
-      }
-      // Input track actual settings (proves AEC/NS/AGC state)
-      const track = liveRoutingState.stream?.getAudioTracks?.()[0];
-      if (track) {
-        try {
-          const s = track.getSettings();
-          setLiveDetail("liveDetailInput", `${track.label || "input"} · ${s.sampleRate || "?"} Hz · ${s.channelCount || "?"}ch · AEC ${s.echoCancellation ? "on" : "off"}`);
-        } catch (_) {
-          setLiveDetail("liveDetailInput", track.label || "input");
-        }
-      } else {
-        setLiveDetail("liveDetailInput", "stopped");
-      }
-      // Output sink
-      if (ctx && "sinkId" in ctx) {
-        const outSel = liveEl("liveOutputSelect");
-        const lbl = ctx.sinkId
-          ? (outSel?.selectedOptions?.[0]?.dataset?.deviceLabel || outSel?.selectedOptions?.[0]?.textContent || ctx.sinkId)
-          : "system default";
-        setLiveDetail("liveDetailOutput", String(lbl).slice(0, 44));
-      } else {
-        setLiveDetail("liveDetailOutput", "system default");
-      }
-      // DSP engine (upstream WASM via js/briq-worklet.js, or WebAudio mirror fallback)
-      const ei = audioEngine.engineInfo;
-      if (!ei) {
-        setLiveDetail("liveDetailEngine", "—");
-      } else if (ei.kind === "worklet") {
-        const ctxExtraMs = ctx ? (((ctx.baseLatency || 0) + (ctx.outputLatency || 0)) * 1000) : 0;
-        const totMs = (ei.latencyMs || 0) + ctxExtraMs;
-        setLiveDetail("liveDetailEngine", `briq WASM ${ei.version} (${ei.variant}) · ${ei.effects} eff · lat ${ei.latencyMs ? ei.latencyMs.toFixed(1) + " ms" : "0 ms"} · tot ~${totMs.toFixed(1)} ms${ei.irFrames ? ` · IR ${ei.irFrames}` : ""}`);
-      } else {
-        setLiveDetail("liveDetailEngine", `WebAudio fallback${ei.reason ? ` — ${ei.reason}` : ""}`);
-      }
-      if (state.upmix71?.enabled) {
-        const ub = (typeof upmix71StageBackend === "function") ? upmix71StageBackend() : null;
-        setLiveDetail("liveDetailEngine", `${document.getElementById("liveDetailEngine")?.textContent || ""} · Virtual Surround exp${ub ? ` (${ub})` : ""}`);
-      }
-      // DSP graph stats
-      const branch = audioEngine.activeBranch;
-      if (branch) {
-        const patchKeys = audioEngine.activePatch ? Object.keys(audioEngine.activePatch).filter((k) => audioEngine.activePatch[k]).length : 0;
-        setLiveDetail("liveDetailGraph", `${branch.nodes.length} nodes · rebuild #${audioEngine.rebuildSeq} · ${patchKeys} patch pts`);
-      } else {
-        setLiveDetail("liveDetailGraph", "—");
-      }
-      // Heap (Chromium performance.memory)
-      try {
-        if (performance.memory) {
-          const usedMb = performance.memory.usedJSHeapSize / 1048576;
-          const limMb = performance.memory.jsHeapSizeLimit / 1048576;
-          setLiveDetail("liveDetailHeap", `${usedMb.toFixed(0)} / ${limMb.toFixed(0)} MB`);
-        } else {
-          setLiveDetail("liveDetailHeap", "n/a (browser)");
-        }
-      } catch (_) { setLiveDetail("liveDetailHeap", "n/a"); }
-      // Battery
-      const bat = liveRoutingState.battery;
-      setLiveDetail("liveDetailBattery", bat ? `${Math.round(bat.level * 100)}%${bat.charging ? " · charging" : " · discharging"}` : "n/a");
-      // Meter fps (measured from the live-input loop when active, else target)
-      const now = performance.now();
-      if (liveRoutingState.lastFpsTs) {
-        const dt = (now - liveRoutingState.lastFpsTs) / 1000;
-        if (dt >= 0.9) {
-          liveRoutingState.meterFpsMeasured = Math.round((liveRoutingState.meterFrames - liveRoutingState.lastFpsFrames) / dt);
-          liveRoutingState.lastFpsTs = now;
-          liveRoutingState.lastFpsFrames = liveRoutingState.meterFrames;
-        }
-      } else {
-        liveRoutingState.lastFpsTs = now;
-        liveRoutingState.lastFpsFrames = liveRoutingState.meterFrames;
-      }
-      setLiveDetail("liveDetailFps", liveRoutingState.active
-        ? `${liveRoutingState.meterFpsMeasured} fps (target ${effectiveLiveMeterFps()})`
-        : `target ${effectiveLiveMeterFps()} fps`);
-      maybeAutoSuspendContext();
-    }
-
-    // Cached-value guards (like setLiveDetail): this runs every 1 s while
-    // the Live tab is shown; unguarded writes feed style recalc and the
-    // Tailwind runtime observer even when nothing changed.
-    const liveLabelCache = {};
-    function setLiveLabel(id, txt) {
-      if (!id || liveLabelCache[id] === txt) return;
-      liveLabelCache[id] = txt;
-      const el = liveEl(id);
-      if (el && el.textContent !== txt) el.textContent = txt;
-    }
-    function setLiveClass(id, cls) {
-      if (!id || liveLabelCache[id] === cls) return;
-      liveLabelCache[id] = cls;
-      const el = liveEl(id);
-      if (el && el.className !== cls) el.className = cls;
-    }
-    function refreshLiveControlLabels() {
-      setLiveLabel("liveOutVolLabel", audioEngine.muted
-        ? "MUTE"
-        : `${audioEngine.outputGainDb >= 0 ? "+" : ""}${audioEngine.outputGainDb.toFixed(1)} dB`);
-      const volSlider = liveEl("liveOutVolSlider");
-      if (volSlider && document.activeElement !== volSlider) volSlider.value = String(audioEngine.outputGainDb);
-      setLiveLabel("liveMuteBtn", audioEngine.muted ? "Unmute" : "Mute");
-      setLiveLabel("liveDspToggleLabel", audioEngine.dspActive ? "DSP: ACTIVE (A/B)" : "DSP: BYPASSED (DRY)");
-      setLiveClass("liveDspToggleDot", "w-2 h-2 rounded-full " + (audioEngine.dspActive
-        ? "bg-emerald-300 shadow-[0_0_8px_rgba(110,231,183,0.9)]"
-        : "bg-amber-300"));
-      setLiveClass("liveDspToggleBtn", "lg-btn px-3 py-1.5 text-xs font-semibold flex items-center gap-1.5 " + (audioEngine.dspActive ? "lg-btn-emerald" : "lg-btn-amber"));
-      setLiveLabel("liveLimiterBtn", audioEngine.limiterEnabled ? "Limiter: ON" : "Limiter: OFF");
-      setLiveClass("liveLimiterBtnCls", audioEngine.limiterEnabled
-        ? "lg-btn lg-btn-indigo px-3 py-1.5 text-xs font-mono"
-        : "lg-btn px-3 py-1.5 text-xs font-mono text-slate-300");
-      const limBtn = liveEl("liveLimiterBtn");
-      if (limBtn && limBtn.className !== liveLabelCache.liveLimiterBtnCls) {
-        limBtn.className = liveLabelCache.liveLimiterBtnCls;
-      }
-    }
+    // Live details/labels: ui-core live_island.rs (window-registered).
 
     function initLivePowerAndDetails() {
       const prefs = loadLivePrefs();
@@ -1507,16 +1228,7 @@
       if (suspendChk) suspendChk.checked = prefs.suspendIdle !== false;
       liveRoutingState.lastActivityTs = performance.now();
 
-      try {
-        if (navigator.getBattery) {
-          navigator.getBattery().then((b) => {
-            liveRoutingState.battery = b;
-            const onBattChange = () => { applyLiveMeterFps(); refreshLiveDetails(); };
-            b.addEventListener("chargingchange", onBattChange);
-            b.addEventListener("levelchange", onBattChange);
-          }).catch(() => {});
-        }
-      } catch (_) {}
+      // Battery wiring: ui-core live_island.rs.
 
       rateSel?.addEventListener("change", () => {
         saveLivePrefs({ meterFps: parseInt(rateSel.value, 10) || 30 });
@@ -1598,21 +1310,16 @@
         liveClip.className = "lg-pill px-2.5 py-1 text-[10px] font-mono font-bold text-slate-400 shrink-0 transition cursor-pointer";
       });
 
+      liveRoutingState.sabAvailable = liveSabAvailable();
+      liveRoutingState.mstpAvailable = liveMstpAvailable();
       applyLiveMeterFps();
-      refreshLiveControlLabels();
-      refreshLiveDetails();
+      if (typeof refreshLiveControlLabels === "function") refreshLiveControlLabels();
+      if (typeof refreshLiveDetails === "function") refreshLiveDetails();
       // DOM readouts only exist on the Live tab; off-tab, only the cheap
       // idle auto-suspend check runs (refreshLiveDetails also calls it, but
       // keeping it here preserves auto-suspend on every tab).
-      setInterval(() => {
-        detectAndRecoverWedge();
-        maybeAutoSuspendContext();
-        if ((window.__uiActiveTab || "analyze") === "live") {
-          refreshLiveDetails();
-          refreshLiveControlLabels();
-        }
-      }, 1000);
-      maybeAutoStartLiveInput();
+      // 1 s tick (wedge/suspend calls + live-tab details/labels): ui-core live_island.rs.
+      window.addEventListener("load", () => { maybeAutoStartLiveInput(); });
     }
 
     window.dumpWedgeLog = dumpWedgeLog;

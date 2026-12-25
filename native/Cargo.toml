@@ -1,19 +1,47 @@
 # MyBRIR Rust workspace (T8 Phase 1, 2026-12-25): member crates keep their
 # own lib.rs and build.sh outputs; this file only pins shared dependency
 # versions and the common release profile (identical in every member).
-# ui-core has no manifest yet and is intentionally not a member.
+# ui-core (R0, 2026-12-25): Leptos CSR bin crate built by trunk; member
+# for shared pins/lockfile, but excluded from default-members so plain
+# `cargo build` in the workspace never tries to host-build the UI.
 [workspace]
 resolver = "2"
-members = ["app-core", "ash-core", "briq", "mybrir", "upmix71"]
+members = ["app-core", "ash-core", "briq", "mybrir", "upmix71", "ui-core", "sw-core"]
+default-members = ["app-core", "ash-core", "briq", "mybrir", "upmix71"]
 
 [workspace.dependencies]
 rustfft = { version = "6.4", default-features = false }
 realfft = { version = "3.5", default-features = false }
 wide = { version = "1.8", default-features = false }
-serde_json = { version = "1", default-features = false, features = ["std", "float_roundtrip"] }
+serde_json = { version = "1", default-features = false, features = ["std", "float_roundtrip", "preserve_order"] }
 talc = "5"
 hdf5-pure = "0.47"
 base64 = "0.22"
+# UI only (wasm-bindgen cold path per owner directive): latest stable at
+# scaffold time; 0.9 is still rc. Bump deliberately with a trunk build.
+leptos = { version = "0.8.23", features = ["csr"] }
+# app-core R1: rkyv data assets + rexie IDB (wasm-bindgen cold path only,
+# behind app-core's `idb` feature; the main artifact stays raw extern "C").
+# wasm-bindgen exact-pinned to the CLI version used by app-core/build.sh.
+rkyv = { version = "0.8.18", features = ["alloc", "std"] }
+rkyv_derive = "0.8.18"
+serde = { version = "1.0.230", features = ["derive"] }
+wasm-bindgen = "=0.2.131"
+wasm-bindgen-futures = "0.4"
+rexie = "0.6.2"
+# R4 islands (web-sys DOM wiring for theme/intro takeover; SW crate in R5
+# adds its own feature set on the same pins).
+web-sys = { version = "0.3", features = [
+    "Window", "Document", "Element", "HtmlElement", "HtmlInputElement",
+    "MediaQueryList", "DomTokenList", "CssStyleDeclaration", "NodeList",
+    "EventTarget", "KeyboardEvent", "Location", "Storage", "HtmlButtonElement", "Node",
+    "WorkerGlobalScope", "ServiceWorkerGlobalScope", "ExtendableEvent", "FetchEvent",
+    "CacheStorage", "Cache", "Clients", "Request", "Response", "Url",
+    "WorkerLocation", "RequestMode", "UrlSearchParams",
+    "CanvasRenderingContext2d", "HtmlCanvasElement", "CanvasGradient", "TextMetrics",
+    "ResizeObserver", "DomRectReadOnly", "DomRect",
+] }
+js-sys = "0.3"
 
 [profile.release]
 opt-level = 3

@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>MyBRIR ui-core (R4 standalone)</title>
+    <style>
+      body { background: #0b1120; color: #e2e8f0; font-family: system-ui, sans-serif; }
+      .lg-input { background: #1e293b; color: #e2e8f0; border: 1px solid rgba(255,255,255,.15); border-radius: 8px; }
+      .lg-btn { background: rgba(255,255,255,.06); border: 1px solid rgba(255,255,255,.15); border-radius: 8px; cursor: pointer; }
+      .lg-pill { background: rgba(192,132,252,.15); border-radius: 999px; }
+      .lg-subcard { background: rgba(255,255,255,.03); border: 1px solid rgba(255,255,255,.08); border-radius: 16px; }
+      .flex { display: flex; } .flex-wrap { flex-wrap: wrap; } .items-center { align-items: center; }
+      .justify-between { justify-content: space-between; }
+      .gap-2 { gap: .5rem; } .gap-2\.5 { gap: .625rem; } .gap-1\.5 { gap: .375rem; }
+      .overflow-hidden { overflow: hidden; } .overflow-x-auto { overflow-x: auto; }
+      table { border-collapse: collapse; }
+    </style>
+    <!-- Trunk entry template for the ui-core bin crate. NOT the served app
+         shell (repo-root index.html); this file only exists so trunk can
+         emit a standalone dist into vendor/ui-core/. -->
+    <!-- wasm-opt needs explicit feature enables for rustc's bulk-memory
+         output (trunk passes none by default; same flag set as the
+         scalar app-core build in native/mybrir/build.sh). -->
+    
+<script type="module">
+import init, * as bindings from './ui-core.js';
+
+window.wasmBindings = bindings;
+
+let wasm;
+try {
+
+    wasm = await init({ module_or_path: './ui-core_bg.wasm' });
+} catch (error) {
+    dispatchEvent(new CustomEvent("TrunkApplicationStartupFailed", {detail: {error}}));
+    throw error;
+}
+
+
+dispatchEvent(new CustomEvent("TrunkApplicationStarted", {detail: {wasm}}));
+
+</script>
+  <link rel="modulepreload" href="./ui-core.js" crossorigin="anonymous" integrity="sha384-lZ6UpnDMOJnn44XOyY7VYjA6kS3+friQ2tIs0Vsiwe7vS2yVQpg372CDiHLv3bW2"><link rel="preload" href="./ui-core_bg.wasm" crossorigin="anonymous" integrity="sha384-GkVtr5Nc8E1scvMK9vIzZNpKFEttedZq0w/10nEiDVxz97NyNvffvOSuGLmnEzKW" as="fetch" type="application/wasm"></head>
+  <body></body>
+</html>

@@ -1,0 +1,11 @@
+# Trunk config for ui-core (invoked via build.sh from this directory).
+# dist is relative to this file's directory: repo-root vendor/ui-core/.
+# public_url "." keeps asset references relative so the standalone dist
+# can be served under vendor/ui-core/ by any static server.
+[build]
+target = "index.html"
+dist = "../../vendor/ui-core"
+public_url = "."
+# Stable asset names (no content hash): tests/abi-inventory.txt freezes
+# vendor/ binary names, and hash churn would dirty it on every build.
+filehash = false

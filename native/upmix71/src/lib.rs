@@ -18,6 +18,7 @@
 //! convolver.rs). No allocation happens in `process`.
 
 mod convolver;
+mod params;
 
 // talc dynamic WASM allocator (replaces dlmalloc in the shipped build;
 // host tests keep the system allocator via the cfg).

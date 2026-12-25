@@ -94,17 +94,13 @@
     });
 
     document.getElementById("zoomInBtn").addEventListener("click", () => {
-      const yMid = 0.5 * (state.yMin + state.yMax);
-      const yHalf = Math.max(2, (state.yMax - state.yMin) * 0.38);
-      state.yMin = yMid - yHalf;
-      state.yMax = yMid + yHalf;
+      const rz = (typeof appGraphZoomY === "function") ? appGraphZoomY(state.yMin, state.yMax, true) : null;
+      if (rz) { state.yMin = rz[0]; state.yMax = rz[1]; }
       renderCanvas();
     });
     document.getElementById("zoomOutBtn").addEventListener("click", () => {
-      const yMid = 0.5 * (state.yMin + state.yMax);
-      const yHalf = Math.min(60, (state.yMax - state.yMin) * 0.65);
-      state.yMin = yMid - yHalf;
-      state.yMax = yMid + yHalf;
+      const rz = (typeof appGraphZoomY === "function") ? appGraphZoomY(state.yMin, state.yMax, false) : null;
+      if (rz) { state.yMin = rz[0]; state.yMax = rz[1]; }
       renderCanvas();
     });
     function resetGraphView() {
@@ -183,16 +179,8 @@
       if (state.graphToolMode !== "eq") return null;
       const { pad, plotW, plotH } = getPlotGeometry(rect);
       const handles = getMainCorrectionsActiveHandles(pad, plotW, plotH);
-      let best = null;
-      let bestDist = 13.0;
-      for (const h of handles) {
-        const d = Math.hypot(mx - h.x, my - h.y);
-        if (d < bestDist) {
-          bestDist = d;
-          best = h;
-        }
-      }
-      return best;
+      const rustIdx = (typeof appGraphNearest === "function") ? appGraphNearest(mx, my, handles) : null;
+      return rustIdx !== null && rustIdx >= 0 ? (handles[rustIdx] || null) : null;
     }
 
     frCanvas.addEventListener("contextmenu", (e) => {
@@ -322,12 +310,9 @@
         !inPlot;
 
       if (!wantsPan && e.button === 0 && inPlot) {
-        const logMin = Math.log10(state.fMin);
-        const logMax = Math.log10(state.fMax);
-        const fracX = Math.max(0, Math.min(1, (mx - pad.left) / plotW));
-        const fracY = Math.max(0, Math.min(1, (my - pad.top) / plotH));
-        const cursorFreq = Math.pow(10, logMin + fracX * (logMax - logMin));
-        const cursorDb = state.yMax - fracY * (state.yMax - state.yMin);
+        const cursorFreq = (typeof appGraphXToFreq === "function") ? appGraphXToFreq(mx, state.fMin, state.fMax, rect.width) : null;
+        const cursorDb = (typeof appGraphYToDb === "function") ? appGraphYToDb(my, state.yMin, state.yMax, rect.height) : null;
+        if (cursorFreq === null || cursorDb === null) return;
 
         const hit = hitTestMainCorrectionsHandle(mx, my, rect);
         if (hit) {
@@ -389,16 +374,19 @@
         if (stage && stage.parameters) {
           const p = stage.parameters;
           const b = eqDragState.bandIdx;
-          const logMin = Math.log10(state.fMin);
-          const logMax = Math.log10(state.fMax);
-          const fracX = Math.max(0, Math.min(1, (mx - pad.left) / plotW));
-          const fracY = Math.max(-0.25, Math.min(1.25, (my - pad.top) / plotH));
-
-          const rawFreq = Math.pow(10, logMin + fracX * (logMax - logMin));
-          const clampedFreq = Math.max(20, Math.min(20000, rawFreq));
+          const rustFreqDrag = (typeof appGraphXToFreq === "function")
+            ? appGraphXToFreq(
+                Math.max(pad.left, Math.min(pad.left + plotW, mx)),
+                state.fMin, state.fMax, rect.width) : null;
+          if (rustFreqDrag === null) return;
+          const clampedFreq = Math.max(20, Math.min(20000, rustFreqDrag));
           const cleanFreq = clampedFreq < 100 ? Math.round(clampedFreq * 2) / 2 : Math.round(clampedFreq);
 
-          const cursorDb = state.yMax - fracY * (state.yMax - state.yMin);
+          const cursorDb = (typeof appGraphYToDb === "function")
+            ? appGraphYToDb(
+                Math.max(pad.top - 0.25 * plotH, Math.min(pad.top + 1.25 * plotH, my)),
+                state.yMin, state.yMax, rect.height) : null;
+          if (cursorDb === null) return;
           const deltaDb = cursorDb - eqDragState.startDb;
           const newGain = Math.max(-30, Math.min(30, Math.round((eqDragState.startGain + deltaDb) * 10) / 10));
 
@@ -415,19 +403,15 @@
       if (isDraggingCanvas) {
         const dx = e.clientX - dragStartX;
         const dy = e.clientY - dragStartY;
-        const logSpan = dragStartLogMax - dragStartLogMin;
-        const dLog = -(dx / plotW) * logSpan;
-        let nLogMin = dragStartLogMin + dLog;
-        let nLogMax = dragStartLogMax + dLog;
-        if (nLogMin < Math.log10(20)) { nLogMin = Math.log10(20); nLogMax = nLogMin + logSpan; }
-        if (nLogMax > Math.log10(20000)) { nLogMax = Math.log10(20000); nLogMin = nLogMax - logSpan; }
-        state.fMin = Math.pow(10, nLogMin);
-        state.fMax = Math.pow(10, nLogMax);
-
-        const ySpan = dragStartYMax - dragStartYMin;
-        const dDb = (dy / plotH) * ySpan;
-        state.yMin = dragStartYMin + dDb;
-        state.yMax = dragStartYMax + dDb;
+        const rustPan = (typeof appGraphPan === "function")
+          ? appGraphPan(Math.pow(10, dragStartLogMin), Math.pow(10, dragStartLogMax), dragStartYMin, dragStartYMax, dx, dy, plotW, plotH)
+          : null;
+        if (rustPan) {
+          state.fMin = rustPan[0];
+          state.fMax = rustPan[1];
+          state.yMin = rustPan[2];
+          state.yMax = rustPan[3];
+        }
         renderCanvas();
         return;
       }
@@ -448,8 +432,8 @@
           ? "crosshair"
           : "grab";
 
-      const frac = (mx - pad.left) / plotW;
-      const hoverF = Math.pow(10, Math.log10(state.fMin) + frac * (Math.log10(state.fMax) - Math.log10(state.fMin)));
+      const hoverF = (typeof appGraphXToFreq === "function") ? appGraphXToFreq(mx, state.fMin, state.fMax, rect.width) : null;
+      if (hoverF === null) return;
       let bestIdx = Math.round((Math.log(hoverF / 20.0) / Math.log(1000.0)) * (GRID_SIZE - 1));
       bestIdx = Math.max(0, Math.min(GRID_SIZE - 1, bestIdx));
       state.hoverIdx = bestIdx;

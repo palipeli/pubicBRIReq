@@ -60,6 +60,7 @@
       const ae = audioEngine;
       if (!ae.ctx || !ae.fftAnalyser || !ae.outputGainNode) return;
       const want = (window.__uiActiveTab || "analyze") === "analyze"
+        && !document.hidden
         && !!(typeof state !== "undefined" && state.visibleCurves && state.visibleCurves.liveFft);
       if (want && !ae.fftTapConnected) {
         const finalOut = ae.limiterEnabled ? ae.limiterNode : ae.outputGainNode;
@@ -83,7 +84,7 @@
       // reading (passive tap: audio path itself is unaffected).
       const playingNow = (typeof isLiveInputActive === "function" && isLiveInputActive())
         || (typeof audioEl !== "undefined" && !audioEl.paused && !audioEl.ended && ae.trackLoaded);
-      const want = (window.__uiActiveTab || "analyze") !== "mushra" && playingNow;
+      const want = (window.__uiActiveTab || "analyze") !== "mushra" && playingNow && !document.hidden;
       if (want && !ae.meterTapConnected) {
         try { ae.meterSplitter.connect(ae.analyserL, 0); } catch (_) {}
         try { ae.meterSplitter.connect(ae.analyserR, 1); } catch (_) {}
@@ -119,16 +120,12 @@
     function readLiveCtxPrefs() {
       const dflt = { sampleRate: 48000, latencyHint: "interactive" };
       try {
-        const raw = localStorage.getItem("pubic.settings.v1");
-        if (!raw) return dflt;
-        const controls = JSON.parse(raw)?.controls || {};
-        const sr = parseInt(controls.liveCtxSampleRateSelect?.v, 10);
-        const lh = String(controls.liveLatencyHintSelect?.v || "");
-        return {
-          sampleRate: [44100, 48000, 96000].includes(sr) ? sr : dflt.sampleRate,
-          latencyHint: ["interactive", "playback", "balanced", "default"].includes(lh) ? lh : dflt.latencyHint
-        };
-      } catch (_) { return dflt; }
+        if (typeof appLiveCtxPrefs === "function") {
+          const rustPrefs = appLiveCtxPrefs(localStorage.getItem("pubic.settings.v1"));
+          if (rustPrefs) return rustPrefs;
+        }
+      } catch (_) {}
+      return dflt;
     }
 
     function ensureAudioContextInitialized() {
@@ -455,6 +452,11 @@
       const liveClipLed = document.getElementById("liveClipLed");
 
       let meterWasPlaying = false;
+      // Silence-adaptive cadence: while playing but below -90 dBFS for
+      // >2 s (or while the document is hidden) the chain drops to 10 fps
+      // instead of the configured meter rate — nobody can see 30 fps
+      // meters on silence or on a background tab.
+      let lastAudibleTs = performance.now();
       // DOM write guards: identical transform/text writes still trigger
       // style recalc + the Tailwind runtime observer, so cache last values.
       const barCache = new Map(), textCache = new Map();
@@ -486,8 +488,10 @@
         syncMeterTap();
 
         // 1. Stereo Peak dBFS Meter — skipped entirely while idle (one final
-        //    pass on the playing->stopped transition writes the rest state).
-        if (isPlaying || meterWasPlaying) {
+        //    pass on the playing->stopped transition writes the rest state)
+        //    and while hidden (taps are disconnected then; reads resume on
+        //    the first visible tick, incl. the pending rest-state pass).
+        if ((isPlaying || meterWasPlaying) && !document.hidden) {
         meterWasPlaying = isPlaying;
         audioEngine.analyserL.getFloatTimeDomainData(audioEngine.meterTimeBufL);
         audioEngine.analyserR.getFloatTimeDomainData(audioEngine.meterTimeBufR);
@@ -498,6 +502,7 @@
           if (al > peakL) peakL = al;
           if (ar > peakR) peakR = ar;
         }
+        if (peakL > 3.2e-5 || peakR > 3.2e-5) lastAudibleTs = ts;
         const dbfsL = peakL > 1e-6 ? 20.0 * Math.log10(peakL) : -96.0;
         const dbfsR = peakR > 1e-6 ? 20.0 * Math.log10(peakR) : -96.0;
         const pctL = Math.max(0, Math.min(100, ((dbfsL + 60) / 60) * 100));
@@ -537,28 +542,24 @@
         // one wake-up per meter frame instead of a second parallel chain.
         if (typeof window.__liveInputMeterTick === "function") window.__liveInputMeterTick(ts);
 
-        // 2. Faint Real-Time Post-DSP Playback FFT Spectrum (throttled to ~20 fps).
+        // 2. Faint Real-Time Post-DSP Playback FFT Spectrum (throttled to ~10 fps).
         // Gated on the Analyze tab being visible: a full graph redraw at
         // 30 fps is the dominant tab CPU while the Live/MUSHRA tab is shown.
         // Meters above keep running; returning to Analyze redraws via js/ui-tabs.js.
-        if (state.visibleCurves.liveFft && ts - audioEngine.lastFftDrawTs >= 50
+        if (state.visibleCurves.liveFft && ts - audioEngine.lastFftDrawTs >= 100
+          && !document.hidden
           && (window.__uiActiveTab || "analyze") === "analyze") {
           audioEngine.lastFftDrawTs = ts;
           if (isPlaying) {
             audioEngine.fftAnalyser.getFloatFrequencyData(audioEngine.fftBinsBuf);
             const bins = audioEngine.fftBinsBuf;
-            const nBins = bins.length;
             const binHz = audioEngine.ctx.sampleRate / audioEngine.fftAnalyser.fftSize;
-            for (let i = 0; i < GRID_SIZE; i++) {
-              const exactBin = freqGrid[i] / binHz;
-              const b0 = Math.max(0, Math.min(nBins - 1, Math.floor(exactBin)));
-              const b1 = Math.min(nBins - 1, b0 + 1);
-              const frac = exactBin - b0;
-              const val = bins[b0] * (1 - frac) + bins[b1] * frac;
-              state.liveFftGrid[i] = isFinite(val) ? val : -120.0;
+            const rustMapped = (typeof appGraphFftMap === "function")
+              ? appGraphFftMap(bins, freqGrid, binHz, state.liveFftGrid) : null;
+            if (rustMapped) {
+              state.liveFftActive = true;
+              renderCanvas();
             }
-            state.liveFftActive = true;
-            renderCanvas();
           } else if (state.liveFftActive) {
             let maxVal = -120;
             for (let i = 0; i < GRID_SIZE; i++) {
@@ -576,7 +577,11 @@
         if (!isPlaying && !meterWasPlaying && !state.liveFftActive) {
           audioEngine.meterRafId = null;
         } else {
-          audioEngine.meterRafId = setTimeout(tick, meterGap);
+          const silentLong = isPlaying && ts - lastAudibleTs > 2000;
+          const rustGap = (typeof appMeterGapMs === "function")
+            ? appMeterGapMs(window.__liveMeterFps || 0, document.hidden, silentLong) : null;
+          const gap = rustGap !== null ? rustGap : meterGap;
+          audioEngine.meterRafId = setTimeout(tick, gap);
         }
       };
 

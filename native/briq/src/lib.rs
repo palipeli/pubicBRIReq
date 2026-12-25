@@ -831,6 +831,14 @@ struct Scratch {
 struct Engine {
     sample_rate: f64,
     ops: Vec<Op>,
+    /// Consecutive all-zero input frames seen by `process` (saturating).
+    /// Drives the engine silence bypass: once the run covers every op's
+    /// tail span and all recursive states have decayed, skipping the ops
+    /// is exact (state is flushed zero; omitted zero frames are inert).
+    silent_run: u64,
+    /// Longest flush span over all ops (IR tail + stage spans, delay-line
+    /// lengths, pre/dry delay lengths) in frames. See `Op::tail_frames`.
+    tail_frames: u64,
 }
 
 static mut ENGINE: Option<Engine> = None;
@@ -962,6 +970,7 @@ pub extern "C" fn debug_ir(index: u32) -> f64 {
 #[no_mangle]
 pub extern "C" fn reset() {
     let Some(engine) = engine() else { return };
+    engine.silent_run = 0;
     for op in &mut engine.ops {
         op.reset();
     }
@@ -1041,9 +1050,38 @@ pub unsafe extern "C" fn process(in_ptr: *const f32, out_ptr: *mut f32, frames: 
             .copy_from_slice(&src[c * MAX_FRAMES..c * MAX_FRAMES + frames]);
     }
     if let Some(engine) = engine() {
-        let mut scratch = Scratch { audio: [0.0; MAX_CHANNELS * MAX_FRAMES] };
-        for op in &mut engine.ops {
-            op.process(&mut buf, MAX_CHANNELS, frames, &mut scratch, engine.sample_rate);
+        // Engine silence bypass: with an all-zero input block, a silent run
+        // covering every op's tail span, all recursive states decayed below
+        // SILENCE_STATE_EPS and no ramp pending, every op would map the
+        // zero block to itself — skip the loop (state flushed to exact
+        // zero first, so frozen state stays identical to processed zeros).
+        // Any nonzero sample, pending ramp or undecayed state returns to
+        // the normal path immediately. `buf` already holds the zero input,
+        // so the output copy below emits zeros unchanged.
+        let input_silent = (0..MAX_CHANNELS).all(|c| {
+            block_all_zero(&buf[c * MAX_FRAMES..c * MAX_FRAMES + frames])
+        });
+        let bypass = if input_silent {
+            // Gate on the run completed by *previous* blocks: the tail
+            // frames must have been processed through the ops (flushing
+            // delay lines/convolver rings) before any block is skipped.
+            let ready = engine.silent_run >= engine.tail_frames
+                && engine.ops.iter().all(|op| op.ramps_idle() && op.states_silent());
+            engine.silent_run = engine.silent_run.saturating_add(frames as u64);
+            ready
+        } else {
+            engine.silent_run = 0;
+            false
+        };
+        if bypass {
+            for op in &mut engine.ops {
+                op.flush_silent_states();
+            }
+        } else {
+            let mut scratch = Scratch { audio: [0.0; MAX_CHANNELS * MAX_FRAMES] };
+            for op in &mut engine.ops {
+                op.process(&mut buf, MAX_CHANNELS, frames, &mut scratch, engine.sample_rate);
+            }
         }
     }
     let dst = core::slice::from_raw_parts_mut(out_ptr, MAX_CHANNELS * MAX_FRAMES);
@@ -1143,7 +1181,8 @@ fn parse_program(bytes: &[u8]) -> Option<Engine> {
         }
     }
     unsafe { IR_STAGING = Vec::new() };
-    Some(Engine { sample_rate, ops })
+    let tail_frames = ops.iter().map(Op::tail_frames).max().unwrap_or(0);
+    Some(Engine { sample_rate, ops, silent_run: 0, tail_frames })
 }
 
 impl<'a> Reader<'a> {
@@ -1469,6 +1508,91 @@ impl Op {
                 }
             }
             Op::Mute { .. } | Op::Polarity { .. } => {}
+        }
+    }
+
+    /// Frames of all-zero input after which this op's finite-history state
+    /// (convolver spectra/rings, delay lines) is guaranteed flushed.
+    /// Recursive (biquad/one-pole) state is gated separately by
+    /// `states_silent`, since its decay has no finite horizon.
+    fn tail_frames(&self) -> u64 {
+        match self {
+            Op::Ir { op, .. } => {
+                op.convolver.tail_frames() + op.pre_len as u64 + op.dry_len as u64
+            }
+            Op::Delay { op, .. } | Op::TimeAlign { op, .. } => op.max_samples as u64,
+            Op::Crossfeed { op, .. } => op.delay_l.len() as u64,
+            _ => 0,
+        }
+    }
+
+    /// True when no coefficient/gain/delay ramp is mid-transition. A ramp
+    /// advancing on silent input only matters for coefficient timing, so
+    /// the engine bypass requires every ramp idle (patch_params reopens
+    /// normal processing by setting `remaining > 0`).
+    fn ramps_idle(&self) -> bool {
+        match self {
+            Op::Volume { gain, .. } | Op::Balance { gain, .. } | Op::Blend { gain, .. } => {
+                gain.remaining == 0
+            }
+            Op::Tilt { op, .. } => op.low.remaining == 0 && op.high.remaining == 0,
+            Op::Peq { op, .. } => {
+                op.master.remaining == 0 && op.bands.iter().all(|b| b.ramp.remaining == 0)
+            }
+            Op::Crossfeed { op, .. } => op.delay.remaining == 0,
+            Op::Matrix { op, .. } => op.mid.remaining == 0 && op.side.remaining == 0,
+            Op::Delay { op, .. } | Op::TimeAlign { op, .. } => op.delay.remaining == 0,
+            Op::HiPass { ramp, .. } | Op::LoPass { ramp, .. } => ramp.remaining == 0,
+            Op::Ir { op, .. } => {
+                op.wet.remaining == 0 && op.dry.remaining == 0 && op.pre_ramp.remaining == 0
+            }
+            Op::Mute { .. } | Op::Polarity { .. } => true,
+        }
+    }
+
+    /// True when every recursive (infinite-history) state is below the
+    /// silence threshold (`SILENCE_STATE_EPS`, cf. `state_is_silent`).
+    /// Finite-history state (delay lines, convolver) is covered by the
+    /// engine's `tail_frames` gate instead.
+    fn states_silent(&self) -> bool {
+        match self {
+            Op::Tilt { op, .. } => op.states.iter().all(state_is_silent),
+            Op::Peq { op, .. } => op.states.iter().all(state_is_silent),
+            Op::Crossfeed { op, .. } => {
+                op.lp_l.abs() < SILENCE_STATE_EPS && op.lp_r.abs() < SILENCE_STATE_EPS
+            }
+            Op::HiPass { states, .. } | Op::LoPass { states, .. } => {
+                states.iter().all(state_is_silent)
+            }
+            _ => true,
+        }
+    }
+
+    /// Flushes recursive state to exact zero. Called on entering the
+    /// engine silence bypass (states already below `SILENCE_STATE_EPS`),
+    /// matching the per-stage silence flushes in `filter_lanes`/tilt.
+    fn flush_silent_states(&mut self) {
+        match self {
+            Op::Tilt { op, .. } => {
+                for s in &mut op.states {
+                    *s = BState::default();
+                }
+            }
+            Op::Peq { op, .. } => {
+                for s in &mut op.states {
+                    *s = BState::default();
+                }
+            }
+            Op::Crossfeed { op, .. } => {
+                op.lp_l = 0.0;
+                op.lp_r = 0.0;
+            }
+            Op::HiPass { states, .. } | Op::LoPass { states, .. } => {
+                for s in states {
+                    *s = BState::default();
+                }
+            }
+            _ => {}
         }
     }
 
@@ -2106,8 +2230,12 @@ mod alloc_guard_tests {
     /// growth stall / priority inversion. The whole chain (volume, PEQ,
     /// tilt, crossfeed, IR convolver with a 512-frame IR) is warmed up
     /// first so lazy one-time setup is excluded, then guarded.
+    // The engine tests below share the global ENGINE static; serialize them.
+    static ENGINE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn process_and_patch_do_not_allocate() {
+        let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let doc = br#"{"version":1,"chain":[
             {"id":"v","type":"Volume","channel":"all","parameters":{"volume":-3}},
             {"id":"p","type":"FifteenBandPEQ","channel":"all","parameters":{"masterGain":1,
@@ -2154,5 +2282,67 @@ mod alloc_guard_tests {
         assert_eq!(patch_params(3, 0, xf.as_ptr(), 1), 0);
         let n = alloc_counter::stop();
         assert_eq!(n, 0, "process/patch_params allocated {n} time(s)");
+    }
+
+    /// Engine silence bypass: after a long all-zero run (past every tail
+    /// span, so the bypass engages), output must be exactly zero, and a
+    /// repeated impulse must reproduce the first impulse's response —
+    /// frozen/flushed state must not shift or resurrect tail samples.
+    #[test]
+    fn silence_bypass_preserves_tail_and_resume() {
+        let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let doc = br#"{"version":1,"chain":[
+            {"id":"v","type":"Volume","channel":"all","parameters":{"volume":-3}},
+            {"id":"p","type":"FifteenBandPEQ","channel":"all","parameters":{"masterGain":1,
+             "frequencies":[1000],"gains":[3],"qValues":[1.4],"enabledBands":[true],"filterTypes":["peaking"]}},
+            {"id":"t","type":"TiltEQ","channel":"all","parameters":{"pivotFrequency":1000,"slope":2}},
+            {"id":"x","type":"CrossfeedFilter","channel":"all","parameters":{"level":-12,"delay":0.3,"lowPassFrequency":700}},
+            {"id":"i","type":"IRReverb","channel":"all","parameters":{"wetLevel":-15,"dryLevel":0}}
+        ]}"#;
+        let compiled = compiler::compile_program(doc, 48000.0, 2, 512, -1).unwrap();
+        let ir_ptr = ir_reserve(2 * 512);
+        assert!(!ir_ptr.is_null());
+        let ir = unsafe { core::slice::from_raw_parts_mut(ir_ptr, 2 * 512) };
+        for v in ir.iter_mut() { *v = 0.0; }
+        ir[0] = 1.0;
+        ir[7] = 0.3;
+        ir[512] = 0.8;
+        ir[512 + 300] = 0.2;
+        let prog = unsafe { &mut *core::ptr::addr_of_mut!(PROGRAM) };
+        prog[..compiled.bytes.len()].copy_from_slice(&compiled.bytes);
+        assert_eq!(load_program(compiled.bytes.len() as u32), 0);
+
+        let frames = 128u32;
+        let mut impulse = [0.0f32; MAX_CHANNELS * MAX_FRAMES];
+        let mut zero = [0.0f32; MAX_CHANNELS * MAX_FRAMES];
+        impulse[0] = 1.0;
+        impulse[MAX_FRAMES] = 0.7;
+        let run = |input: &[f32; MAX_CHANNELS * MAX_FRAMES], blocks: usize| -> Vec<[f32; MAX_CHANNELS * MAX_FRAMES]> {
+            let mut out = [0.0f32; MAX_CHANNELS * MAX_FRAMES];
+            let mut captured = Vec::with_capacity(blocks);
+            for _ in 0..blocks {
+                unsafe { process(input.as_ptr(), out.as_mut_ptr(), frames) };
+                captured.push(out);
+            }
+            captured
+        };
+        // Warm up lazy state, let it decay, then capture the reference
+        // impulse response from a settled (zero) state.
+        let _ = run(&impulse, 4);
+        let _ = run(&zero, 400);
+        let first = run(&impulse, 16);
+        // Long silence: output must reach exact zero and stay there.
+        let silence = run(&zero, 400);
+        assert!(
+            silence[200..].iter().all(|b| b.iter().all(|&v| v == 0.0)),
+            "silent-run output did not reach exact zero"
+        );
+        // Second impulse after the bypassed silence: same response.
+        let second = run(&impulse, 16);
+        for (a, b) in first.iter().zip(second.iter()) {
+            for (x, y) in a.iter().zip(b.iter()) {
+                assert!((x - y).abs() < 1e-5, "resume response diverged: {x} vs {y}");
+            }
+        }
     }
 }

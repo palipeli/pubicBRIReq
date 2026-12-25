@@ -4,6 +4,7 @@
 //! All FFI entrypoints borrow linear-memory slices directly without
 //! intermediate `.to_vec()` clones to minimize peak WASM heap growth.
 
+mod analyze_chain;
 mod analyzer;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 mod dfsoa;

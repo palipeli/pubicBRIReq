@@ -327,9 +327,10 @@
       throw lastErr || new Error(`ASH fetch failed: ${url}`);
     }
 
-    const ASH_CURATED_SPACES = (typeof ASH_BUILTIN_SPACES !== "undefined" && Array.isArray(ASH_BUILTIN_SPACES))
-      ? ASH_BUILTIN_SPACES
-      : [{ id: "AS-148", code: "AS-148", name: "Anechoic Chamber - AS-148", category: "anechoic", col1: "Anechoic", col2: "", rt60: 0.0, fCrossover: 0, orderCrossover: 9, fadeStart: 0, lowRt60: true, path: null }];
+    // Built-in catalog seed; the full v4.2.2 list refreshes from the
+    // app-core rkyv archive (appCatalogSpaces/Datasets) at boot via
+    // refreshAshCuratedCatalog() — js/ash-catalog.js payload deleted.
+    let ASH_CURATED_SPACES = [{ id: "AS-148", code: "AS-148", name: "Anechoic Chamber - AS-148", category: "anechoic", col1: "Anechoic", col2: "", rt60: 0.0, fCrossover: 0, orderCrossover: 9, fadeStart: 0, lowRt60: true, path: null }];
 
     function buildDatasetsFromTuples(tupleMap) {
       const expand = (groups) => (groups || []).map((g) => ({
@@ -350,11 +351,9 @@
       };
     }
 
-    const ASH_CURATED_DATASETS = (typeof ASH_BUILTIN_DATASET_TUPLES !== "undefined")
-      ? buildDatasetsFromTuples(ASH_BUILTIN_DATASET_TUPLES)
-      : { dummy: [], human: [] };
+    let ASH_CURATED_DATASETS = { dummy: [], human: [] };
 
-    const ASH_NPY_BY_SHORT = (() => {
+    function buildNpyByShort() {
       const map = new Map();
       for (const grp of [...ASH_CURATED_DATASETS.dummy, ...ASH_CURATED_DATASETS.human]) {
         for (const l of grp.listeners) {
@@ -362,7 +361,28 @@
         }
       }
       return map;
-    })();
+    }
+    let ASH_NPY_BY_SHORT = buildNpyByShort();
+
+    async function refreshAshCuratedCatalog() {
+      try { if (typeof initAppCore === "function") await initAppCore(); } catch (_) {}
+      if (typeof appCatalogSpaces !== "function") return;
+      const spaces = appCatalogSpaces();
+      if (Array.isArray(spaces) && spaces.length) ASH_CURATED_SPACES = spaces;
+      if (typeof appCatalogDatasets === "function") {
+        const dummy = appCatalogDatasets(0), human = appCatalogDatasets(1);
+        if (Array.isArray(dummy) && Array.isArray(human) && (dummy.length || human.length)) {
+          ASH_CURATED_DATASETS = buildDatasetsFromTuples({ dummy, human });
+          ASH_NPY_BY_SHORT = buildNpyByShort();
+        }
+      }
+      if (!ashState.catalogLoaded) {
+        ashState.spaces = [...ASH_CURATED_SPACES];
+        ashState.datasets = ASH_CURATED_DATASETS;
+        populateAshSpaceSelect();
+        populateAshDatasetSelect();
+      }
+    }
 
     const ashState = {
       catalogLoaded: false,

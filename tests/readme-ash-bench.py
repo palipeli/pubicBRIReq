@@ -116,6 +116,10 @@ async ([reps, warm]) => {
   const times = [];
   let frames = 0;
   for (let i = 0; i < reps + warm; i++) {
+    // Cold synthesis per rep (upstream has no cross-call reuse): drop the
+    // prepared-grid/room/target-FIR reuse caches so every rep rebuilds
+    // the HRIR grid like generate_integrated_brir does per call.
+    try { ashPrepared = ashRoomCache = ashTargetFirCache = null; } catch (_) {}
     const t = performance.now();
     await synthesizeAsh4chBrir();
     const dt = (performance.now() - t) / 1000;

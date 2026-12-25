@@ -27,7 +27,6 @@
       "brirExportScale", "brirMaxAmpEst", "brirAvgMagBLf", "brirCropSamples", "brirProvenance"
     ];
     const UNDO_STACK_MAX = 30;
-    const UNDO_COALESCE_MS = 1200;
 
     const undoStack = [];
     const redoStack = [];
@@ -101,17 +100,8 @@
     }
 
     function undoDiffLabel(prev, cur) {
-      if (prev.chRef !== cur.chRef || prev.b.brirFileName !== cur.b.brirFileName || prev.b.brirLoaded !== cur.b.brirLoaded) {
-        return cur.b.brirLoaded ? "BRIR load / synthesis" : "BRIR unload";
-      }
-      const pj = prev.j, cj = cur.j;
-      if (pj.presetFileName !== cj.presetFileName) return "preset load";
-      if (JSON.stringify(pj.preset) !== JSON.stringify(cj.preset)) return "EQ / pipeline change";
-      if (pj.iemLoaded !== cj.iemLoaded || pj.iemLabel !== cj.iemLabel) return "Headphone load";
-      if (JSON.stringify(pj.apoOverlay) !== JSON.stringify(cj.apoOverlay)) return "APO overlay change";
-      if (JSON.stringify(pj.upmix71) !== JSON.stringify(cj.upmix71)) return "Virtual 7.1 change";
-      if (JSON.stringify(pj.iemPointsL) !== JSON.stringify(cj.iemPointsL) || JSON.stringify(pj.iemPointsR) !== JSON.stringify(cj.iemPointsR)) return "Headphone change";
-      return "settings change";
+      const rustLabel = (typeof appUndoDiffLabel === "function") ? appUndoDiffLabel(prev, cur) : null;
+      return rustLabel !== null ? rustLabel : "settings change";
     }
 
     function syncUndoButtons() {
@@ -142,7 +132,10 @@
       // 5th tick runs the full hash as a safety net for mutation paths
       // that bypass both input events and recalculateAll.
       undoPollTick++;
-      if (undoStateVersion === undoSeenVersion && (undoPollTick % 5) !== 0) return;
+      const pollDec = (typeof appUndoPollDecision === "function")
+        ? appUndoPollDecision(undoApplying, undoSuppressPoll, !!undoLastSnap, document.hidden, undoStateVersion, undoSeenVersion, undoPollTick)
+        : null;
+      if (pollDec === null || pollDec !== 2) return;
       undoSeenVersion = undoStateVersion;
       saveSettingsNow();
       let liveHash;
@@ -156,7 +149,10 @@
       const now = performance.now();
       const top = undoStack[undoStack.length - 1];
       // Coalesce bursts (typing, slider/graph drags) into one undo step.
-      if (!(top && top.label === label && now - undoLastPushAt < UNDO_COALESCE_MS)) {
+      const rustPush = (typeof appUndoShouldPush === "function")
+        ? appUndoShouldPush(top?.label, label, now, undoLastPushAt) : null;
+      const shouldPush = rustPush === true;
+      if (shouldPush) {
         undoStack.push({ snap: undoLastSnap, label });
         if (undoStack.length > UNDO_STACK_MAX) undoStack.shift();
         redoStack.length = 0;
@@ -303,6 +299,23 @@
     const PERSIST_MAX_BLOB_BYTES = 64 * 1024 * 1024;
     const PERSIST_MAX_ENTRIES = 25;
 
+    // Rexie IDB layer (app-core idb artifact, R1): primary path for the
+    // persist helpers below, same DB/stores (interop-proven in
+    // tests/r1-idb.py). Load/init failure falls back to the raw-IDB
+    // implementations (explicit feature branch, cached per session).
+    let persistRexiePromise = null;
+    function loadPersistRexie() {
+      if (!persistRexiePromise) {
+        persistRexiePromise = (async () => {
+          const qs = (typeof ASH_WORKER_SCRIPT_VERSION !== "undefined" && ASH_WORKER_SCRIPT_VERSION) ? `?v=${ASH_WORKER_SCRIPT_VERSION}` : "";
+          const mod = await import(new URL(`vendor/app-core/idb/app_core.js${qs}`, document.baseURI).href);
+          await mod.default(new URL(`vendor/app-core/idb/app_core_bg.wasm${qs}`, document.baseURI).href);
+          return mod;
+        })().catch(() => null);
+      }
+      return persistRexiePromise;
+    }
+
     function persistDbOpen() {
       return new Promise((resolve, reject) => {
         if (!window.indexedDB) return reject(new Error("IndexedDB unavailable"));
@@ -317,6 +330,8 @@
       });
     }
     async function persistIdbGet(store, key) {
+      const rexie = await loadPersistRexie();
+      if (rexie) { try { return await rexie.idb_get(store, key); } catch (_) {} }
       try {
         const db = await persistDbOpen();
         const v = await new Promise((resolve, reject) => {
@@ -330,6 +345,8 @@
       } catch (_) { return null; }
     }
     async function persistIdbPut(store, key, val) {
+      const rexie = await loadPersistRexie();
+      if (rexie) { try { await rexie.idb_put(store, key, val ?? null); return; } catch (_) {} }
       try {
         const db = await persistDbOpen();
         await new Promise((resolve, reject) => {
@@ -344,6 +361,8 @@
       } catch (_) {}
     }
     async function persistIdbKeys(store) {
+      const rexie = await loadPersistRexie();
+      if (rexie) { try { return Array.from(await rexie.idb_get_all_keys(store)); } catch (_) {} }
       try {
         const db = await persistDbOpen();
         const ks = await new Promise((resolve, reject) => {
@@ -357,6 +376,8 @@
       } catch (_) { return []; }
     }
     async function persistIdbClear(store) {
+      const rexie = await loadPersistRexie();
+      if (rexie) { try { await rexie.idb_clear(store); return; } catch (_) {} }
       try {
         const db = await persistDbOpen();
         await new Promise((resolve, reject) => {

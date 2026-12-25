@@ -21,7 +21,7 @@
   <meta name="twitter:image:alt" content="MyBRIR — headphone FR, EffeTune preset, ASH BRIR synth and MUSHRA studio" />
   <link rel="icon" type="image/png" sizes="512x512" href="media/favicon.png" />
   <link rel="apple-touch-icon" href="media/favicon.png" />
-  <link rel="stylesheet" href="css/tailwind.css?v=20261225-4" />
+  <link rel="stylesheet" href="css/tailwind.css?v=20261225-18" />
   
   
   <style type="text/css">@font-face {font-family:'VT323';font-style:normal;font-weight:400;font-display:swap;src:url(fonts/vt323.woff2) format('woff2');}</style>
@@ -1672,6 +1672,7 @@
             <option value="default">Default</option>
           </select>
           <span id="liveLatencyReadout" class="text-[11px] font-mono tabular-nums text-slate-300/80">Context not created yet</span>
+          <span class="text-[11px] font-mono text-slate-400">48 kHz = low-CPU default (96 kHz ≈2× DSP work); Interactive = lowest latency, higher per-block overhead</span>
           <span id="liveCtxReloadNote" class="hidden text-[11px] font-mono text-amber-200"></span>
         </div>
         </div>
@@ -1767,7 +1768,7 @@
     <!-- Live workspace (js/ui-tabs.js moves #liveRoutingPanel here): realtime input/output -->
     <section id="liveWorkspacePanel" data-ui-tab-panel="live" class="space-y-4"></section>
 
-    <!-- Preset Library (js/preset-library.js): named presets with paired BRIRs + share links -->
+    <!-- Preset Library (ui-core preset_library island): named presets with paired BRIRs + share links -->
     <section id="presetLibraryPanel" data-ui-tab-panel="live" class="lg-panel lg-reveal lg-reveal-d1 p-4 sm:p-5 space-y-3">
       <div class="flex flex-wrap items-center gap-2.5">
         <span class="w-2 h-2 rounded-full bg-fuchsia-400 shadow-[0_0_10px_rgba(232,121,249,0.9)] shrink-0"></span>
@@ -3241,7 +3242,7 @@
 
   <!-- Animated introduction screen: shown on load until the user ticks
        "Do not show again"; replayable any time from the i button before the
-       BRIR & Calibration tab. Wired by js/intro-screen.js. -->
+       BRIR & Calibration tab. Wired by ui-core (Rust). -->
   <div id="introOverlay" class="intro-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="introTitle">
     <div class="intro-backdrop" id="introBackdrop"></div>
     <div class="intro-card lg-panel">
@@ -3418,39 +3419,40 @@
     single inline script executed top-to-bottom. Do not add defer/async/type=module
     and do not reorder without also refactoring the shared globals.
       targets/state, dsp-utilities, brir-fft-and-parsers, calculation-engine,
-      pipeline-rendering, peq-workbench, graph-rendering, ui-wiring,
+      pipeline-rendering, ui-wiring,
       main-corrections, graph-interaction, export-handlers, audio engine/controls,
       live-routing, briq, MUSHRA studio, ASH toolset/synthesis/worker-pool,
       ui-tabs, theme, undo-redo, preset-library, intro-screen, upmix71
   -->
-  <script src="js/targets-and-state.js?v=20261225-4"></script>
-  <script src="js/brir-fft-and-parsers.js?v=20261225-4"></script>
-  <script src="js/calculation-engine.js?v=20261225-4"></script>
-  <script src="js/pipeline-rendering.js?v=20261225-4"></script>
-  <script src="js/peq-workbench.js?v=20261225-4"></script>
-  <script src="js/graph-rendering.js?v=20261225-4"></script>
-  <script src="js/ui-wiring.js?v=20261225-4"></script>
-  <script src="js/main-corrections.js?v=20261225-4"></script>
-  <script src="js/graph-interaction.js?v=20261225-4"></script>
-  <script src="js/export-handlers.js?v=20261225-4"></script>
-  <script src="js/audio-engine.js?v=20261225-4"></script>
-  <script src="js/audio-controls.js?v=20261225-4"></script>
-  <script src="js/live-routing.js?v=20261225-4"></script>
-  <script src="js/briq-worklet.js?v=20261225-4"></script>
-  <script src="js/mushra-loudness-and-generation.js?v=20261225-4"></script>
-  <script src="js/mushra-audition.js?v=20261225-4"></script>
-  <script src="js/ash-catalog.js?v=20261225-4"></script>
-  <script src="js/ash-toolset.js?v=20261225-4"></script>
-  <script src="js/ash-synthesis.js?v=20261225-4"></script>
-  <script src="js/ash-worker-pool.js?v=20261225-4"></script>
-  <script src="js/ash-webgpu.js?v=20261225-4"></script>
-  <script src="js/ui-tabs.js?v=20261225-4"></script>
-  <script src="js/theme.js?v=20261225-4"></script>
-  <script src="js/undo-redo.js?v=20261225-4"></script>
-  <script src="js/preset-library.js?v=20261225-4"></script>
-  <script src="js/intro-screen.js?v=20261225-4"></script>
-  <script src="js/upmix71.js?v=20261225-4"></script>
-  <script src="js/upmix71-synth.js?v=20261225-4"></script>
+  <script src="js/targets-and-state.js?v=20261225-18"></script>
+  <script src="js/brir-fft-and-parsers.js?v=20261225-18"></script>
+  <script src="js/calculation-engine.js?v=20261225-18"></script>
+  <script src="js/pipeline-rendering.js?v=20261225-18"></script>
+  <script src="js/ui-wiring.js?v=20261225-18"></script>
+  <script src="js/main-corrections.js?v=20261225-18"></script>
+  <script src="js/graph-interaction.js?v=20261225-18"></script>
+  <script src="js/export-handlers.js?v=20261225-18"></script>
+  <script src="js/audio-engine.js?v=20261225-18"></script>
+  <script src="js/audio-controls.js?v=20261225-18"></script>
+  <script src="js/live-routing.js?v=20261225-18"></script>
+  <script src="js/briq-worklet.js?v=20261225-18"></script>
+  <script src="js/mushra-loudness-and-generation.js?v=20261225-18"></script>
+  <script src="js/mushra-audition.js?v=20261225-18"></script>
+  <script src="js/ash-toolset.js?v=20261225-18"></script>
+  <script src="js/ash-synthesis.js?v=20261225-18"></script>
+  <script src="js/ash-worker-pool.js?v=20261225-18"></script>
+  <script src="js/ash-webgpu.js?v=20261225-18"></script>
+  <script src="js/ui-tabs.js?v=20261225-18"></script>
+  <script src="js/undo-redo.js?v=20261225-18"></script>
+  <script src="js/upmix71.js?v=20261225-18"></script>
+  <script src="js/upmix71-synth.js?v=20261225-18"></script>
+  <script type="module">
+    // Boot shim (ui-core islands: theme + intro). The trunk glue only
+    // exports init; served pages must call it (trunk's standalone
+    // index.html injects the same call).
+    import init from "./vendor/ui-core/ui-core.js?v=20261225-18";
+    init();
+  </script>
   <script>
     // Disk app-shell cache (sw.js): repeat loads serve versioned scripts /
     // WASM from Cache Storage instead of revalidating against the CDN on

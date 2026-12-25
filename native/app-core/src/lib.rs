@@ -11,6 +11,32 @@
 #[global_allocator]
 static TALC: talc::wasm::WasmDynamicTalc = talc::wasm::new_wasm_dynamic_allocator();
 
+// The idb artifact is a separate wasm-bindgen build of this crate; it
+// does not need the 228 KB data archives (queries live in the raw
+// artifact), so exclude them there.
+#[cfg(not(feature = "idb"))]
+pub mod assets;
+
+#[cfg(feature = "idb")]
+mod idb;
+
+// R2 pure ports (behind oracles in tests/r2-oracle.mjs). Excluded from
+// the idb artifact build, which stays a lean rexie-only glue binary.
+#[cfg(not(feature = "idb"))]
+pub mod corrections;
+#[cfg(not(feature = "idb"))]
+pub mod graph;
+#[cfg(not(feature = "idb"))]
+pub mod live;
+#[cfg(not(feature = "idb"))]
+pub mod exporters;
+#[cfg(not(feature = "idb"))]
+pub mod mushra;
+#[cfg(not(feature = "idb"))]
+pub mod parsers;
+#[cfg(not(feature = "idb"))]
+pub mod undo;
+
 #[no_mangle]
 pub extern "C" fn abi_version() -> u32 {
     1
@@ -49,6 +75,27 @@ fn sl_u8_c(ptr: usize, len: usize) -> &'static [u8] {
         unsafe { core::slice::from_raw_parts(ptr as *const u8, len) }
     }
 }
+fn sl_f64(ptr: usize, len: usize) -> &'static mut [f64] {
+    if len == 0 || ptr == 0 {
+        &mut []
+    } else {
+        unsafe { core::slice::from_raw_parts_mut(ptr as *mut f64, len) }
+    }
+}
+fn sl_f64_c(ptr: usize, len: usize) -> &'static [f64] {
+    if len == 0 || ptr == 0 {
+        &[]
+    } else {
+        unsafe { core::slice::from_raw_parts(ptr as *const f64, len) }
+    }
+}
+fn sl_u32(ptr: usize, len: usize) -> &'static mut [u32] {
+    if len == 0 || ptr == 0 {
+        &mut []
+    } else {
+        unsafe { core::slice::from_raw_parts_mut(ptr as *mut u32, len) }
+    }
+}
 fn sl_u64(ptr: usize, len: usize) -> &'static mut [u64] {
     if len == 0 || ptr == 0 {
         &mut []
@@ -58,6 +105,26 @@ fn sl_u64(ptr: usize, len: usize) -> &'static mut [u64] {
 }
 fn n32(v: i32) -> usize {
     v.max(0) as usize
+}
+
+/// Shared extern "C" text-out convention: returns needed length when the
+/// buffer is too small, else bytes written; -1 on malformed input.
+pub(crate) fn write_text_out(text: &str, out_ptr: usize, out_cap: i32) -> i32 {
+    let bytes = text.as_bytes();
+    let cap = n32(out_cap);
+    if cap < bytes.len() {
+        return bytes.len() as i32;
+    }
+    let out = sl_u8(out_ptr, cap);
+    out[..bytes.len()].copy_from_slice(bytes);
+    bytes.len() as i32
+}
+
+pub(crate) fn json_from_bytes(ptr: usize, len: i32) -> Option<serde_json::Value> {
+    if ptr == 0 || len <= 0 {
+        return None;
+    }
+    serde_json::from_slice(sl_u8_c(ptr, n32(len))).ok()
 }
 
 // ---------------------------------------------------------------------------

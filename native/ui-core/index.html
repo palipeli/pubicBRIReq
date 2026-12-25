@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>MyBRIR ui-core (R4 standalone)</title>
+    <style>
+      body { background: #0b1120; color: #e2e8f0; font-family: system-ui, sans-serif; }
+      .lg-input { background: #1e293b; color: #e2e8f0; border: 1px solid rgba(255,255,255,.15); border-radius: 8px; }
+      .lg-btn { background: rgba(255,255,255,.06); border: 1px solid rgba(255,255,255,.15); border-radius: 8px; cursor: pointer; }
+      .lg-pill { background: rgba(192,132,252,.15); border-radius: 999px; }
+      .lg-subcard { background: rgba(255,255,255,.03); border: 1px solid rgba(255,255,255,.08); border-radius: 16px; }
+      .flex { display: flex; } .flex-wrap { flex-wrap: wrap; } .items-center { align-items: center; }
+      .justify-between { justify-content: space-between; }
+      .gap-2 { gap: .5rem; } .gap-2\.5 { gap: .625rem; } .gap-1\.5 { gap: .375rem; }
+      .overflow-hidden { overflow: hidden; } .overflow-x-auto { overflow-x: auto; }
+      table { border-collapse: collapse; }
+    </style>
+    <!-- Trunk entry template for the ui-core bin crate. NOT the served app
+         shell (repo-root index.html); this file only exists so trunk can
+         emit a standalone dist into vendor/ui-core/. -->
+    <!-- wasm-opt needs explicit feature enables for rustc's bulk-memory
+         output (trunk passes none by default; same flag set as the
+         scalar app-core build in native/mybrir/build.sh). -->
+    <link data-trunk rel="rust" data-bin="ui-core" data-wasm-opt="z"
+      data-wasm-opt-params="--enable-bulk-memory --enable-bulk-memory-opt --enable-sign-ext --enable-nontrapping-float-to-int --enable-mutable-globals --enable-multivalue --enable-reference-types" />
+  </head>
+  <body></body>
+</html>

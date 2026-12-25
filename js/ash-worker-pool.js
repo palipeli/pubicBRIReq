@@ -16,6 +16,22 @@ const ASH_WORKER_SCRIPT_VERSION = (() => {
   }
 })();
 
+// Island boot stubs (ui-core is a deferred module; async boot paths in
+// undo-redo/live-routing can race its registration on slow loads).
+// Rust registration overwrites these; queued work flushes at init.
+if (typeof window.renderPeqWorkbench !== "function") {
+  window.__peqRenderQueued = true;
+  window.renderPeqWorkbench = () => { window.__peqRenderQueued = true; };
+}
+if (typeof window.updateLiveLatencyReadout !== "function") {
+  window.__liveLatencyDirty = true;
+  window.updateLiveLatencyReadout = () => { window.__liveLatencyDirty = true; };
+}
+if (typeof window.renderCanvas !== "function") {
+  window.__graphDirty = true;
+  window.renderCanvas = () => { window.__graphDirty = true; };
+}
+
 const ashWorkerPool = { recs: null, nextId: 1 };
 let ashPrewarmed = false;
 
@@ -491,6 +507,222 @@ function evalCrossfeedGridDbWasm(xGainSq, b0, a1, freqs, fs, out) {
     return true;
   } catch (_) { return false; }
 }
+// B5 analyze_chain primary path (ash-core): the pure recalculateAll math
+// in Rust, oracle-gated against the JS implementation in
+// tests/r2-oracle.mjs. Returns null only when the core is not live yet
+// (boot compile window) or inputs cannot be staged; the caller then
+// falls through to the JS math below. Upmix71 surround graph mode is
+// excluded by the caller (its JS hooks have Rust-side gap noted there).
+function analyzeChainWasm() {
+  const ex = ashMainCoreState.ex;
+  if (!ex || typeof ex.analyze_chain !== "function" || typeof freqGrid === "undefined" || typeof state === "undefined") return null;
+  const n = freqGrid.length;
+  if (!n || n < 2) return null;
+  const allocs = [];
+  const allocBytes = (bytes) => {
+    const need = Math.max(8, bytes);
+    const ptr = ex.alloc_bytes(need);
+    allocs.push([ptr, need]);
+    return ptr;
+  };
+  const allocF64 = (arr) => {
+    const ptr = allocBytes(arr.length * 8);
+    new Float64Array(ex.memory.buffer, ptr, arr.length).set(arr);
+    return ptr;
+  };
+  const allocText = (text) => {
+    const bytes = new TextEncoder().encode(text || "");
+    const ptr = allocBytes(bytes.byteLength);
+    if (bytes.byteLength) new Uint8Array(ex.memory.buffer, ptr, bytes.byteLength).set(bytes);
+    return { ptr, len: bytes.byteLength };
+  };
+  try {
+    const iemL = state.iemPointsL || [];
+    const iemR = state.iemPointsR || [];
+    const presetJson = state.preset ? allocText(JSON.stringify(state.preset)) : { ptr: 0, len: 0 };
+    const apoJson = state.apoOverlay ? allocText(JSON.stringify(state.apoOverlay)) : { ptr: 0, len: 0 };
+
+    const spectra = state.brirGridSpectra;
+    const brirLive = !!(state.brirLoaded && spectra);
+    let spPtr = 0;
+    if (brirLive) {
+      const packed = new Float64Array(12 * n);
+      const order = [];
+      for (const key of ["LL", "LR", "RL", "RR"]) {
+        const ch = spectra[key];
+        if (!ch || !ch.re || !ch.im || !ch.magSq || ch.re.length < n || ch.im.length < n || ch.magSq.length < n) return null;
+        order.push(ch.re, ch.im, ch.magSq);
+      }
+      order.forEach((arr, i) => packed.set(arr.subarray(0, n), i * n));
+      spPtr = allocF64(packed);
+    }
+
+    // Surround aggregate (mode 1 = on/no-agg, 2 = packed magSqL||magSqR).
+    let surroundMode = 0;
+    let surroundPtr = 0;
+    let surroundNormSq = 0;
+    let surroundAgg = null;
+    if (state.upmix71?.enabled) {
+      surroundMode = 1;
+      try {
+        if (typeof computeUpmix71AggregateSpectra === "function") {
+          surroundAgg = computeUpmix71AggregateSpectra();
+        }
+      } catch (_) { surroundAgg = null; }
+      if (surroundAgg && surroundAgg.magSqL && surroundAgg.magSqR
+        && surroundAgg.magSqL.length >= n && surroundAgg.magSqR.length >= n) {
+        const packedS = new Float64Array(2 * n);
+        packedS.set(surroundAgg.magSqL.subarray(0, n), 0);
+        packedS.set(surroundAgg.magSqR.subarray(0, n), n);
+        surroundPtr = allocF64(packedS);
+        surroundNormSq = Number(surroundAgg.normSq) || 0;
+        surroundMode = 2;
+      }
+    }
+
+    const spec = SPEAKER_TARGETS[state.speakerTargetId || "olive_all"] || SPEAKER_TARGETS.olive_all;
+    let targetKind = 0;
+    let targetSlope = 0;
+    let targetFPtr = 0;
+    let targetDPtr = 0;
+    let targetN = 0;
+    if (spec?.points?.length) {
+      targetKind = 2;
+      targetN = spec.points.length;
+      targetFPtr = allocF64(Float64Array.from(spec.points, (p) => p.f));
+      targetDPtr = allocF64(Float64Array.from(spec.points, (p) => p.db));
+    } else if (typeof spec?.evalAt === "function") {
+      const probes = [20, 100, 1000, 7777, 20000];
+      const vals = probes.map((f) => spec.evalAt(f));
+      if (vals.every((v) => v === 0)) {
+        targetKind = 0;
+      } else {
+        const slope = vals[2] === 0 ? (vals[4] - vals[0]) / (Math.log2(20000 / 1000) - Math.log2(20 / 1000)) : NaN;
+        const matches = Number.isFinite(slope) && probes.every((f, i) => Math.abs(vals[i] - slope * Math.log2(Math.max(1e-3, f) / 1000)) < 1e-12);
+        if (!matches) return null;
+        targetKind = 1;
+        targetSlope = slope;
+      }
+    } else return null;
+
+    const needPreapo = !!state.visibleCurves?.preEqChain;
+    const wantPaths = !!(state.visibleCurves?.brirPaths && brirLive);
+    const out = (key, len) => {
+      const ptr = allocBytes(len * 8);
+      outPtrs[key] = ptr;
+      return ptr;
+    };
+    const outPtrs = {};
+    const read = (key, len) => Float64Array.from(new Float64Array(ex.memory.buffer, outPtrs[key], len));
+    const rc = ex.analyze_chain(
+      ashFreqPtr(ex, freqGrid), n,
+      allocF64(Float64Array.from(iemL, (p) => p.f)), allocF64(Float64Array.from(iemL, (p) => p.db)), iemL.length,
+      allocF64(Float64Array.from(iemR, (p) => p.f)), allocF64(Float64Array.from(iemR, (p) => p.db)), iemR.length,
+      state.sampleRate || 48000,
+      Number(state.smoothOctaves) || 0,
+      state.smoothDomain === "power" ? 1 : 0,
+      state.anchorMode === "linked" ? 1 : state.anchorMode === "independent" ? 2 : 0,
+      Number(state.offsetTrimDb) || 0,
+      presetJson.ptr, presetJson.len,
+      apoJson.ptr, apoJson.len,
+      brirLive ? 1 : 0,
+      state.brirSumMode === "ipsi" ? 1 : state.brirSumMode === "coherent" ? 2 : 0,
+      state.brirNorm1k ? 1 : 0,
+      Number(state.dwPercent) || 0,
+      spPtr,
+      targetKind, targetSlope, targetFPtr, targetDPtr, targetN,
+      needPreapo ? 1 : 0,
+      wantPaths ? 1 : 0,
+      out("baseL", n), out("baseR", n), out("netL", n), out("netR", n),
+      out("finalL", n), out("finalR", n), out("target", n),
+      needPreapo ? out("preApoR", n) : 0,
+      wantPaths ? out("paths", 4 * n) : 0,
+      out("meta", 8),
+      out("rawNetL", n), out("rawNetR", n),
+      surroundMode, surroundPtr, surroundNormSq
+    );
+    if (rc !== 1) return null;
+    const metaArr = read("meta", 8);
+    const pathsFlat = wantPaths ? read("paths", 4 * n) : null;
+    const slicePath = (i) => pathsFlat ? pathsFlat.slice(i * n, (i + 1) * n) : null;
+    return {
+      computed: {
+        baseL: read("baseL", n),
+        baseR: read("baseR", n),
+        netDspL: read("netL", n),
+        netDspR: read("netR", n),
+        preApoR: needPreapo ? read("preApoR", n) : null,
+        finalL: read("finalL", n),
+        finalR: read("finalR", n),
+        targetCurve: read("target", n),
+        brirPaths: wantPaths ? { LL: slicePath(0), LR: slicePath(1), RL: slicePath(2), RR: slicePath(3) } : null,
+        surroundDf: (() => {
+          // JS step 9b curve (wrapper-side; smoothing via ash kernel).
+          if (!state.upmix71?.enabled || !surroundAgg?.avgMagSq) return null;
+          try {
+            const nSqA = surroundAgg.avgNormSq ?? surroundAgg.normSq;
+            const arr = new Float64Array(n);
+            for (let i = 0; i < n; i++) arr[i] = 10.0 * Math.log10(Math.max(1e-30, surroundAgg.avgMagSq[i] * nSqA));
+            const sm = (typeof applyOctaveSmoothingWasm === "function")
+              ? applyOctaveSmoothingWasm(arr, state.smoothOctaves, state.smoothDomain) : null;
+            return { avg: sm || arr };
+          } catch (_) { return null; }
+        })(),
+        targetRmseDb: metaArr[0],
+        targetMatchPct: metaArr[1],
+      },
+      brirNormLinear: metaArr[6],
+      meta: {
+        leftFilterCount: metaArr[2],
+        rightFilterCount: metaArr[3],
+        hasBalance: metaArr[4] !== 0,
+        balanceVal: metaArr[5],
+        targetRmseDb: metaArr[0],
+        targetMatchPct: metaArr[1],
+        netDspL: read("rawNetL", n),
+        netDspR: read("rawNetR", n),
+      },
+    };
+  } catch (_) {
+    return null;
+  } finally {
+    for (let i = allocs.length - 1; i >= 0; i--) {
+      try { ex.free_bytes(allocs[i][0], allocs[i][1]); } catch (_) {}
+    }
+  }
+}
+// PEQ island bridge (ui-core peq_island.rs/peq_handlers.rs): the only
+// JS-side state accessors the Rust island needs; handlers themselves
+// live in Rust. `state` is a lexical global from targets-and-state.js,
+// so accessors must be defined in a classic script like this one.
+window.__peqBridge = {
+  getPresetJson: () => JSON.stringify(state.preset || null),
+  getApoJson: () => JSON.stringify(state.apoOverlay || null),
+  getPresetObject: () => state.preset || null,
+  setPresetObject: (v) => { state.preset = v || null; },
+  setPresetFileName: (v) => { state.presetFileName = v || ""; },
+  getApoObject: () => state.apoOverlay || null,
+  getComputedObject: () => state.computed || null,
+  getFreqGrid: () => freqGrid,
+  getStateValue: (k) => state[k],
+  // Live island (ui-core live_island.rs) state accessors:
+  getLiveState: () => liveRoutingState,
+  getAudioEngine: () => audioEngine,
+  getAudioEl: () => audioEl,
+  getEqDragState: () => eqDragState,
+  getHoveredEqHandle: () => hoveredEqHandle || null,
+  getTargetBoundsDb: () => TARGET_BOUNDS_DB,
+  getNonGainTypes: () => [...NON_GAIN_FILTER_TYPES],
+  // Formerly js/preset-library.js brirWavBlobFromState (R7 island move):
+  getBrirWavBlob: async () => {
+    try {
+      if (!state.brirLoaded || !state.brirRawChannels) return null;
+      const sr = state.sampleRate || 48000;
+      const buf = await encode4chWavBuffer(state.brirRawChannels, sr, "32f", false);
+      return buf ? new Blob([buf], { type: "audio/wav" }) : null;
+    } catch (_) { return null; }
+  },
+};
 // Main-corrections optimizer evaluation (js/main-corrections.js
 // evaluateBands): one WASM call per candidate replaces the per-band eval
 // loop + JS accumulation. Returns {loss, outCount, maxErrIdx,
@@ -665,8 +897,8 @@ function fitOptimizeWasm(lockedAvg, bMid, freqWeight, freqsSub, fs, bandsFlat, i
 }
 // ---- app-core (native/app-core, ABI 1): undo hashing, live decisions,
 // MUSHRA bias math, share-link base64url. Loaded lazily/eagerly at boot
-// alongside ash-core; wrappers return null/false when unavailable so
-// callers keep their JS implementations as bootstrap fallbacks.
+// alongside ash-core; wrappers return null when unavailable and callers
+// surface an error or skip the tick (JS mirrors deleted, R7 finale).
 const appCoreState = { ex: null, ready: null, failed: false };
 function initAppCore() {
   if (appCoreState.ex) return Promise.resolve(appCoreState.ex);
@@ -732,6 +964,264 @@ function appWedgeDecide(gateOpen, stateCode, hasLast, advanced, wallDeltaMs, out
   const ex = appCoreEx();
   if (!ex || typeof ex.wedge_decide !== "function") return null;
   return ex.wedge_decide(gateOpen ? 1 : 0, stateCode, hasLast ? 1 : 0, advanced, wallDeltaMs, outTsDelta, stuckCount, recoveryBusy ? 1 : 0, sinceRecoveryMs);
+}
+// R3 live-routing decisions (app-core live module). Same bootstrap
+// convention as above: null means core unavailable -> caller defaults
+// or aborts (JS mirrors deleted). SAB/MSTP transports are feature-detected in
+// js/live-routing.js; there is no silent fallback in the audio path.
+function appEncStr(s) {
+  const ex = appCoreEx();
+  const data = new TextEncoder().encode(String(s ?? ""));
+  const ptr = ex.alloc_bytes(Math.max(8, data.byteLength));
+  new Uint8Array(ex.memory.buffer, ptr, data.byteLength).set(data);
+  return { ptr, len: data.byteLength };
+}
+function appFreeEnc(e) {
+  try { appCoreEx()?.free_bytes(e.ptr, Math.max(8, e.len)); } catch (_) {}
+}
+function appCallText(fn, args) {
+  const ex = appCoreEx();
+  if (!ex || typeof fn !== "function") return null;
+  try {
+    const need = fn(...args, 0, 0);
+    if (!(need > 0)) return null;
+    const op = ex.alloc_bytes(need);
+    try {
+      const got = fn(...args, op, need);
+      return new TextDecoder().decode(new Uint8Array(ex.memory.buffer, op, got).slice());
+    } finally { try { ex.free_bytes(op, need); } catch (_) {} }
+  } catch (_) { return null; }
+}
+function appLiveSavedIdentity(prefs, kind) {
+  const ex = appCoreEx();
+  if (!ex || typeof ex.live_saved_identity_json !== "function") return null;
+  const e = appEncStr(JSON.stringify(prefs || {}));
+  try {
+    const text = appCallText(ex.live_saved_identity_json, [e.ptr, e.len, kind]);
+    return text === null ? null : JSON.parse(text);
+  } catch (_) { return null; } finally { appFreeEnc(e); }
+}
+function appMatchLiveDevice(devices, kind, saved) {
+  const ex = appCoreEx();
+  if (!ex || typeof ex.live_match_device !== "function") return null;
+  const ed = appEncStr(JSON.stringify(devices || []));
+  const ek = appEncStr(kind);
+  const es = appEncStr(JSON.stringify(saved || {}));
+  try {
+    const rc = ex.live_match_device(ed.ptr, ed.len, ek.ptr, ek.len, es.ptr, es.len);
+    return rc === -2 ? null : rc;
+  } catch (_) { return null; } finally { appFreeEnc(ed); appFreeEnc(ek); appFreeEnc(es); }
+}
+function appLiveRestartDelay(attempt) {
+  const ex = appCoreEx();
+  return ex && typeof ex.live_restart_delay_ms === "function" ? ex.live_restart_delay_ms(attempt) : null;
+}
+function appProbeClassify(stateCode, dt, cdt, waitMs, shouldFlow) {
+  const ex = appCoreEx();
+  if (!ex || typeof ex.live_probe_classify !== "function") return null;
+  return ex.live_probe_classify(stateCode, dt, cdt == null ? NaN : cdt, cdt == null ? 0 : 1, waitMs, shouldFlow ? 1 : 0);
+}
+function appLiveSettleWaitMs(appearedTs, nowMs) {
+  const ex = appCoreEx();
+  return ex && typeof ex.live_settle_wait_ms === "function" ? ex.live_settle_wait_ms(appearedTs, nowMs) : null;
+}
+function appEffectiveMeterFps(rawMeterFps, powerSaver, charging) {
+  const ex = appCoreEx();
+  if (!ex || typeof ex.live_effective_meter_fps !== "function") return null;
+  const e = appEncStr(rawMeterFps == null ? "" : String(rawMeterFps));
+  try {
+    return ex.live_effective_meter_fps(e.ptr, e.len, powerSaver ? 1 : 0, charging == null ? -1 : (charging ? 1 : 0));
+  } catch (_) { return null; } finally { appFreeEnc(e); }
+}
+function appMeterGapMs(fpsSetting, hidden, silentLong) {
+  const ex = appCoreEx();
+  if (!ex || typeof ex.live_meter_gap_ms !== "function") return null;
+  return ex.live_meter_gap_ms(fpsSetting | 0, hidden ? 1 : 0, silentLong ? 1 : 0);
+}
+const APP_LIVE_HINTS = ["interactive", "playback", "balanced", "default"];
+function appLiveCtxPrefs(rawSettings) {
+  const ex = appCoreEx();
+  if (!ex || typeof ex.live_ctx_prefs !== "function") return null;
+  const e = appEncStr(rawSettings || "");
+  const op = ex.alloc_bytes(8);
+  try {
+    if (!ex.live_ctx_prefs(e.ptr, e.len, op)) return null;
+    const o = new Int32Array(ex.memory.buffer, op, 2);
+    return { sampleRate: o[0], latencyHint: APP_LIVE_HINTS[o[1]] || "interactive" };
+  } catch (_) { return null; } finally {
+    appFreeEnc(e);
+    try { ex.free_bytes(op, 8); } catch (_) {}
+  }
+}
+function appLiveGumConstraints(deviceId, sampleRate) {
+  const ex = appCoreEx();
+  if (!ex || typeof ex.live_gum_constraints_json !== "function") return null;
+  const e = appEncStr(deviceId || "");
+  try {
+    const text = appCallText(ex.live_gum_constraints_json, [e.ptr, e.len, deviceId ? 1 : 0, sampleRate]);
+    if (text === null) return null;
+    const obj = JSON.parse(text);
+    if (obj && obj.deviceId === null) delete obj.deviceId; // JS passes undefined here
+    return obj;
+  } catch (_) { return null; } finally { appFreeEnc(e); }
+}
+function appLiveAutoStart(wasActive, savedIsMushra, uiIsMushra) {
+  const ex = appCoreEx();
+  if (!ex || typeof ex.live_auto_start !== "function") return null;
+  return ex.live_auto_start(wasActive ? 1 : 0, savedIsMushra ? 1 : 0, uiIsMushra ? 1 : 0) !== 0;
+}
+function appLiveWakeLockWant(keepAwakePref, liveActive) {
+  const ex = appCoreEx();
+  if (!ex || typeof ex.live_wake_lock_want !== "function") return null;
+  return ex.live_wake_lock_want(keepAwakePref ? 1 : 0, liveActive ? 1 : 0) !== 0;
+}
+// R7 graph interaction math (app-core graph module, oracle Part 5):
+// zoom/pan/inverse mapping/nearest handle. Null -> no-op (boot window).
+function appGraphZoomY(yMin, yMax, zoomIn) {
+  const ex = appCoreEx();
+  if (!ex || typeof ex.graph_zoom_y !== "function") return null;
+  const op = ex.alloc_bytes(16);
+  try {
+    if (!ex.graph_zoom_y(yMin, yMax, zoomIn ? 1 : 0, op)) return null;
+    const o = new Float64Array(ex.memory.buffer, op, 2);
+    return [o[0], o[1]];
+  } catch (_) { return null; } finally { try { ex.free_bytes(op, 16); } catch (_) {} }
+}
+function appGraphPan(fMin0, fMax0, yMin0, yMax0, dx, dy, plotW, plotH) {
+  const ex = appCoreEx();
+  if (!ex || typeof ex.graph_pan_view !== "function") return null;
+  const op = ex.alloc_bytes(32);
+  try {
+    if (!ex.graph_pan_view(fMin0, fMax0, yMin0, yMax0, dx, dy, plotW, plotH, op)) return null;
+    const o = new Float64Array(ex.memory.buffer, op, 4);
+    return [o[0], o[1], o[2], o[3]];
+  } catch (_) { return null; } finally { try { ex.free_bytes(op, 32); } catch (_) {} }
+}
+function appGraphXToFreq(x, fMin, fMax, width) {
+  const ex = appCoreEx();
+  return (ex && typeof ex.graph_x_to_freq === "function") ? ex.graph_x_to_freq(x, fMin, fMax, width) : null;
+}
+function appGraphYToDb(y, yMin, yMax, height) {
+  const ex = appCoreEx();
+  return (ex && typeof ex.graph_y_to_db === "function") ? ex.graph_y_to_db(y, yMin, yMax, height) : null;
+}
+function appGraphFftMap(bins, freqs, binHz, out) {
+  const ex = appCoreEx();
+  if (!ex || typeof ex.graph_fft_map !== "function" || !bins?.length || !freqs?.length || !out?.length) return null;
+  const inPtr = ex.alloc_bytes(Math.max(8, bins.byteLength));
+  const outPtr = ex.alloc_bytes(Math.max(8, out.length * 8));
+  try {
+    new Float32Array(ex.memory.buffer, inPtr, bins.length).set(bins);
+    if (!ex.graph_fft_map(inPtr, bins.length, ashFreqPtrForAppCore(ex, freqs), freqs.length, binHz, outPtr)) return null;
+    out.set(new Float64Array(ex.memory.buffer, outPtr, out.length));
+    return true;
+  } catch (_) { return null; } finally {
+    try { ex.free_bytes(inPtr, Math.max(8, bins.byteLength)); } catch (_) {}
+    try { ex.free_bytes(outPtr, Math.max(8, out.length * 8)); } catch (_) {}
+  }
+}
+// ashFreqPtr caches in ash-core scratch state; app-core instance needs
+// its own staging (same helper shape, separate cache slot via ex check).
+function ashFreqPtrForAppCore(ex, freqs) {
+  const s = ashMainCoreState.appFreqCache;
+  if (s && s.ex === ex && s.key === freqs && s.len === freqs.length) return s.ptr;
+  if (s) { try { ex.free_bytes(s.ptr, s.cap); } catch (_) {} }
+  const ptr = ex.alloc_bytes(freqs.length * 8);
+  new Float64Array(ex.memory.buffer, ptr, freqs.length).set(freqs);
+  ashMainCoreState.appFreqCache = { ex, key: freqs, len: freqs.length, ptr, cap: freqs.length * 8 };
+  return ptr;
+}
+function appGraphNearest(mx, my, points) {
+  const ex = appCoreEx();
+  if (!ex || typeof ex.graph_nearest_handle !== "function" || !points?.length) return null;
+  const flat = new Float64Array(points.length * 2);
+  points.forEach((p, i) => { flat[i * 2] = Array.isArray(p) ? p[0] : p.x; flat[i * 2 + 1] = Array.isArray(p) ? p[1] : p.y; });
+  const ptr = ex.alloc_bytes(Math.max(8, flat.byteLength));
+  try {
+    new Float64Array(ex.memory.buffer, ptr, flat.length).set(flat);
+    return ex.graph_nearest_handle(mx, my, ptr, points.length);
+  } catch (_) { return null; } finally { try { ex.free_bytes(ptr, Math.max(8, flat.byteLength)); } catch (_) {} }
+}
+// R7 undo decisions (app-core undo module, oracle-gated): poll gating,
+// burst coalescing, diff labels. Null -> skip tick / generic label.
+function appUndoPollDecision(applying, suppress, hasLast, hidden, version, seen, tick) {
+  const ex = appCoreEx();
+  if (!ex || typeof ex.undo_poll_decision !== "function") return null;
+  try { return ex.undo_poll_decision(applying ? 1 : 0, suppress ? 1 : 0, hasLast ? 1 : 0, hidden ? 1 : 0, version, seen, tick); }
+  catch (_) { return null; }
+}
+function appUndoShouldPush(topLabel, label, nowMs, lastPushMs) {
+  const ex = appCoreEx();
+  if (!ex || typeof ex.undo_should_push !== "function") return null;
+  const et = appEncStr(topLabel || "");
+  const el = appEncStr(label || "");
+  try { return ex.undo_should_push(topLabel ? et.ptr : 0, et.len, el.ptr, el.len, nowMs, lastPushMs) !== 0; }
+  catch (_) { return null; } finally { appFreeEnc(et); appFreeEnc(el); }
+}
+function appUndoDiffLabel(prev, cur) {
+  const ex = appCoreEx();
+  if (!ex || typeof ex.undo_diff_label_json !== "function") return null;
+  const sameCh = prev.chRef === cur.chRef;
+  const wrap = (s, tag) => ({ j: s.j, b: s.b, _chRef: tag });
+  const ep = appEncStr(JSON.stringify(wrap(prev, 0)));
+  const ec = appEncStr(JSON.stringify(wrap(cur, sameCh ? 0 : 1)));
+  try { return appCallText(ex.undo_diff_label_json, [ep.ptr, ep.len, ec.ptr, ec.len]); }
+  catch (_) { return null; } finally { appFreeEnc(ep); appFreeEnc(ec); }
+}
+// R7 exporters (app-core exporters module): preset/APO/CSV text builders
+// in Rust (oracle-gated in tests/r2-oracle.mjs). Null -> error toast in
+// js/export-handlers.js.
+function appCallJsonText(fn, args) {
+  const text = appCallText(fn, args);
+  return text === null ? null : JSON.parse(text);
+}
+function appPresetExport(presetObj, timestampMs) {
+  const ex = appCoreEx();
+  if (!ex || typeof ex.preset_export_json !== "function") return null;
+  const e = appEncStr(JSON.stringify(presetObj ?? null));
+  try { return appCallJsonText(ex.preset_export_json, [e.ptr, e.len, timestampMs]); }
+  catch (_) { return null; } finally { appFreeEnc(e); }
+}
+function appApoExport(presetObj, overlayObj) {
+  const ex = appCoreEx();
+  if (!ex || typeof ex.apo_export_text !== "function") return null;
+  const ep = appEncStr(JSON.stringify(presetObj ?? null));
+  const eo = appEncStr(JSON.stringify(overlayObj ?? {}));
+  try { return appCallText(ex.apo_export_text, [ep.ptr, ep.len, eo.ptr, eo.len]); }
+  catch (_) { return null; } finally { appFreeEnc(ep); appFreeEnc(eo); }
+}
+function appCsvExport() {
+  const ex = appCoreEx();
+  if (!ex || typeof ex.csv_export_text !== "function" || typeof state === "undefined" || !state.computed) return null;
+  const c = state.computed;
+  const arrs = [freqGrid, c.baseL, c.baseR, c.netDspL, c.netDspR, c.finalL, c.finalR, c.targetCurve];
+  if (arrs.some((a) => !a || a.length < GRID_SIZE)) return null;
+  const ptrs = [];
+  try {
+    const staged = arrs.map((a) => {
+      const ptr = ex.alloc_bytes(Math.max(8, GRID_SIZE * 8));
+      new Float64Array(ex.memory.buffer, ptr, GRID_SIZE).set(a.subarray(0, GRID_SIZE));
+      ptrs.push(ptr);
+      return ptr;
+    });
+    return appCallText(ex.csv_export_text, [...staged, GRID_SIZE]);
+  } catch (_) { return null; } finally {
+    for (const p of ptrs) { try { ex.free_bytes(p, Math.max(8, GRID_SIZE * 8)); } catch (_) {} }
+  }
+}
+// R1 rkyv catalog assets (app-core assets module): built-in ASH spaces /
+// datasets as JSON. Replaces the generated js/ash-catalog.js payload.
+function appCatalogSpaces() {
+  const ex = appCoreEx();
+  if (!ex || typeof ex.catalog_spaces_json !== "function") return null;
+  const text = appCallText(ex.catalog_spaces_json, []);
+  return text === null ? null : JSON.parse(text);
+}
+function appCatalogDatasets(kind) {
+  const ex = appCoreEx();
+  if (!ex || typeof ex.catalog_datasets_json !== "function") return null;
+  const text = appCallText(ex.catalog_datasets_json, [kind]);
+  return text === null ? null : JSON.parse(text);
 }
 function appB64urlEncode(bytes) {
   const ex = appCoreEx();

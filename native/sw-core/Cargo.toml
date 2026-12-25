@@ -1,0 +1,16 @@
+[package]
+name = "sw-core"
+version = "0.1.0"
+edition = "2021"
+description = "MyBRIR service worker (Rust): app-shell disk cache, ported 1:1 from the former hand-written sw.js (R5)"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+js-sys.workspace = true
+web-sys.workspace = true
+
+# Release profile lives in the workspace root (native/Cargo.toml).

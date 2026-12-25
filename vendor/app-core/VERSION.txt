@@ -1,5 +1,5 @@
-app-core WASM core (undo hash, live-routing decisions, MUSHRA bias math, share-link base64url; ABI 1)
-source: native/mybrir/ umbrella shim over native/{briq,ash-core,app-core,upmix71}/ (Rust, wasm32-unknown-unknown)
-variants: app-core.wasm (scalar, role-app)
+app-core WASM core (undo hash, live-routing decisions, MUSHRA bias math, share-link base64url, rkyv data assets; ABI 1)
+source: native/app-core/ (Rust, wasm32-unknown-unknown)
+variants: app-core.wasm (scalar, raw extern C), idb/app_core_bg.wasm (wasm-bindgen/rexie glue in idb/)
 rustc: rustc 1.100.1 (20ddd0171 2026-11-25)
-built: 2026-12-25T03:18:20Z
+built: 2026-12-25T07:07:45Z

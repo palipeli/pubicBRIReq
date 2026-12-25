@@ -93,7 +93,7 @@
             wasmBytes: await resp.arrayBuffer(),
             simd,
             relaxedSimd: detectWasmRelaxedSimd(),
-            processorUrl: new URL("js/briq-processor.js?v=20261225-4", document.baseURI).href
+            processorUrl: new URL("js/briq-processor.js?v=20261225-18", document.baseURI).href
           };
         })().catch((err) => {
           briqModuleError = err;
@@ -284,7 +284,12 @@
         ? `${source.cacheId}|${rawId}|${srcFs}|${ctxRate}|${state.brirTimeWindow}|${prepKey}`
         : [rawId, state.brirFileName, srcFs, ctxRate, state.channelOrder, state.brirTimeWindow, prepKey].join("|");
       const hit = briqIrCache.get(cacheKey);
-      if (hit) return hit;
+      if (hit) {
+        // LRU refresh: reinsert so eviction (below) drops the coldest entry.
+        briqIrCache.delete(cacheKey);
+        briqIrCache.set(cacheKey, hit);
+        return hit;
+      }
       const idxLR = state.channelOrder === "LL_LR_RL_RR" ? 1 : 2;
       const idxRL = state.channelOrder === "LL_LR_RL_RR" ? 2 : 1;
       // Ensure the main ash-core instance is live first (boot race guard;
@@ -326,7 +331,12 @@
         channels = resampled;
       }
       const result = { channels, frames: channels[0].length };
-      if (briqIrCache.size > 4) briqIrCache.clear();
+      // LRU cap (was: clear-all above 4, discarding the hot entry too).
+      while (briqIrCache.size >= 4) {
+        const oldest = briqIrCache.keys().next().value;
+        if (oldest === undefined) break;
+        briqIrCache.delete(oldest);
+      }
       briqIrCache.set(cacheKey, result);
       return result;
     }
@@ -340,6 +350,21 @@
     // tests/briq-compiler.mjs). Uses a cached main-thread instance built
     // from the same module bytes the worklet fetches.
     let briqCompilePromise = null;
+    let briqCompileIdleTimer = null;
+    // The compiler instance (linear memory + talc heap) is only needed
+    // during branch rebuilds, and recompilation is async — unlike the
+    // ash main instance there is no synchronous consumer. Drop it after
+    // 60 s without a compile (same pattern as the ash idle drop in
+    // js/ash-worker-pool.js); the next rebuild re-instantiates from the
+    // cached module bytes. Scheduled from compileBriqProgramRust's
+    // finally, so an in-flight compile can never be dropped underfoot.
+    function scheduleBriqCompileDrop() {
+      if (briqCompileIdleTimer) clearTimeout(briqCompileIdleTimer);
+      briqCompileIdleTimer = setTimeout(() => {
+        briqCompileIdleTimer = null;
+        briqCompilePromise = null;
+      }, 60000);
+    }
     function getBriqCompileExports() {
       if (!briqCompilePromise) {
         briqCompilePromise = (async () => {
@@ -396,6 +421,7 @@
         try { if (metaPtr) ex.free_bytes(metaPtr, 40); } catch (_) {}
         try { if (outPtr) ex.free_bytes(outPtr, Math.max(8, need)); } catch (_) {}
         try { if (opsPtr) ex.free_bytes(opsPtr, Math.max(8, opCount * 16)); } catch (_) {}
+        scheduleBriqCompileDrop();
       }
     }
 

@@ -75,7 +75,7 @@ def inventory_text():
     ]
     paths = sorted(
         os.path.relpath(p, ROOT)
-        for p in glob.glob(os.path.join(ROOT, "vendor", "*", "*.wasm"))
+        for p in glob.glob(os.path.join(ROOT, "vendor", "**", "*.wasm"), recursive=True)
     )
     if not paths:
         raise SystemExit("no vendor wasm binaries found")

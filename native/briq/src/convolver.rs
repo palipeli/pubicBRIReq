@@ -347,6 +347,23 @@ impl Convolver {
         self.pos
     }
 
+    /// Conservative span (frames) after which every retained spectrum, ring
+    /// slot and scheduled output block is flushed by an all-zero input run:
+    /// the IR tail itself, plus the widest stage's retained-window span
+    /// (`(partitions + 2) * block`, cf. `skip_run`), plus latency. The extra
+    /// IR-length term covers output blocks scheduled ahead by stage runs
+    /// that started before the silent run. Used by the engine-level
+    /// silence bypass in lib.rs; overestimating only delays the bypass.
+    pub fn tail_frames(&self) -> u64 {
+        let stage_span = self
+            .stages
+            .iter()
+            .map(|s| (s.partitions as u64 + 2) * s.block as u64)
+            .max()
+            .unwrap_or(0);
+        2 * self.ir_frames as u64 + stage_span + self.latency as u64
+    }
+
     pub fn reset(&mut self) {
         for h in &mut self.hist {
             h.fill(0.0);
