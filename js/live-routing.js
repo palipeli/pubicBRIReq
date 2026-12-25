@@ -747,7 +747,8 @@
           const baseMs = ((ctx.baseLatency || 0) * 1000).toFixed(1);
           const outMs = ctx.outputLatency != null ? (ctx.outputLatency * 1000).toFixed(1) : "n/a";
           const total = ctx.outputLatency != null ? (((ctx.baseLatency || 0) + ctx.outputLatency) * 1000).toFixed(1) : "n/a";
-          readout.textContent = `ctx ${ctx.sampleRate} Hz · base ${baseMs} ms · out ${outMs} ms · ≈${total} ms`;
+          const quantum = typeof ctx.renderQuantumSize === "number" ? ` · q${ctx.renderQuantumSize}` : "";
+          readout.textContent = `ctx ${ctx.sampleRate} Hz${quantum} · base ${baseMs} ms · out ${outMs} ms · ≈${total} ms`;
         }
       }
       if (note) {

@@ -24,6 +24,15 @@ realtime full chain and PEQ are at parity (within 5-7%), the latency-1024
 convolver is ~15% behind, the zero-latency IR path is ~2.7x faster, and node
 creation is ~11x faster.
 
+Rerun 2026-12-25 (relaxed-SIMD FMA PEQ/FIR kernels behind a JS probe +
+runtime flag, default off; MAX_FRAMES 2048; same harness, briq medians,
+ms): full 55.9, IR-1024 28.3, IR-0 53.1, PEQ 55.0. vs the pre-change
+baseline measured same-day (60.5 / 27.6 / 51.5 / 59.1): full −8%,
+PEQ −7%, IR-1024 flat, IR-0 +3%. Gates: briq.mjs 44/44 both modes,
+equivalence −124.4 dB (gate −100), compiler byte-parity intact.
+Core-level chunk timing (Node, full_chain_noise, 96k frames): 128-frame
+chunks 20.9 ms vs 2048-frame 20.1 ms with collapsed variance.
+
 Silent-input renders (same harness, zero-filled source; silence fast paths
 skip convolver stages whose retained windows are all zero and flush decayed
 PEQ/tilt biquad state below 1e-12): full chain 59.6 -> ~19 ms, IR-only
@@ -81,3 +90,16 @@ per-effect heap in `process()`.
   Reverted.
 - 4-deep software-pipelined PEQ band chain: 58.0 -> 58.7 ms (noise).
   Reverted; the 2-lane fast-path version is kept.
+- f64x2 lane packing alone (2026-12-25): bit-identical output, PEQ
+  59.1 -> 59.8 ms (noise — LLVM SLP had already packed the scalar loop;
+  per-sample lane insert/extract shuffles eat the rest). Kept only as
+  the FMA vehicle: +relaxed FMA on the packed lanes = PEQ −7%.
+- SoA convolver spectra + FMA MAC (2026-12-25): IR-1024 flat
+  (27.6 -> 27.8 ms, FFT/memory-bound at this ladder), IR-0 +8%
+  (55.7 ms; FFT-boundary transposes tax the small early stages).
+  Reverted; interleaved MAC kept. Ladder re-sweep skipped (MAC did not
+  get cheaper, so the FFT/MAC balance did not shift).
+- rkyv catalog/IDB descriptors (plan T7, 2026-12-25): not measured as a
+  change — premise check failed. Catalog is a JS-literal script
+  (~0.5 ms eval warm for 211 KB), IDB parsed cache is structured-clone
+  objects with raw ArrayBuffer payloads. No JSON parse exists to remove.

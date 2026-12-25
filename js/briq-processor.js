@@ -22,6 +22,10 @@ class BriqProcessor extends AudioWorkletProcessor {
     this.core = null;
     this.inPtr = 0;
     this.outPtr = 0;
+    this.mem = null;
+    this.outViews = null;
+    this.outViewLen = 0;
+    this.stride = 128;
     this.port.onmessage = (e) => this.handleMessage(e.data);
   }
 
@@ -44,6 +48,16 @@ class BriqProcessor extends AudioWorkletProcessor {
     } catch (_) {}
   }
 
+  // Cached output views over the core's staging, sized to the host chunk
+  // length (created lazily in process()). Recreated only when the chunk
+  // size changes or the wasm memory buffer is replaced/grown; using them
+  // avoids a subarray() TypedArray allocation per quantum per channel.
+  cacheMemViews() {
+    this.mem = new Float32Array(this.core.memory.buffer);
+    this.outViews = null;
+    this.outViewLen = 0;
+  }
+
   async init(msg) {
     try {
       if (!msg.wasmBytes) throw new Error("briq wasm bytes missing");
@@ -54,8 +68,10 @@ class BriqProcessor extends AudioWorkletProcessor {
         throw new Error("briq ABI version mismatch (want 1)");
       }
       this.core = ex;
+      if (typeof ex.set_relaxed_simd === "function") ex.set_relaxed_simd(msg.relaxedSimd ? 1 : 0);
       this.inPtr = ex.staging_in_ptr();
       this.outPtr = ex.staging_out_ptr();
+      this.stride = (typeof ex.max_frames === "function" && ex.max_frames()) || 128;
       if (msg.ir && msg.ir.length) {
         const ptr = ex.ir_reserve(msg.ir.length);
         if (!ptr) throw new Error("briq IR staging allocation failed");
@@ -65,7 +81,7 @@ class BriqProcessor extends AudioWorkletProcessor {
       new Uint8Array(ex.memory.buffer).set(msg.program, ex.program_ptr());
       const status = ex.load_program(msg.program.length);
       if (status !== 0) throw new Error(`briq load_program failed (${status})`);
-      this.mem = new Float32Array(ex.memory.buffer);
+      this.cacheMemViews();
       this.ready = true;
       this.port.postMessage({ type: "ready", latencySamples: ex.latency_samples() });
     } catch (err) {
@@ -88,30 +104,40 @@ class BriqProcessor extends AudioWorkletProcessor {
       const frames = output[0] ? output[0].length : 0;
       // Views are cached; refresh only if the wasm heap was replaced/grown
       // (no allocation happens after load, so this is a rare branch).
-      if (this.mem.buffer !== this.core.memory.buffer) {
-        this.mem = new Float32Array(this.core.memory.buffer);
+      if (!this.mem || this.mem.buffer !== this.core.memory.buffer) {
+        this.cacheMemViews();
       }
       const mem = this.mem;
-      // Hosts may render any quantum size (Chrome uses 128..512 frames
-      // depending on rate/latencyHint); the core processes up to 128 frames
-      // per call and keeps state across calls.
-      for (let off = 0; off < frames; off += 128) {
-        const n = Math.min(128, frames - off);
+      const stride = this.stride;
+      // Hosts may render any quantum size; the core processes up to
+      // `stride` frames per call and keeps state across calls, so the
+      // common case (quantum <= stride) is a single core call.
+      for (let off = 0; off < frames; off += stride) {
+        const n = Math.min(stride, frames - off);
         for (let c = 0; c < 2; c++) {
-          const base = (this.inPtr >> 2) + c * 128;
+          const base = (this.inPtr >> 2) + c * stride;
           const src = input[c];
-          // Full-quantum fast case (the common 128-frame render): copy the
-          // host array directly — no subarray view allocation per quantum
-          // on the realtime thread.
+          // Full-quantum fast case: copy the host array directly — no
+          // subarray view allocation per quantum on the realtime thread.
           if (src && off === 0 && n === src.length) mem.set(src, base);
-          else if (src) mem.set(src.subarray(off, off + n), base);
+          else if (src) { for (let i = 0; i < n; i++) mem[base + i] = src[off + i]; }
           else mem.fill(0, base, base + n);
-          if (n < 128) mem.fill(0, base + n, base + 128);
+          // No zero-fill past n: the core copies only live frames.
         }
         this.core.process(this.inPtr, this.outPtr, n);
+        if (!this.outViews || this.outViewLen !== n) {
+          this.outViews = [
+            new Float32Array(mem.buffer, this.outPtr, n),
+            new Float32Array(mem.buffer, this.outPtr + stride * 4, n)
+          ];
+          this.outViewLen = n;
+        }
         for (let c = 0; c < output.length; c++) {
-          const base = (this.outPtr >> 2) + c * 128;
-          output[c].set(mem.subarray(base, base + n), off);
+          if (c < 2 && this.outViews) output[c].set(this.outViews[c], off);
+          else {
+            const base = (this.outPtr >> 2) + c * stride;
+            output[c].set(mem.subarray(base, base + n), off);
+          }
         }
       }
     } catch (_) {

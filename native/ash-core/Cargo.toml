@@ -5,23 +5,19 @@ edition = "2021"
 description = "ASH BRIR synthesis core (WASM): FFT/convolution, SOS filtering, DF calibration, spectra, LUFS"
 
 [lib]
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
 
 [features]
 default = []
 wasm_simd = ["rustfft/wasm_simd", "realfft/wasm_simd"]
 
 [dependencies]
-rustfft = { version = "6.4", default-features = false }
-realfft = { version = "3.5", default-features = false }
+rustfft.workspace = true
+realfft.workspace = true
+hdf5-pure.workspace = true
 
 # WASM-only: talc dynamic allocator replaces dlmalloc in the shipped build.
 [target.'cfg(target_family = "wasm")'.dependencies]
-talc = "5"
+talc.workspace = true
 
-[profile.release]
-opt-level = 3
-lto = "fat"
-codegen-units = 1
-panic = "abort"
-strip = true
+# Release profile lives in the workspace root (native/Cargo.toml).

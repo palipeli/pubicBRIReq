@@ -18,7 +18,7 @@ opt_wasm() {
 }
 
 cargo build --release --target wasm32-unknown-unknown
-cp target/wasm32-unknown-unknown/release/app_core.wasm "$OUT/app-core.wasm"
+cp ../target/wasm32-unknown-unknown/release/app_core.wasm "$OUT/app-core.wasm"
 opt_wasm "$OUT/app-core.wasm" "--enable-nontrapping-float-to-int --enable-bulk-memory --enable-sign-ext"
 
 {

@@ -6,25 +6,20 @@ description = "briq DSP core (WASM): BRIR convolution, PEQ, tilt, crossfeed, ste
 
 [lib]
 name = "briq"
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
 
 [features]
 default = []
 wasm_simd = ["rustfft/wasm_simd", "realfft/wasm_simd"]
 
 [dependencies]
-rustfft = { version = "6.4", default-features = false }
-realfft = { version = "3.5", default-features = false }
-wide = { version = "1.8", default-features = false }
-serde_json = { version = "1", default-features = false, features = ["std", "float_roundtrip"] }
+rustfft.workspace = true
+realfft.workspace = true
+wide.workspace = true
+serde_json.workspace = true
 
 # WASM-only: talc dynamic allocator replaces dlmalloc in the shipped build.
 [target.'cfg(target_family = "wasm")'.dependencies]
-talc = "5"
+talc.workspace = true
 
-[profile.release]
-opt-level = 3
-lto = "fat"
-codegen-units = 1
-panic = "abort"
-strip = true
+# Release profile lives in the workspace root (native/Cargo.toml).

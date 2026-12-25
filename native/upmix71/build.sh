@@ -25,12 +25,12 @@ STACK="-C link-arg=-zstack-size=262144"
 rm -f "$OUT/upmix71.wasm"
 RUSTFLAGS="-C target-feature=+simd128 $STACK" \
   cargo build --release --target wasm32-unknown-unknown --features wasm_simd
-cp target/wasm32-unknown-unknown/release/upmix71_core.wasm "$OUT/upmix71-128simd.wasm"
+cp ../target/wasm32-unknown-unknown/release/upmix71_core.wasm "$OUT/upmix71-128simd.wasm"
 opt_wasm "$OUT/upmix71-128simd.wasm" "--enable-simd --enable-nontrapping-float-to-int --enable-bulk-memory --enable-sign-ext"
 
 RUSTFLAGS="--cfg upmix512 --check-cfg cfg(upmix512) -C target-feature=+simd128 $STACK" \
   cargo build --release --target wasm32-unknown-unknown --features wasm_simd
-cp target/wasm32-unknown-unknown/release/upmix71_core.wasm "$OUT/upmix71-512.wasm"
+cp ../target/wasm32-unknown-unknown/release/upmix71_core.wasm "$OUT/upmix71-512.wasm"
 opt_wasm "$OUT/upmix71-512.wasm" "--enable-simd --enable-nontrapping-float-to-int --enable-bulk-memory --enable-sign-ext"
 
 rm -f "$OUT/upmix71-simd.wasm"

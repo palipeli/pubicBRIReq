@@ -1,0 +1,23 @@
+# MyBRIR Rust workspace (T8 Phase 1, 2026-12-25): member crates keep their
+# own lib.rs and build.sh outputs; this file only pins shared dependency
+# versions and the common release profile (identical in every member).
+# ui-core has no manifest yet and is intentionally not a member.
+[workspace]
+resolver = "2"
+members = ["app-core", "ash-core", "briq", "mybrir", "upmix71"]
+
+[workspace.dependencies]
+rustfft = { version = "6.4", default-features = false }
+realfft = { version = "3.5", default-features = false }
+wide = { version = "1.8", default-features = false }
+serde_json = { version = "1", default-features = false, features = ["std", "float_roundtrip"] }
+talc = "5"
+hdf5-pure = "0.47"
+base64 = "0.22"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

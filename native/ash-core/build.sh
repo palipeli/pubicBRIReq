@@ -22,7 +22,7 @@ opt_wasm() {
 rm -f "$OUT/ash-core.wasm"
 RUSTFLAGS="-C target-feature=+simd128" \
   cargo build --release --target wasm32-unknown-unknown --features wasm_simd
-cp target/wasm32-unknown-unknown/release/ash_core.wasm "$OUT/ash-core-simd.wasm"
+cp ../target/wasm32-unknown-unknown/release/ash_core.wasm "$OUT/ash-core-simd.wasm"
 opt_wasm "$OUT/ash-core-simd.wasm" "--enable-simd --enable-nontrapping-float-to-int --enable-bulk-memory --enable-sign-ext"
 
 {

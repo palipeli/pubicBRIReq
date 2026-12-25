@@ -5,19 +5,14 @@ edition = "2021"
 description = "MyBRIR app-logic core (WASM): undo hashing, live-routing decisions, MUSHRA bias math, share-link codec"
 
 [lib]
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-base64 = "0.22"
+base64.workspace = true
 
 # WASM-only: replaces dlmalloc with talc's dynamic allocator (smaller +
 # faster per talc's wasm benchmarks; measured at adoption time).
 [target.'cfg(target_family = "wasm")'.dependencies]
-talc = "5"
+talc.workspace = true
 
-[profile.release]
-opt-level = 3
-lto = "fat"
-codegen-units = 1
-panic = "abort"
-strip = true
+# Release profile lives in the workspace root (native/Cargo.toml).

@@ -57,6 +57,11 @@ async function main() {
   const { instance } = await WebAssembly.instantiate(bytes, {});
   const ex = instance.exports;
   if (ex.abi_version() !== 1) throw new Error("ABI mismatch");
+  if (args.includes("--relaxed")) {
+    if (typeof ex.set_relaxed_simd !== "function") throw new Error("--relaxed: core lacks set_relaxed_simd export");
+    ex.set_relaxed_simd(1);
+    if (ex.relaxed_simd() !== 1) throw new Error("--relaxed: core did not enable relaxed kernels");
+  }
   const mem = () => new Uint8Array(ex.memory.buffer);
   const f32 = () => new Float32Array(ex.memory.buffer);
 
@@ -123,17 +128,18 @@ async function main() {
     const outR = new Float32Array(n);
     const IN_PTR = ex.staging_in_ptr();
     const OUT_PTR = ex.staging_out_ptr();
+    const STRIDE = ex.max_frames();
     const staged = f32();
-    for (let off = 0; off < n; off += 128) {
-      const count = Math.min(128, n - off);
+    for (let off = 0; off < n; off += STRIDE) {
+      const count = Math.min(STRIDE, n - off);
       for (let ch = 0; ch < 2; ch++) {
         const base = (ch === 0 ? inL : inR);
-        for (let i = 0; i < count; i++) staged[(IN_PTR >> 2) + ch * 128 + i] = base[off + i];
+        for (let i = 0; i < count; i++) staged[(IN_PTR >> 2) + ch * STRIDE + i] = base[off + i];
       }
       ex.process(IN_PTR, OUT_PTR, count);
       for (let ch = 0; ch < 2; ch++) {
         const base = ch === 0 ? outL : outR;
-        for (let i = 0; i < count; i++) base[off + i] = staged[(OUT_PTR >> 2) + ch * 128 + i];
+        for (let i = 0; i < count; i++) base[off + i] = staged[(OUT_PTR >> 2) + ch * STRIDE + i];
       }
     }
     const ref = [b64dec(c.ch[0]), b64dec(c.ch[1])];

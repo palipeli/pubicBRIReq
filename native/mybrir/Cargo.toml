@@ -1,0 +1,21 @@
+[package]
+name = "mybrir"
+version = "0.1.0"
+edition = "2021"
+description = "MyBRIR umbrella core (WASM): role-selected re-export of briq/ash-core/app-core/upmix71-core with their flat extern \"C\" surfaces preserved"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+role-briq = ["dep:briq", "briq/wasm_simd"]
+role-ash = ["dep:ash-core", "ash-core/wasm_simd"]
+role-app = ["dep:app-core"]
+role-upmix = ["dep:upmix71-core", "upmix71-core/wasm_simd"]
+
+[dependencies]
+briq = { path = "../briq", optional = true }
+ash-core = { path = "../ash-core", optional = true }
+app-core = { path = "../app-core", optional = true }
+upmix71-core = { path = "../upmix71", optional = true }

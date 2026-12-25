@@ -1029,6 +1029,79 @@ async function parseNpyMainWasm(arrayBuffer) {
 async function parseNpyArrayBuffer(arrayBuffer) {
   return parseNpyMainWasm(arrayBuffer);
 }
+// SOFA decode on the main instance (ash-core sofa_info/sofa_decode_*,
+// hdf5-pure; replaces the h5wasm CDN parser in js/ash-toolset.js).
+// Returns raw datasets + SourcePosition Type/Units; normalization stays
+// in ash-toolset.js (sofaNormaliseSourcePositionsAsh).
+async function parseSofaMainWasm(arrayBuffer, fileName = "file.sofa") {
+  const ex = await initAshMainCore();
+  if (!ex || typeof ex.sofa_info !== "function" || typeof ex.sofa_decode_f32 !== "function") {
+    throw new Error("ash-core unavailable for SOFA decode");
+  }
+  const bytes = new Uint8Array(arrayBuffer);
+  let inPtr = 0, metaPtr = 0, strsPtr = 0, outPtr = 0, outBytes = 0;
+  const free = (ptr, n) => { try { if (ptr) ex.free_bytes(ptr, n); } catch (_) {} };
+  try {
+    inPtr = ex.alloc_bytes(Math.max(16, bytes.byteLength));
+    new Uint8Array(ex.memory.buffer, inPtr, bytes.byteLength).set(bytes);
+    metaPtr = ex.alloc_bytes(16 * 8);
+    strsPtr = ex.alloc_bytes(128);
+    const rc = ex.sofa_info(inPtr, bytes.byteLength, metaPtr, strsPtr, 128);
+    if (rc === 2) throw new Error("Missing Data.IR dataset in SOFA file.");
+    if (rc !== 0) throw new Error("Failed to parse SOFA file (HDF5).");
+    const meta = new Float64Array(ex.memory.buffer, metaPtr, 16);
+    const M = meta[0] | 0, R = meta[1] | 0, N = meta[2] | 0;
+    const fs = meta[3] || 48000;
+    const posElems = meta[4] | 0, delayElems = meta[5] | 0;
+    const delayNDims = meta[6] | 0;
+    const delayShape = Array.from({ length: delayNDims }, (_, i) => meta[7 + i] | 0);
+    const hasPos = meta[12] !== 0, hasDelay = meta[13] !== 0;
+    const strsUsed = Math.min(128, meta[11] | 0);
+    const strs = new TextDecoder("utf-8", { fatal: false })
+      .decode(new Uint8Array(ex.memory.buffer, strsPtr, strsUsed)).split("\0");
+    const posType = (strs[0] || "").toLowerCase();
+    const posUnits = (strs[1] || "").toLowerCase();
+
+    const irElems = M * R * N;
+    outBytes = Math.max(16, irElems * 4);
+    outPtr = ex.alloc_bytes(outBytes);
+    if (!ex.sofa_decode_f32(inPtr, bytes.byteLength, 0, outPtr, irElems)) {
+      throw new Error("Failed to read Data.IR dataset from SOFA file.");
+    }
+    const irFlat = Float32Array.from(new Float32Array(ex.memory.buffer, outPtr, irElems));
+
+    let sourcePositions = null;
+    if (hasPos && posElems > 0) {
+      free(outPtr, outBytes); outPtr = 0;
+      outBytes = Math.max(16, posElems * 8);
+      outPtr = ex.alloc_bytes(outBytes);
+      if (!ex.sofa_decode_f64(inPtr, bytes.byteLength, 1, outPtr, posElems)) {
+        throw new Error("Failed to read SourcePosition dataset from SOFA file.");
+      }
+      sourcePositions = Float64Array.from(new Float64Array(ex.memory.buffer, outPtr, posElems));
+    }
+    let delays = null;
+    if (hasDelay && delayElems > 0) {
+      free(outPtr, outBytes); outPtr = 0;
+      outBytes = Math.max(16, delayElems * 8);
+      outPtr = ex.alloc_bytes(outBytes);
+      if (!ex.sofa_decode_f64(inPtr, bytes.byteLength, 2, outPtr, delayElems)) {
+        throw new Error("Failed to read Data.Delay dataset from SOFA file.");
+      }
+      delays = Float64Array.from(new Float64Array(ex.memory.buffer, outPtr, delayElems));
+    }
+    return {
+      name: fileName, fs, nMeasurements: M, nReceivers: R, irLen: N, irFlat,
+      sourcePositions, delays, delayShape: hasDelay ? delayShape : null,
+      posType: posType || "spherical", posUnits: posUnits || "degree"
+    };
+  } finally {
+    free(inPtr, Math.max(16, bytes.byteLength));
+    free(metaPtr, 128);
+    free(strsPtr, 128);
+    free(outPtr, outBytes);
+  }
+}
 function prepareIrMainWasm(mappedChs, fs, irParams) {
   const ex = ashMainCoreState.ex;
   if (!ex || typeof ex.prepare_ir !== "function" || !mappedChs || !mappedChs.length) return null;

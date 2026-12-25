@@ -48,6 +48,37 @@
       } catch (_) { return false; }
     }
 
+    function detectWasmRelaxedSimd() {
+      // Relaxed-SIMD probe: () -> v128, three v128.const, one
+      // f32x4.relaxed_madd (fd 85 02). Optional feature: when unavailable
+      // the core runs its plain SIMD128 kernels (default off in the core).
+      try {
+        const z16 = new Array(16).fill(0);
+        return WebAssembly.validate(new Uint8Array([
+          0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+          0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7b,
+          0x03, 0x02, 0x01, 0x00,
+          0x0a, 0x3d, 0x01, 0x3b, 0x00,
+          0xfd, 0x0c, ...z16,
+          0xfd, 0x0c, ...z16,
+          0xfd, 0x0c, ...z16,
+          0xfd, 0x85, 0x02, 0x0b
+        ]));
+      } catch (_) { return false; }
+    }
+
+    // OfflineAudioContext with a configurable render quantum when the
+    // browser supports it (fewer worklet calls/copies for long renders);
+    // legacy 3-arg construction otherwise.
+    function makeOfflineCtx(channels, length, sampleRate, renderHint) {
+      try {
+        if (renderHint && window.BaseAudioContext && "renderQuantumSize" in window.BaseAudioContext.prototype) {
+          return new OfflineAudioContext({ numberOfChannels: channels, length, sampleRate, renderSizeHint: renderHint });
+        }
+      } catch (_) {}
+      return new OfflineAudioContext(channels, length, sampleRate);
+    }
+
     function loadBriqModule() {
       if (briqModuleError) return Promise.reject(briqModuleError);
       if (!briqModulePromise) {
@@ -61,7 +92,8 @@
           return {
             wasmBytes: await resp.arrayBuffer(),
             simd,
-            processorUrl: new URL("js/briq-processor.js?v=20261224-17", document.baseURI).href
+            relaxedSimd: detectWasmRelaxedSimd(),
+            processorUrl: new URL("js/briq-processor.js?v=20261225-4", document.baseURI).href
           };
         })().catch((err) => {
           briqModuleError = err;
@@ -422,6 +454,7 @@
         node.port.onmessage = (e) => node._handleMessage(e.data);
         node.port.postMessage({
           type: "init",
+          relaxedSimd: !!mod.relaxedSimd,
           wasmBytes: mod.wasmBytes,
           program: program.bytes,
           ir: programOpts.ir || null
@@ -642,7 +675,7 @@
       try {
         const irInfo = converted.hasIr ? await buildBriqIr(fs, source) : null;
         const headroom = 8192;
-        const offCtx = new OfflineAudioContext(2, len + headroom, fs);
+        const offCtx = makeOfflineCtx(2, len + headroom, fs, 2048);
         const node = await BriqNode.create(offCtx, converted.doc, {
           sampleRate: fs,
           irChannels: irInfo ? irInfo.channels.length : 0,

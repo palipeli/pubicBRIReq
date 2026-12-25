@@ -22,6 +22,7 @@ mod rfft64k;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 mod ringdown;
 mod session;
+mod sofa;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 mod sos_pair;
 mod spectrum;
@@ -1493,6 +1494,50 @@ pub extern "C" fn npy_decode(data_ptr: usize, data_len: i32, data_offset: i32, k
         analyzer::npy_decode_f32(data, n32(data_offset), out);
     }
     1
+}
+
+/// SOFA (HDF5) info probe: meta f64[16] per sofa::sofa_info, strs receives
+/// Type\\0Units\\0. Returns sofa::SOFA_* codes.
+#[no_mangle]
+pub extern "C" fn sofa_info(data_ptr: usize, data_len: i32, meta_out: usize, strs_out: usize, strs_cap: i32) -> i32 {
+    let n = n32(data_len);
+    if data_ptr == 0 || meta_out == 0 {
+        return sofa::SOFA_ERR_PARSE;
+    }
+    let data = unsafe { core::slice::from_raw_parts(data_ptr as *const u8, n) };
+    let meta = unsafe { sl_f64(meta_out, 16) };
+    let strs = if strs_out == 0 {
+        &mut []
+    } else {
+        unsafe { core::slice::from_raw_parts_mut(strs_out as *mut u8, n32(strs_cap)) }
+    };
+    sofa::sofa_info(data, meta, strs)
+}
+
+/// SOFA dataset decode as f32: which 0=Data.IR, 1=SourcePosition, 2=Data.Delay.
+#[no_mangle]
+pub extern "C" fn sofa_decode_f32(data_ptr: usize, data_len: i32, which: u32, out_ptr: usize, n_out: i32) -> i32 {
+    let n = n32(data_len);
+    let no = n32(n_out);
+    if data_ptr == 0 || out_ptr == 0 {
+        return 0;
+    }
+    let data = unsafe { core::slice::from_raw_parts(data_ptr as *const u8, n) };
+    let out = unsafe { sl_f32(out_ptr, no) };
+    sofa::sofa_decode_f32(data, which, out) as i32
+}
+
+/// SOFA dataset decode as f64 (see sofa_decode_f32).
+#[no_mangle]
+pub extern "C" fn sofa_decode_f64(data_ptr: usize, data_len: i32, which: u32, out_ptr: usize, n_out: i32) -> i32 {
+    let n = n32(data_len);
+    let no = n32(n_out);
+    if data_ptr == 0 || out_ptr == 0 {
+        return 0;
+    }
+    let data = unsafe { core::slice::from_raw_parts(data_ptr as *const u8, n) };
+    let out = unsafe { sl_f64(out_ptr, no) };
+    sofa::sofa_decode_f64(data, which, out) as i32
 }
 
 /// Tilt cascade: coeffs f64[7*3] = [b0,b1,a1] per shelf, plus scalar trim dB.

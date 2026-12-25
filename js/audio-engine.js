@@ -141,15 +141,29 @@
 
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
       const ctxPrefs = readLiveCtxPrefs();
+      // Configurable render quantum (Chrome 114+): "hardware" matches the
+      // OS buffer so peak load equals average load on the live route.
+      // Feature-detected; unsupported browsers keep the latencyHint path.
+      const quantumSupported = (() => {
+        try { return !!(window.BaseAudioContext && "renderQuantumSize" in window.BaseAudioContext.prototype); }
+        catch (_) { return false; }
+      })();
+      const hintOpts = quantumSupported
+        ? { renderSizeHint: "hardware" }
+        : { latencyHint: ctxPrefs.latencyHint };
       let ctx;
       try {
-        ctx = new AudioCtx({ sampleRate: ctxPrefs.sampleRate, latencyHint: ctxPrefs.latencyHint });
+        ctx = new AudioCtx({ sampleRate: ctxPrefs.sampleRate, ...hintOpts });
       } catch (_) {
-        try { ctx = new AudioCtx({ latencyHint: ctxPrefs.latencyHint }); }
+        try { ctx = new AudioCtx({ ...hintOpts }); }
         catch (_) { ctx = new AudioCtx(); }
       }
       audioEngine.ctx = ctx;
-      audioEngine.ctxPrefsApplied = { sampleRate: ctx.sampleRate, latencyHint: ctxPrefs.latencyHint };
+      audioEngine.ctxPrefsApplied = {
+        sampleRate: ctx.sampleRate,
+        latencyHint: ctxPrefs.latencyHint,
+        renderQuantumSize: typeof ctx.renderQuantumSize === "number" ? ctx.renderQuantumSize : null
+      };
 
       try {
         audioEngine.mediaSource = ctx.createMediaElementSource(audioEl);

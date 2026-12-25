@@ -449,10 +449,48 @@ impl Convolver {
 /// Four independent accumulators shorten the dependency chain; the result is
 /// summed lane- and accumulator-wise (float summation order only, well inside
 /// the -80 dB golden gate).
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[target_feature(enable = "relaxed-simd")]
+unsafe fn fir_dot_relaxed(taps: &[f32], hist: &[f32]) -> f32 {
+    unsafe {
+        use core::arch::wasm32::*;
+        let tp = taps.as_ptr();
+        let hp = hist.as_ptr();
+        let mut a0 = f32x4_splat(0.0);
+        let mut a1 = f32x4_splat(0.0);
+        let mut a2 = f32x4_splat(0.0);
+        let mut a3 = f32x4_splat(0.0);
+        let mut i = 0usize;
+        while i < DIRECT_HEAD {
+            let t0 = v128_load(tp.add(i) as *const v128);
+            let h0 = v128_load(hp.add(i) as *const v128);
+            let t1 = v128_load(tp.add(i + 4) as *const v128);
+            let h1 = v128_load(hp.add(i + 4) as *const v128);
+            let t2 = v128_load(tp.add(i + 8) as *const v128);
+            let h2 = v128_load(hp.add(i + 8) as *const v128);
+            let t3 = v128_load(tp.add(i + 12) as *const v128);
+            let h3 = v128_load(hp.add(i + 12) as *const v128);
+            a0 = f32x4_relaxed_madd(t0, h0, a0);
+            a1 = f32x4_relaxed_madd(t1, h1, a1);
+            a2 = f32x4_relaxed_madd(t2, h2, a2);
+            a3 = f32x4_relaxed_madd(t3, h3, a3);
+            i += 16;
+        }
+        let acc = f32x4_add(f32x4_add(a0, a1), f32x4_add(a2, a3));
+        let s = f32x4_add(acc, i32x4_shuffle::<2, 3, 0, 1>(acc, acc));
+        let s = f32x4_add(s, i32x4_shuffle::<1, 0, 3, 2>(s, s));
+        f32x4_extract_lane::<0>(s)
+    }
+}
+
 #[inline]
 fn fir_dot(taps: &[f32], hist: &[f32]) -> f32 {
     debug_assert_eq!(taps.len(), DIRECT_HEAD);
     debug_assert_eq!(hist.len(), DIRECT_HEAD);
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if crate::relaxed_enabled() {
+        return unsafe { fir_dot_relaxed(taps, hist) };
+    }
     let tp = taps.as_ptr();
     let hp = hist.as_ptr();
     let mut a0 = f32x4::ZERO;

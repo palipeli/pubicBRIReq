@@ -80,7 +80,7 @@ mod alloc_counter {
 
 use convolver::{Convolver, Path};
 
-const MAX_FRAMES: usize = 128;
+const MAX_FRAMES: usize = 2048;
 const MAX_CHANNELS: usize = 2;
 const PROGRAM_CAPACITY: usize = 65536;
 const MAGIC: u32 = 0x4554_4331; // "ETC1"
@@ -142,6 +142,28 @@ pub extern "C" fn abi_version() -> u32 {
 #[no_mangle]
 pub extern "C" fn magic() -> u32 {
     MAGIC
+}
+
+/// Relaxed-SIMD (FMA) kernel selection, set by the host at init after a
+/// `WebAssembly.validate` probe. Default off: the plain SIMD128 kernels run
+/// (bit-identical to the pre-relaxed baseline). Optional export — hosts
+/// predating it simply never call it.
+pub(crate) static RELAXED_SIMD: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+#[inline(always)]
+pub(crate) fn relaxed_enabled() -> bool {
+    RELAXED_SIMD.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+#[no_mangle]
+pub extern "C" fn set_relaxed_simd(on: u32) {
+    RELAXED_SIMD.store(on != 0, core::sync::atomic::Ordering::Relaxed);
+}
+
+#[no_mangle]
+pub extern "C" fn relaxed_simd() -> u32 {
+    relaxed_enabled() as u32
 }
 
 #[no_mangle]
@@ -273,12 +295,7 @@ fn filter_lanes(l: &mut [f32], r: Option<&mut [f32]>, ramp: &Ramp, sl: &mut BSta
             st_r = BState::default();
         } else if ramp.remaining == 0 {
             let co = ramp.target;
-            for (lv, rv) in l.iter_mut().zip(r.iter_mut()) {
-                let yl = biquad_df1(*lv as f64, &co, &mut st_l);
-                let yr = biquad_df1(*rv as f64, &co, &mut st_r);
-                *lv = yl as f32;
-                *rv = yr as f32;
-            }
+            filter_pair_steady(l, r, &co, &mut st_l, &mut st_r);
         } else {
             for (f, (lv, rv)) in l.iter_mut().zip(r.iter_mut()).enumerate() {
                 let co = ramp.value(f);
@@ -305,6 +322,106 @@ fn filter_lanes(l: &mut [f32], r: Option<&mut [f32]>, ramp: &Ramp, sl: &mut BSta
         }
     }
     *sl = st_l;
+}
+
+/// Steady-state dual-channel DF1 with fixed coefficients. The SIMD128
+/// version packs (L, R) into one f64x2 and runs both lanes in lockstep:
+/// same operations in the same order per lane, so output is bit-identical
+/// to the scalar loop.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[target_feature(enable = "relaxed-simd")]
+unsafe fn filter_pair_steady_relaxed(l: &mut [f32], r: &mut [f32], co: &Coefs, sl: &mut BState, sr: &mut BState) {
+    unsafe {
+        use core::arch::wasm32::*;
+        let b0 = f64x2_splat(co.b0);
+        let b1 = f64x2_splat(co.b1);
+        let b2 = f64x2_splat(co.b2);
+        let a1 = f64x2_splat(co.a1);
+        let a2 = f64x2_splat(co.a2);
+        let mut x1 = f64x2_replace_lane::<1>(f64x2_splat(sl.x1), sr.x1);
+        let mut x2 = f64x2_replace_lane::<1>(f64x2_splat(sl.x2), sr.x2);
+        let mut y1 = f64x2_replace_lane::<1>(f64x2_splat(sl.y1), sr.y1);
+        let mut y2 = f64x2_replace_lane::<1>(f64x2_splat(sl.y2), sr.y2);
+        for (lv, rv) in l.iter_mut().zip(r.iter_mut()) {
+            let x = f64x2_replace_lane::<1>(f64x2_splat(*lv as f64), *rv as f64);
+            // FMA chain (rounding differs from scalar DF1; golden-gated).
+            let mut y = f64x2_relaxed_madd(b2, x2, f64x2_mul(b0, x));
+            y = f64x2_relaxed_madd(b1, x1, y);
+            y = f64x2_relaxed_nmadd(a1, y1, y);
+            y = f64x2_relaxed_nmadd(a2, y2, y);
+            x2 = x1;
+            x1 = x;
+            y2 = y1;
+            y1 = y;
+            *lv = f64x2_extract_lane::<0>(y) as f32;
+            *rv = f64x2_extract_lane::<1>(y) as f32;
+        }
+        sl.x1 = f64x2_extract_lane::<0>(x1);
+        sr.x1 = f64x2_extract_lane::<1>(x1);
+        sl.x2 = f64x2_extract_lane::<0>(x2);
+        sr.x2 = f64x2_extract_lane::<1>(x2);
+        sl.y1 = f64x2_extract_lane::<0>(y1);
+        sr.y1 = f64x2_extract_lane::<1>(y1);
+        sl.y2 = f64x2_extract_lane::<0>(y2);
+        sr.y2 = f64x2_extract_lane::<1>(y2);
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn filter_pair_steady(l: &mut [f32], r: &mut [f32], co: &Coefs, sl: &mut BState, sr: &mut BState) {
+    if relaxed_enabled() {
+        unsafe { filter_pair_steady_relaxed(l, r, co, sl, sr) }
+        return;
+    }
+    unsafe {
+        use core::arch::wasm32::*;
+        let b0 = f64x2_splat(co.b0);
+        let b1 = f64x2_splat(co.b1);
+        let b2 = f64x2_splat(co.b2);
+        let a1 = f64x2_splat(co.a1);
+        let a2 = f64x2_splat(co.a2);
+        let mut x1 = f64x2_replace_lane::<1>(f64x2_splat(sl.x1), sr.x1);
+        let mut x2 = f64x2_replace_lane::<1>(f64x2_splat(sl.x2), sr.x2);
+        let mut y1 = f64x2_replace_lane::<1>(f64x2_splat(sl.y1), sr.y1);
+        let mut y2 = f64x2_replace_lane::<1>(f64x2_splat(sl.y2), sr.y2);
+        for (lv, rv) in l.iter_mut().zip(r.iter_mut()) {
+            let x = f64x2_replace_lane::<1>(f64x2_splat(*lv as f64), *rv as f64);
+            // Same association order as biquad_df1, per lane.
+            let y = f64x2_sub(
+                f64x2_sub(
+                    f64x2_add(f64x2_add(f64x2_mul(b0, x), f64x2_mul(b1, x1)), f64x2_mul(b2, x2)),
+                    f64x2_mul(a1, y1),
+                ),
+                f64x2_mul(a2, y2),
+            );
+            x2 = x1;
+            x1 = x;
+            y2 = y1;
+            y1 = y;
+            *lv = f64x2_extract_lane::<0>(y) as f32;
+            *rv = f64x2_extract_lane::<1>(y) as f32;
+        }
+        sl.x1 = f64x2_extract_lane::<0>(x1);
+        sr.x1 = f64x2_extract_lane::<1>(x1);
+        sl.x2 = f64x2_extract_lane::<0>(x2);
+        sr.x2 = f64x2_extract_lane::<1>(x2);
+        sl.y1 = f64x2_extract_lane::<0>(y1);
+        sr.y1 = f64x2_extract_lane::<1>(y1);
+        sl.y2 = f64x2_extract_lane::<0>(y2);
+        sr.y2 = f64x2_extract_lane::<1>(y2);
+    }
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+#[inline(always)]
+fn filter_pair_steady(l: &mut [f32], r: &mut [f32], co: &Coefs, sl: &mut BState, sr: &mut BState) {
+    for (lv, rv) in l.iter_mut().zip(r.iter_mut()) {
+        let yl = biquad_df1(*lv as f64, co, sl);
+        let yr = biquad_df1(*rv as f64, co, sr);
+        *lv = yl as f32;
+        *rv = yr as f32;
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -917,7 +1034,12 @@ pub unsafe extern "C" fn process(in_ptr: *const f32, out_ptr: *mut f32, frames: 
     }
     let mut buf = [0.0f32; MAX_CHANNELS * MAX_FRAMES];
     let src = core::slice::from_raw_parts(in_ptr, MAX_CHANNELS * MAX_FRAMES);
-    buf.copy_from_slice(src);
+    // Copy only the live frames per channel (ops never read past `frames`
+    // in a channel stride); full-stride copies would tax 128-frame quanta.
+    for c in 0..MAX_CHANNELS {
+        buf[c * MAX_FRAMES..c * MAX_FRAMES + frames]
+            .copy_from_slice(&src[c * MAX_FRAMES..c * MAX_FRAMES + frames]);
+    }
     if let Some(engine) = engine() {
         let mut scratch = Scratch { audio: [0.0; MAX_CHANNELS * MAX_FRAMES] };
         for op in &mut engine.ops {
@@ -925,7 +1047,10 @@ pub unsafe extern "C" fn process(in_ptr: *const f32, out_ptr: *mut f32, frames: 
         }
     }
     let dst = core::slice::from_raw_parts_mut(out_ptr, MAX_CHANNELS * MAX_FRAMES);
-    dst.copy_from_slice(&buf);
+    for c in 0..MAX_CHANNELS {
+        dst[c * MAX_FRAMES..c * MAX_FRAMES + frames]
+            .copy_from_slice(&buf[c * MAX_FRAMES..c * MAX_FRAMES + frames]);
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -71,7 +71,7 @@
 
     // Parsed-dataset cache (disk, IndexedDB): repeat loads of a catalog
     // listener/room reuse the already-parsed Float32 IR, skipping both the
-    // network fetch and the h5wasm SOFA parse (CDN load + HDF5 + Float64
+    // network fetch and the ash-core SOFA parse (HDF5 + Float64
     // conversion) that otherwise repeats on every page load. Entries are
     // keyed by pinned immutable URL (+ kind/flip), LRU-capped by count.
     // This is disk state only — nothing here retains buffers in the JS heap
@@ -377,9 +377,6 @@
       lfResponses: [],
       loadedRoomIr: null, // { id, name, fs, rt60, channels: [Float64Array...] }
       loadedListenerSofa: null, // { name, fs, irs, sourcePositions, nMeasurements, irLen }
-      h5ReadyPromise: null,
-      h5RefCount: 0,
-      h5ScriptEl: null,
       npyCache: new Map(), // ASH EQ-FIR / LF-BRIR .npy matrices by repo path
       userRoomTargetFir: null, // Float64Array from user .npy upload (upstream user room targets)
       userSubChs: null // [L,R] Float64Arrays from user .npy upload (upstream AS-import sub responses)
@@ -578,136 +575,31 @@
       return Math.min(nSrc - 1, Math.floor(a / nearest));
     }
 
-    async function ensureH5WasmLoaded() {
-      if (window.h5wasm && window.h5wasm.ready) {
-        await window.h5wasm.ready;
-        return window.h5wasm;
-      }
-      if (ashState.h5ReadyPromise) return await ashState.h5ReadyPromise;
-
-      ashState.h5ReadyPromise = new Promise((resolve, reject) => {
-        const s = document.createElement("script");
-        s.src = "https://cdn.jsdelivr.net/npm/h5wasm@0.10.3/dist/iife/h5wasm.min.js";
-        s.async = true;
-        s.onload = async () => {
-          try {
-            if (window.h5wasm && window.h5wasm.ready) {
-              await window.h5wasm.ready;
-              resolve(window.h5wasm);
-            } else {
-              reject(new Error("h5wasm failed to initialize."));
-            }
-          } catch (err) {
-            reject(err);
-          }
-        };
-        s.onerror = () => reject(new Error("Failed to load h5wasm WebAssembly SOFA parser from CDN."));
-        ashState.h5ScriptEl = s;
-        document.head.appendChild(s);
-      });
-      return await ashState.h5ReadyPromise;
-    }
-
-    // h5wasm is a one-shot parser (~30 MiB of MEMFS + code + script source
-    // in heap snapshots) that repeat catalog loads no longer need thanks to
-    // the parsed IDB cache. Refcount parses and tear the instance down at
-    // zero so it becomes GC-eligible; the next parse reloads it on demand.
-    function teardownH5Wasm() {
-      ashState.h5ReadyPromise = null;
-      try { delete window.h5wasm; } catch (_) {}
-      try { if (typeof window !== "undefined" && window.h5wasm) window.h5wasm = undefined; } catch (_) {}
-      try { ashState.h5ScriptEl?.remove(); } catch (_) {}
-      ashState.h5ScriptEl = null;
-    }
+    // SOFA parse via ash-core (hdf5-pure): replaces the former h5wasm CDN
+    // parser (~30 MiB transient MEMFS heap + script load). No fallback:
+    // ash-core is mandatory, failures throw. Normalization below is the
+    // upstream sofa_normalise_source_positions port (unchanged).
     async function parseSofaArrayBuffer(arrayBuffer, fileName = "file.sofa") {
-      ashState.h5RefCount = (ashState.h5RefCount || 0) + 1;
-      try {
-        return await parseSofaArrayBufferInner(arrayBuffer, fileName);
-      } finally {
-        ashState.h5RefCount = Math.max(0, (ashState.h5RefCount || 1) - 1);
-        if (!ashState.h5RefCount) teardownH5Wasm();
+      const raw = await parseSofaMainWasm(arrayBuffer, fileName);
+      let sourcePositions = raw.sourcePositions;
+      // Upstream sofa_normalise_source_positions: spherical, degrees,
+      // azimuth 0..360, elevation clipped to -90..90.
+      if (sourcePositions && sourcePositions.length >= raw.nMeasurements * 3) {
+        sourcePositions = sofaNormaliseSourcePositionsAsh(sourcePositions, raw.posType, raw.posUnits, raw.nMeasurements);
       }
-    }
-
-    async function parseSofaArrayBufferInner(arrayBuffer, fileName = "file.sofa") {
-      const h5 = await ensureH5WasmLoaded();
-      const tmpName = `sofa_${Date.now()}_${Math.random().toString(36).slice(2)}.sofa`;
-      h5.FS.writeFile(tmpName, new Uint8Array(arrayBuffer));
-      let f = null;
-      try {
-        f = new h5.File(tmpName, "r");
-        const irDs = f.get("Data.IR");
-        if (!irDs) throw new Error("Missing Data.IR dataset in SOFA file.");
-        const irShape = irDs.shape; // Typically [M, R, N]
-        // Store as Float32 (workers consume f32; halves resident IR vs
-        // the Float64Array h5wasm returns for float64 datasets).
-        const irFlat = irDs.value instanceof Float32Array ? irDs.value : Float32Array.from(irDs.value);
-
-        let fs = 48000;
-        const srDs = f.get("Data.SamplingRate");
-        if (srDs && srDs.value && srDs.value.length > 0) {
-          fs = Number(srDs.value[0]) || 48000;
-        }
-
-        let sourcePositions = null;
-        let posType = "spherical";
-        let posUnits = "degree";
-        const spDs = f.get("SourcePosition");
-        if (spDs && spDs.value) {
-          sourcePositions = spDs.value;
-          try {
-            const decodeAttr = (v) => {
-              if (v == null) return "";
-              if (typeof v === "string") return v;
-              if (ArrayBuffer.isView(v) || Array.isArray(v)) return new TextDecoder().decode(new Uint8Array(v)).replace(/\0.*$/, "");
-              return String(v);
-            };
-            const tRaw = spDs.attrs?.["Type"]?.value ?? spDs.attrs?.["Type"];
-            const uRaw = spDs.attrs?.["Units"]?.value ?? spDs.attrs?.["Units"];
-            const tStr = decodeAttr(tRaw).toLowerCase();
-            if (tStr) posType = tStr;
-            const uStr = decodeAttr(uRaw).toLowerCase();
-            if (uStr) posUnits = uStr;
-          } catch (_) {}
-        }
-
-        let delays = null;
-        let delayShape = null;
-        try {
-          const dDs = f.get("Data.Delay");
-          if (dDs && dDs.value) {
-            delays = dDs.value;
-            delayShape = dDs.shape;
-          }
-        } catch (_) {}
-
-        const M = irShape[0] || 1;
-        const R = irShape[1] || 2;
-        const N = irShape[2] || Math.floor(irFlat.length / (M * R));
-
-        // Upstream sofa_normalise_source_positions: spherical, degrees,
-        // azimuth 0..360, elevation clipped to -90..90.
-        if (sourcePositions && sourcePositions.length >= M * 3) {
-          sourcePositions = sofaNormaliseSourcePositionsAsh(sourcePositions, posType, posUnits, M);
-        }
-
-        return {
-          name: fileName,
-          fs,
-          nMeasurements: M,
-          nReceivers: R,
-          irLen: N,
-          irFlat,
-          sourcePositions,
-          // Upstream readers return Data.IR raw; Data.Delay is not applied by
-          // sofa_dataset_transform. Kept for metadata/debug only.
-          delays,
-          delayShape
-        };
-      } finally {
-        try { if (f) f.close(); } catch (_) {}
-        try { h5.FS.unlink(tmpName); } catch (_) {}
-      }
+      return {
+        name: raw.name,
+        fs: raw.fs,
+        nMeasurements: raw.nMeasurements,
+        nReceivers: raw.nReceivers,
+        irLen: raw.irLen,
+        irFlat: raw.irFlat,
+        sourcePositions,
+        // Upstream readers return Data.IR raw; Data.Delay is not applied by
+        // sofa_dataset_transform. Kept for metadata/debug only.
+        delays: raw.delays,
+        delayShape: raw.delayShape
+      };
     }
 
     // Python round() semantics (ties to even), used by upstream index math.
@@ -1104,7 +996,7 @@
       let lastErr = null;
       for (const cand of candidates) {
         try {
-          // Parsed-dataset IDB hit: no network, no h5wasm load/parse. The
+          // Parsed-dataset IDB hit: no network, no SOFA parse. The
           // key includes the polarity flip (baked into the stored IR).
           const parsedKey = `listener|${encodeURI(cand.url)}|${cand.kind}|${listener.flipPolarity ? 1 : 0}|v1`;
           let sofa = await ashParsedSofaGet(parsedKey);

@@ -11,7 +11,7 @@ use serde_json::Value;
 
 const MAGIC: u32 = 0x4554_4331; // "ETC1"
 const VERSION: u32 = 1;
-const MAX_FRAMES: u32 = 128;
+const MAX_FRAMES: u32 = 2048;
 
 const OP_VOLUME: u32 = 0;
 const OP_BALANCE: u32 = 1;
