@@ -18,7 +18,7 @@ use web_sys::{
     Url,
 };
 
-const APP_ASSET_V: &str = "20261225-18";
+const APP_ASSET_V: &str = "20261225-19";
 // "ash-core-v2" is owned by the ASH worker pool (fetch-controlled WASM
 // cache) and must survive service-worker updates.
 const KEEP_ASH_CACHE: &str = "ash-core-v2";

@@ -626,7 +626,7 @@ fn refresh_labels(window: &Window) {
     let lim = js_truthy(&obj_get(&ae, "limiterEnabled"));
     set_label(window, "liveLimiterBtn", if lim { "Limiter: ON" } else { "Limiter: OFF" });
     let lim_cls = if lim {
-        "lg-btn lg-btn-indigo px-3 py-1.5 text-xs font-mono"
+        "lg-btn lg-btn-emerald px-3 py-1.5 text-xs font-mono"
     } else {
         "lg-btn px-3 py-1.5 text-xs font-mono text-slate-300"
     };

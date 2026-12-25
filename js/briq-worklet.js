@@ -93,7 +93,7 @@
             wasmBytes: await resp.arrayBuffer(),
             simd,
             relaxedSimd: detectWasmRelaxedSimd(),
-            processorUrl: new URL("js/briq-processor.js?v=20261225-18", document.baseURI).href
+            processorUrl: new URL("js/briq-processor.js?v=20261225-19", document.baseURI).href
           };
         })().catch((err) => {
           briqModuleError = err;

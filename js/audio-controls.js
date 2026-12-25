@@ -313,7 +313,7 @@
       const btn = document.getElementById("audioLimiterBtn");
       btn.textContent = audioEngine.limiterEnabled ? "Limiter: ON" : "Limiter: OFF";
       btn.className = audioEngine.limiterEnabled
-        ? "lg-btn lg-btn-indigo px-3 py-1.5 text-xs font-mono"
+        ? "lg-btn lg-btn-emerald px-3 py-1.5 text-xs font-mono"
         : "lg-btn px-3 py-1.5 text-xs font-mono text-slate-300";
       wireOutputStage();
     });

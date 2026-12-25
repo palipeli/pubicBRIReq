@@ -21,7 +21,7 @@
   <meta name="twitter:image:alt" content="MyBRIR — headphone FR, EffeTune preset, ASH BRIR synth and MUSHRA studio" />
   <link rel="icon" type="image/png" sizes="512x512" href="media/favicon.png" />
   <link rel="apple-touch-icon" href="media/favicon.png" />
-  <link rel="stylesheet" href="css/tailwind.css?v=20261225-18" />
+  <link rel="stylesheet" href="css/tailwind.css?v=20261225-19" />
   
   
   <style type="text/css">@font-face {font-family:'VT323';font-style:normal;font-weight:400;font-display:swap;src:url(fonts/vt323.woff2) format('woff2');}</style>
@@ -279,7 +279,7 @@
       top: 4px;
       bottom: 4px;
       left: 0;
-      border-radius: 9999px;
+      border-radius: 8px;
       pointer-events: none;
       z-index: 0;
       opacity: 0;
@@ -322,7 +322,7 @@
     .lg-seg-btn {
       position: relative;
       z-index: 1;
-      border-radius: 9999px;
+      border-radius: 8px;
       background: transparent !important;
       border: 1px solid transparent !important;
       box-shadow: none !important;
@@ -959,20 +959,20 @@
     }
 
 
-    /* Blog button flattening: no per-variant shadows; sky = blog pink gradient */
+    /* Blog button flattening: no per-variant shadows; sky = pink, translucent like other variants */
     .lg-btn-sky, .lg-btn-purple, .lg-btn-emerald, .lg-btn-amber, .lg-btn-rose, .lg-btn-indigo,
     .lg-btn-sky:hover:not(:disabled), .lg-btn-purple:hover:not(:disabled), .lg-btn-emerald:hover:not(:disabled),
     .lg-btn-amber:hover:not(:disabled), .lg-btn-rose:hover:not(:disabled), .lg-btn-indigo:hover:not(:disabled) {
       box-shadow: none;
     }
     .lg-btn-sky {
-      background: linear-gradient(135deg, #ff1493 0%, #ff69b4 100%);
-      border-color: rgba(255, 105, 180, 0.5);
-      color: #ffffff;
+      background: linear-gradient(180deg, rgba(255, 20, 147, 0.40) 0%, rgba(219, 39, 119, 0.22) 100%);
+      border-color: rgba(255, 105, 180, 0.48);
+      color: #fff0f6;
     }
     .lg-btn-sky:hover:not(:disabled) {
-      background: linear-gradient(135deg, #ff69b4 0%, #ff1493 100%);
-      border-color: rgba(255, 105, 180, 0.7);
+      background: linear-gradient(180deg, rgba(255, 20, 147, 0.54) 0%, rgba(219, 39, 119, 0.32) 100%);
+      border-color: rgba(255, 105, 180, 0.72);
     }
 
     /* Prominent sticky tab bar (does not depend on the Tailwind CDN) */
@@ -1151,6 +1151,7 @@
     [data-theme="light"] .bg-slate-950\/80 { background-color: rgba(255,255,255,.90); }
     [data-theme="light"] .bg-slate-950\/95 { background-color: rgba(255,255,255,.96); }
     [data-theme="light"] ::-webkit-scrollbar-thumb { background: rgba(0,0,0,.25); }
+    [data-theme="light"] .lg-btn-sky { background: linear-gradient(180deg, rgba(236,72,153,.88), rgba(219,39,119,.88)); }
     [data-theme="light"] .lg-btn-emerald { background: linear-gradient(180deg, rgba(5,150,105,.88), rgba(4,120,87,.88)); }
     [data-theme="light"] .lg-btn-purple { background: linear-gradient(180deg, rgba(147,51,234,.85), rgba(126,34,206,.85)); }
     [data-theme="light"] .lg-btn-amber { background: linear-gradient(180deg, rgba(217,119,6,.9), rgba(180,83,9,.9)); }
@@ -1260,7 +1261,7 @@
         <button id="cancelPasteBtn" class="lg-btn px-4 py-2 text-xs font-medium text-slate-200">
           Cancel
         </button>
-        <button id="applyPasteBtn" class="lg-btn lg-btn-sky px-5 py-2 text-xs font-semibold">
+        <button id="applyPasteBtn" class="lg-btn lg-btn-emerald px-5 py-2 text-xs font-semibold">
           Apply &amp; Calculate
         </button>
       </div>
@@ -1835,7 +1836,7 @@
               <button id="zoomOutBtn" class="lg-btn px-2.5 py-1 text-xs font-mono text-slate-100" title="Zoom out">−</button>
               <button id="resetViewBtn" class="lg-btn px-3 py-1 text-xs font-medium text-sky-200" title="Reset view (or double-click graph)">Reset</button>
             </div>
-            <div id="toolModeSeg" class="lg-trough lg-segmented inline-flex items-center gap-1 ml-1 p-1 rounded-full">
+            <div id="toolModeSeg" class="lg-trough lg-segmented inline-flex items-center gap-1 ml-1 p-1">
               <div class="lg-seg-thumb" data-tint="purple"></div>
               <button id="toolModeEqBtn" class="lg-seg-btn px-3 py-1 text-xs font-semibold text-white" title="Drag to draw EQ · wheel on a node adjusts Q">
                 EQ Draw
@@ -1850,13 +1851,13 @@
             <button id="graphAutoEqBtn" class="lg-btn lg-btn-emerald px-3 py-1.5 text-xs font-semibold flex items-center gap-1.5" title="Match the target broadly; keep narrow (Q&gt;3) &amp; ≥4 kHz detail">
               <span>Auto EQ</span>
             </button>
-            <button id="exportPngBtn" class="lg-btn px-3 py-1.5 text-xs font-medium text-slate-100 flex items-center gap-1.5">
+            <button id="exportPngBtn" class="lg-btn lg-btn-amber px-3 py-1.5 text-xs font-medium flex items-center gap-1.5">
               <svg class="w-3.5 h-3.5 text-sky-300" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
                 <path stroke-linecap="round" stroke-linejoin="round" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
               </svg>
               PNG
             </button>
-            <button id="exportCsvBtn" class="lg-btn lg-btn-emerald px-3 py-1.5 text-xs font-semibold flex items-center gap-1.5">
+            <button id="exportCsvBtn" class="lg-btn lg-btn-amber px-3 py-1.5 text-xs font-semibold flex items-center gap-1.5">
               <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
                 <path stroke-linecap="round" stroke-linejoin="round" d="M12 10v6m0 0l-3-3m3 3l3-3m2 8H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
               </svg>
@@ -2008,7 +2009,7 @@
               Reset Trim
             </button>
           </div>
-          <div id="anchorModeSeg" class="lg-trough lg-segmented grid grid-cols-3 gap-1 p-1 rounded-full">
+          <div id="anchorModeSeg" class="lg-trough lg-segmented grid grid-cols-3 gap-1 p-1">
             <div class="lg-seg-thumb" data-tint="emerald"></div>
             <button id="btnNormLinked" class="lg-seg-btn px-2 py-1.5 text-[11px] font-semibold text-slate-300 hover:text-white" title="Align L+R mean @ 1 kHz (keeps ILD &amp; balance)">
               Linked 1kHz
@@ -2736,7 +2737,7 @@
               <div id="upmix71GenProgressBar" class="h-full rounded-full" style="width:0%;background:linear-gradient(90deg,#38bdf8,#34d399,#a78bfa)"></div>
             </div>
           </div>
-          <button id="upmix71GenerateBtn" type="button" class="lg-btn lg-btn-sky w-full px-3 py-1.5 text-[11px] font-semibold flex items-center justify-center gap-1.5" title="Capture 7 speaker pairs from the ASH synthesiser with the room/listener/target settings above (takes a few minutes)">
+          <button id="upmix71GenerateBtn" type="button" class="lg-btn lg-btn-emerald w-full px-3 py-1.5 text-[11px] font-semibold flex items-center justify-center gap-1.5" title="Capture 7 speaker pairs from the ASH synthesiser with the room/listener/target settings above (takes a few minutes)">
             Generate surround BRIR
           </button>
           <p class="text-[10px] text-slate-400/85 leading-snug">Uses the ASH studio's room, listener and target settings; result is cached and restored next visit.</p>
@@ -2931,7 +2932,7 @@
 
         <div class="flex flex-wrap items-center gap-2">
           <!-- Workbench Tab Switcher: EffeTune Sections vs APO Overlay -->
-          <div id="workbenchTabSeg" class="lg-trough lg-segmented inline-flex rounded-full p-1 gap-1">
+          <div id="workbenchTabSeg" class="lg-trough lg-segmented inline-flex p-1 gap-1">
             <div class="lg-seg-thumb" data-tint="purple"></div>
             <button id="tabEffeTuneWorkbench" class="lg-seg-btn px-3.5 py-1.5 text-xs font-semibold text-white">
               EffeTune Sections &amp; 15-Band PEQs
@@ -2944,7 +2945,7 @@
           <button id="streamlineMainEqBtn" class="lg-btn lg-btn-emerald px-3.5 py-2 text-xs font-semibold" title="Match the target broadly; keep narrow (Q&gt;3) &amp; ≥4 kHz detail">
             Auto EQ
           </button>
-          <button id="consolidateMainEqBtn" class="lg-btn lg-btn-sky px-3.5 py-2 text-xs font-semibold" title="Merge redundant filters &amp; sort by frequency (same curve)">
+          <button id="consolidateMainEqBtn" class="lg-btn lg-btn-emerald px-3.5 py-2 text-xs font-semibold" title="Merge redundant filters &amp; sort by frequency (same curve)">
             Simplify &amp; Sort EQ
           </button>
           <button id="addSectionBtn" class="lg-btn px-3.5 py-2 text-xs font-semibold text-slate-100">
@@ -2991,7 +2992,7 @@
             <option value="lp7000">Anchor: 7.0 kHz LP</option>
             <option value="dry">Anchor: Un-EQ'd Dry</option>
           </select>
-          <button id="mushraGenerateBtn" class="lg-btn lg-btn-purple px-4 py-2 text-xs font-semibold">
+          <button id="mushraGenerateBtn" class="lg-btn lg-btn-emerald px-4 py-2 text-xs font-semibold">
             Generate &amp; Shuffle Variations
           </button>
           <button id="mushraListenRefBtn" class="hidden lg-btn lg-btn-sky px-3.5 py-2 text-xs font-semibold" title="Listen to the reference">
@@ -3092,7 +3093,7 @@
               </select>
             </div>
             <div class="flex items-end gap-2">
-              <button type="button" id="mushraGenerateBrirBtn" class="lg-btn lg-btn-purple px-4 py-2 text-xs font-semibold flex-1">
+              <button type="button" id="mushraGenerateBrirBtn" class="lg-btn lg-btn-emerald px-4 py-2 text-xs font-semibold flex-1">
                 Synthesize, Shuffle &amp; Generate
               </button>
               <button type="button" id="mushraBrirCancelBtn" class="hidden lg-btn px-3 py-2 text-xs font-semibold text-rose-200" title="Cancel">Cancel</button>
@@ -3424,33 +3425,33 @@
       live-routing, briq, MUSHRA studio, ASH toolset/synthesis/worker-pool,
       ui-tabs, theme, undo-redo, preset-library, intro-screen, upmix71
   -->
-  <script src="js/targets-and-state.js?v=20261225-18"></script>
-  <script src="js/brir-fft-and-parsers.js?v=20261225-18"></script>
-  <script src="js/calculation-engine.js?v=20261225-18"></script>
-  <script src="js/pipeline-rendering.js?v=20261225-18"></script>
-  <script src="js/ui-wiring.js?v=20261225-18"></script>
-  <script src="js/main-corrections.js?v=20261225-18"></script>
-  <script src="js/graph-interaction.js?v=20261225-18"></script>
-  <script src="js/export-handlers.js?v=20261225-18"></script>
-  <script src="js/audio-engine.js?v=20261225-18"></script>
-  <script src="js/audio-controls.js?v=20261225-18"></script>
-  <script src="js/live-routing.js?v=20261225-18"></script>
-  <script src="js/briq-worklet.js?v=20261225-18"></script>
-  <script src="js/mushra-loudness-and-generation.js?v=20261225-18"></script>
-  <script src="js/mushra-audition.js?v=20261225-18"></script>
-  <script src="js/ash-toolset.js?v=20261225-18"></script>
-  <script src="js/ash-synthesis.js?v=20261225-18"></script>
-  <script src="js/ash-worker-pool.js?v=20261225-18"></script>
-  <script src="js/ash-webgpu.js?v=20261225-18"></script>
-  <script src="js/ui-tabs.js?v=20261225-18"></script>
-  <script src="js/undo-redo.js?v=20261225-18"></script>
-  <script src="js/upmix71.js?v=20261225-18"></script>
-  <script src="js/upmix71-synth.js?v=20261225-18"></script>
+  <script src="js/targets-and-state.js?v=20261225-19"></script>
+  <script src="js/brir-fft-and-parsers.js?v=20261225-19"></script>
+  <script src="js/calculation-engine.js?v=20261225-19"></script>
+  <script src="js/pipeline-rendering.js?v=20261225-19"></script>
+  <script src="js/ui-wiring.js?v=20261225-19"></script>
+  <script src="js/main-corrections.js?v=20261225-19"></script>
+  <script src="js/graph-interaction.js?v=20261225-19"></script>
+  <script src="js/export-handlers.js?v=20261225-19"></script>
+  <script src="js/audio-engine.js?v=20261225-19"></script>
+  <script src="js/audio-controls.js?v=20261225-19"></script>
+  <script src="js/live-routing.js?v=20261225-19"></script>
+  <script src="js/briq-worklet.js?v=20261225-19"></script>
+  <script src="js/mushra-loudness-and-generation.js?v=20261225-19"></script>
+  <script src="js/mushra-audition.js?v=20261225-19"></script>
+  <script src="js/ash-toolset.js?v=20261225-19"></script>
+  <script src="js/ash-synthesis.js?v=20261225-19"></script>
+  <script src="js/ash-worker-pool.js?v=20261225-19"></script>
+  <script src="js/ash-webgpu.js?v=20261225-19"></script>
+  <script src="js/ui-tabs.js?v=20261225-19"></script>
+  <script src="js/undo-redo.js?v=20261225-19"></script>
+  <script src="js/upmix71.js?v=20261225-19"></script>
+  <script src="js/upmix71-synth.js?v=20261225-19"></script>
   <script type="module">
     // Boot shim (ui-core islands: theme + intro). The trunk glue only
     // exports init; served pages must call it (trunk's standalone
     // index.html injects the same call).
-    import init from "./vendor/ui-core/ui-core.js?v=20261225-18";
+    import init from "./vendor/ui-core/ui-core.js?v=20261225-19";
     init();
   </script>
   <script>
