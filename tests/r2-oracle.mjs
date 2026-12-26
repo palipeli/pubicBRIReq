@@ -877,7 +877,7 @@ const peqStage = (bands, extra = {}) => {
   // ---- exporters (transcribed from js/export-handlers.js) ------------------
   {
     const jsExportPreset = (preset, timestamp) => {
-      const exportObj = preset ? JSON.parse(JSON.stringify(preset)) : { name: "Exported EffeTune Preset", pipeline: [] };
+      const exportObj = preset ? JSON.parse(JSON.stringify(preset)) : { name: "Exported preset", pipeline: [] };
       const wet = [];
       exportObj.pipeline.forEach((s) => {
         delete s._origParams;
@@ -911,7 +911,7 @@ const peqStage = (bands, extra = {}) => {
 
     const jsExportApo = (preset, overlay) => {
       const lines = [
-        "# Exported from MyBRIR — compensated headphone response, BRIR & EffeTune DSP analysis",
+        "# Exported from MyBRIR — compensated headphone response, BRIR and preset analysis",
         `Preamp: ${(overlay.preampDb || 0).toFixed(2)} dB`,
         "",
       ];

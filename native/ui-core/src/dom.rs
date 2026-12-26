@@ -1,5 +1,5 @@
-//! Minimal DOM helpers for the island wiring (platform glue; the
-//! decision logic itself lives in theme.rs / intro.rs state machines).
+//! Minimal DOM helpers for the island wiring (platform glue; the decision
+//! logic lives in the island modules).
 
 use wasm_bindgen::{prelude::*, JsCast};
 use web_sys::{Document, Element, Window};
@@ -85,6 +85,42 @@ pub fn set_timeout(window: &Window, delay_ms: i32, f: impl FnMut() + 'static) ->
         .unwrap_or(-1);
     cb.forget();
     id
+}
+
+/// Capture-phase listener; the closure is forgotten (page-lifetime).
+pub fn on_capture(target: &JsValue, event: &str, f: impl FnMut(JsValue) + 'static) {
+    let cb = Closure::wrap(Box::new(f) as Box<dyn FnMut(JsValue)>);
+    let _ = call_method(
+        target,
+        "addEventListener",
+        &[JsValue::from_str(event), cb.as_ref().clone(), JsValue::TRUE],
+    );
+    cb.forget();
+}
+
+pub fn attr(el: &Element, name: &str) -> String {
+    el.get_attribute(name).unwrap_or_default()
+}
+
+pub fn set_hidden(el: &Element, hidden: bool) {
+    let _ = if hidden {
+        el.set_attribute("hidden", "")
+    } else {
+        el.remove_attribute("hidden")
+    };
+}
+
+pub fn elements(list: &web_sys::NodeList) -> Vec<Element> {
+    (0..list.length())
+        .filter_map(|i| list.item(i)?.dyn_into::<Element>().ok())
+        .collect()
+}
+
+/// All elements matching `selector`, in document order.
+pub fn each(doc: &Document, selector: &str) -> Vec<Element> {
+    doc.query_selector_all(selector)
+        .map(|list| elements(&list))
+        .unwrap_or_default()
 }
 
 pub fn js_value_of(el: &Element) -> JsValue {

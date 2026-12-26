@@ -47,16 +47,15 @@ def main():
             # --- Tab matrix ---
             order = page.evaluate("[...document.querySelectorAll('[data-ui-tab-btn]')].map(b=>b.getAttribute('data-ui-tab-btn')).join(',')")
             check("tab order analyze,live,mushra", order == "analyze,live,mushra", order)
-            vis = lambda i: page.evaluate(f"!document.getElementById('{i}').hidden")
-            check("analyze: player+graph visible, library hidden",
-                  vis("audioPlayerSection") and vis("analyzeGrid") and not vis("presetLibraryPanel"))
-            check("analyze: slots visible", page.evaluate("getComputedStyle(document.getElementById('slotGrid')).display") != "none")
+            vis = lambda i: page.evaluate(f"document.getElementById('{i}').checkVisibility()")
+            check("analyze: player bar+graph visible, live hidden",
+                  vis("audioPlayerSection") and vis("analyzeGrid") and not vis("liveWorkspacePanel"))
+            check("analyze: source slots visible (Files drawer)", vis("slotGrid"))
             check("analyze: fft tap connected", page.evaluate("audioEngine.fftTapConnected === true"))
             page.evaluate("document.getElementById('uiTabBtn-live').click()")
             page.wait_for_timeout(900)
-            check("live: player+slots+graph hidden, library+live visible",
-                  not vis("audioPlayerSection") and not vis("analyzeGrid") and vis("presetLibraryPanel") and vis("liveWorkspacePanel")
-                  and page.evaluate("document.getElementById('slotGrid').classList.contains('hidden')"))
+            check("live: player bar+live visible, graph and its drawers hidden",
+                  vis("audioPlayerSection") and vis("liveWorkspacePanel") and not vis("analyzeGrid") and not vis("slotGrid"))
             check("live: fft tap disconnected", page.evaluate("audioEngine.fftTapConnected === false"))
             page.evaluate("document.getElementById('uiTabBtn-mushra').click()")
             page.wait_for_timeout(900)

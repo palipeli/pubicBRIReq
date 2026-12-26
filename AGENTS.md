@@ -41,7 +41,7 @@ Non-negotiable while migrating:
 |---|---|
 | Live idle CPU ≤ 5% of one core | Browser Task Manager, 3×60 s median, live input running, conditions card recorded. Headless numbers are relative A/B only. |
 | Analyzer idle heap ≤ 80 MB | `usedJSHeapSize` idle-visible via `tests/perf-idle.py` (cross-check `performance.memory` in Live details). |
-| Total WASM ≤ 2.5 MB | Sum of shipped `.wasm` bytes under `vendor/` (raw, on disk). After R7 finale: 5,679,743 B — over budget (ash-core 1.91 MB dominates; upmix71 774 KB, ui-core 770 KB, app-core 559 KB); size reduction (serde_json footprint, ash-core hdf5) is the main remaining budget work. Report per-binary sizes every phase. Audit script: `tests/r7-budget.py`. |
+| Total WASM ≤ 2.5 MB | Sum of shipped `.wasm` bytes under `vendor/` (raw, on disk). Now 7,961,710 B, of which 1,822,672 B is the recorder, loaded only while recording — over budget (ash-core 1.91 MB dominates; upmix71 774 KB, ui-core 770 KB, app-core 559 KB); size reduction (serde_json footprint, ash-core hdf5) is the main remaining budget work. Report per-binary sizes every phase. Audit script: `tests/r7-budget.py`. |
 | Boot ≤ 1.5 s warm | Warm-cache load → interactive per `tests/perf-idle.py` load scenario (navigation timing). |
 | Zero allocations / zero `postMessage` in steady-state live processing (isolated origin) | briq alloc-counter test (`native/briq` `alloc_guard_tests`) + processor code path audit; SAB/rayon paths only when `crossOriginIsolated` (R5). |
 
@@ -71,6 +71,29 @@ JS lines remaining.
 - **R6** — `upmix71.js` → upmix71-core; `ash-webgpu.js` → web-sys WebGPU.
 - **R7** — delete all remaining JS except boot shims; final budget audit.
 
+## Port of tempora/pubicBRIReq `ui-redesign` (owner request 2026-12-26)
+
+29 commits after `ead8f6d`, ported **to Rust** (their new JS is not copied;
+new JS only as boot shims). UI: their menu layout only (left rail, drawers,
+bottom player bar), with this project's colours, button edges,
+transparencies and fonts; no card boxes. Stages, all done:
+
+1. Their engine merged with this `ash-core`, briq node memory reuse, SIMD
+   `cexp`.
+2. Generation orchestration, worker pool and shared memory in Rust
+   (`native/ash-host`); the old pipeline deleted; cross-origin isolation via
+   the service worker.
+3. WebGPU path in Rust (`native/ash-host/src/gpu.rs`), WASM fallback.
+4. One-screen menu layout: static markup in `index.html`, behaviour in
+   ui-core `layout.rs` and `room_drawer.rs` (`js/ui-tabs.js` deleted).
+5. Graph nodes (own gain, shape badges, delete, Shift-shelves; no Draw/Pan
+   toggle), Effects naming, curves listed only with data, seek bar, 60 fps
+   tilted playback spectrum, theme follows the system.
+
+Kept from this project although tempora removed them (not menu layout):
+intro tour (the rail logo), watermark, graph zone strip, help pill, Live detail
+rows. Graph interaction (`js/graph-interaction.js`) is still JS.
+
 ## Current state (pre-R1 snapshot — true until each port deletes it)
 
 - **Classic scripts, one global scope (legacy, being replaced).**
@@ -83,23 +106,23 @@ JS lines remaining.
   `js/*.js` + 104 in `sw.js`).
 - **Preserve every element ID and handler binding** when restructuring HTML
   until the owning panel is ported to Leptos. JS reads controls almost
-  exclusively by `getElementById`. Presentation-only relocations happen in
-  `js/ui-tabs.js` by *moving* existing nodes — don't recreate duplicates.
+  exclusively by `getElementById`. The layout is static markup in
+  `index.html`; don't recreate duplicates of existing controls.
 - **Cache-busting:** script tags carry `?v=YYYYMMDD-N` (kept in sync with
   `APP_ASSET_V` in `sw.js`, and with hard-coded `?v=` URLs in JS such as the
-  briq processor URL). Bump all of them together whenever remaining JS
+  briq processor URL, and the ui-core WASM URL in its boot shim). Bump all of them together whenever remaining JS
   behaviour changes, otherwise browsers may run a stale mix.
 - Tailwind is a **static build** (`css/tailwind.css`, built by
   `css/build.sh` from `css/input.css` + `tailwind.config.js`, which scans
-  `index.html` and `js/*.js` text) until R4. There is no runtime
+  `index.html`, `js/*.js` and `native/ui-core/src/*.rs` text) until R4. There is no runtime
   generation: a class constructed at runtime that never appears literally
   in a scanned file gets no CSS. Re-run `css/build.sh` after changing class
   strings, and run `tests/tailwind-coverage.py`. The WASM cores ship
   **SIMD128-only** variants (scalar binaries dropped 2026-12-24); loaders
   hard-require the simd128 probe.
 - **Rust workspace** (`native/Cargo.toml`): shared dep pins + common
-  release profile. Members: `app-core`, `ash-core`, `briq`, `mybrir`,
-  `upmix71`, and (R0) `ui-core` — `ui-core` is built by trunk as a bin
+  release profile. Members: `app-core`, `ash-core`, `ash-host`, `briq`,
+  `mybrir`, `upmix71`, `sw-core`, `recorder`, and (R0) `ui-core` — `ui-core` is built by trunk as a bin
   crate and is **not** in `default-members`, so per-crate and umbrella
   builds are unaffected. `mybrir` is the umbrella shim (one core per role
   binary, flat exports preserved because cores collide on
@@ -116,28 +139,31 @@ JS lines remaining.
 | Speaker targets, `TARGET_BOUNDS_DB`, default target (`olive_all`), `state` | `js/targets-and-state.js` (+ option list in `index.html`) — rkyv port in R1 |
 | Analyzer chain math, target RMSE/adherence | Rust only: ash-core `analyze_chain` (`native/ash-core/src/analyze_chain.rs`, incl. surround aggregate + post-stage relocation) via `analyzeChainWasm` in `js/ash-worker-pool.js`, golden-gated by `tests/analyze-chain-golden.json` in `tests/r2-oracle.mjs`. `js/calculation-engine.js` (139 lines) retains only the DOM finish, `isPipelineStageEffectivelyEnabled`, and `accumulateBiquadDbGridFreqs`; pre-boot recalcs no-op until the load-gated recalc |
 | Graph drawing incl. ±2.5 dB bounds band (gated on `speakerTarget && targetBounds !== false`) | Rust only: ui-core `src/graph_render.rs` (registered as `window.renderCanvas`; bg/curves layer caches + ResizeObserver + hidden-tab drop preserved; boot stub in `js/calculation-engine.js`); live-FFT grid mapping in app-core `graph_fft_map` via `appGraphFftMap` in `js/audio-engine.js` (JS formula retained as fallback) |
-| Legend toggles, zoom/pan/hover | `js/graph-interaction.js` |
+| Legend toggles, zoom/pan/hover, EQ node editing (drag, Shift shelf, delete, filter menu) | `js/graph-interaction.js`; node badges and shapes in ui-core `graph_render.rs` + `peq.rs` `NODE_SHAPES`; curves without data are hidden by `isCurveAvailable` in `js/calculation-engine.js` |
 | Bounds button handler (dedicated, `aria-pressed`) + speaker-target select handler | `js/mushra-audition.js` |
 | Playback DSP (EffeTune chain application, BRIR convolver) | `js/audio-engine.js`, IR prep in `js/brir-fft-and-parsers.js` |
 | Realtime WASM engine (briq program compiler + worklet bridge) | `js/briq-worklet.js`, processor `js/briq-processor.js`; Rust core `native/briq/` (compiler in `src/compiler.rs`), built to `vendor/briq/` by `native/mybrir/build.sh` (role-briq; `native/briq/build.sh` fallback) |
 | ASH catalog/SOFA/EQ-FIR fetching, sinc resampling | `js/ash-toolset.js` |
-| ASH synthesis pipeline (must follow upstream order — see its header comment) | `js/ash-synthesis.js` |
-| ASH worker pool/session (elev-partitioned, order-preserving) + worker grid build | `js/ash-worker-pool.js` (loaded after `ash-synthesis.js`; `ash-worker.js` is the worker script, **not** a page `<script>`) |
+| ASH synthesis pipeline (must follow upstream order) | Rust: `native/ash-host/src/synth.rs` (job, grid, room, EQ, render) + `grid.rs`/`room.rs`; `js/ash-synthesis.js` keeps inputs, progress, state and export |
+| Worker pool, job sharing, shared memory | `native/ash-host/src/{pool,shared,worker,state}.rs` → `vendor/ash-host/` via `native/ash-host/build.sh` (wasm-bindgen no-modules, global `ashHost`); set up in `js/ash-worker-pool.js` |
 | App-shell disk cache (service worker: cache-first for `?v=`-versioned scripts/WASM, SWR for unversioned vendor assets; `APP_ASSET_V` must stay in sync with the `index.html` cache-buster, bump both together) | `sw.js` (repo root) is **generated** by `native/sw-core/build.sh` from `native/sw-core/src/lib.rs` (embedded-wasm `initSync` glue — do not hand-edit; registration inline in `index.html` unchanged) |
-| ASH worker glue — instantiates the ash-core WASM core (mandatory; no JS DSP kernels in the worker); imports no page scripts (design shims call ash-core exports) | `js/ash-worker.js` |
-| ASH WASM core (Rust, ABI 2: packed rFFT/convolution, DF stages, SOS/filtfilt, Gaussian + octave spectrum shaping, min-phase/parametric EQ design, room-band normalization, sub-BRIR alignment, spectra mapping, LUFS, analyzer octave smoothing; rebuild via `native/mybrir/build.sh` role-ash → `vendor/ash-core/`, `native/ash-core/build.sh` fallback) | `native/ash-core/src/`, glue in `js/ash-worker.js`, session + main-thread instance in `js/ash-worker-pool.js` |
+| ASH worker script (not a page `<script>`) | `js/ash-worker.js` (boot shim: loads ash-host, `workerStart`) |
+| ASH WASM core (Rust, ABI 2: tempora's engine plus `analyze_chain` and SOFA parsing; rebuild via `native/mybrir/build.sh` role-ash → `vendor/ash-core/`, `native/ash-core/build.sh` fallback) | `native/ash-core/src/`; main-thread instance in `js/ash-worker-pool.js` |
+| ASH WebGPU (spectrum averaging, DF calibration, uploads) | `native/ash-host/src/gpu.rs`; CPU fallback logs a warning |
 | App-logic WASM core (undo hash, live-routing decisions, MUSHRA bias math, share-link codec, rkyv data assets) | `native/app-core/src/lib.rs` + `src/assets.rs` → `vendor/app-core/` (seeds in `native/app-core/seeds/`, archives in `native/app-core/assets/`, regenerated by `tests/r1-export-seeds.mjs` + the `gen-assets` bin) |
 | Rexie IDB layer (same DB/stores as the JS persist layer; primary path for `persistIdb*` in `js/undo-redo.js` since R7 finale, raw-IDB fallback retained) | `native/app-core/src/idb.rs` (feature `idb`) → `vendor/app-core/idb/` via `native/app-core/build.sh` |
 | R2 pure ports (parsers, main-corrections helpers, MUSHRA helpers, exporters, undo decisions) | `native/app-core/src/{parsers,corrections,mushra,exporters,undo}.rs` → `vendor/app-core/app-core.wasm`; all behind `tests/r2-oracle.mjs` (JS originals still serve) |
 | Live routing (sink switching, recovery ladder, device lists, meters, wake lock) | Split: ui-core `live_island.rs` owns device-list refresh, latency readout, 1 Hz details/labels tick, devicechange and battery wiring (registered on `window`; JS implementations deleted); `js/live-routing.js` retains the recovery ladder, start/stop, wedge detector, and meter tap. Pure decisions in app-core `src/live.rs` (wired via `appLive*` wrappers; JS mirrors deleted — core-down defaults/aborts). Undo decisions (`poll/coalesce/diff` in app-core `src/undo.rs`) likewise wired via `appUndo*` wrappers. SAB/MSTP are feature-detected capability flags only — transports land in R5 (SAB) / with worker capture; the MediaStreamSource path remains the explicit fallback. Performance note: the 30 fps meter loop deliberately stays JS (reflective Rust per-frame calls would cost more); Rust owns only 1 Hz/event-driven cold paths |
-| UI (Leptos CSR, trunk) | `native/ui-core/` → `vendor/ui-core/` via `native/ui-core/build.sh`; theme + intro + PEQ/APO + preset-library islands wired into the served app (`src/theme_wiring.rs`, `src/intro.rs`, `src/peq_island.rs`, `src/peq_handlers.rs`, `src/preset_library.rs`, loaded by a module boot shim in `index.html`) — `js/theme.js`, `js/intro-screen.js`, `js/peq-workbench.js`, and `js/preset-library.js` deleted (handlers/range/allocation/handles/eval + library/share/factory registered on `window` from Rust; state via `__peqBridge` in `js/ash-worker-pool.js`). `graph-interaction.js`/`ui-*.js` still serve (geometry + interaction math ported in app-core; rasterizer ported in ui-core `graph_render.rs`, `js/graph-rendering.js` deleted). JS remaining: 18,332 lines (see `tests/r7-budget.py`; JS fallback mirrors for exporters/graph/undo/live/FFT deleted — Rust is sole path, core-down surfaces an error or skips the tick; `js/ash-catalog.js` payload deleted, catalog seed served from app-core rkyv) — the ≤250-line shim budget is NOT yet met; remaining JS is orchestration/platform glue (ASH pool/toolset/synthesis, live ladder/start-stop, MUSHRA, upmix71 JS, audio engine, graph interaction) |
+| Live input recorder | UI `native/ui-core/src/recorder.rs`; encoders (`encode.rs`: FLAC, WAV/RF64, MP3, Opus, Vorbis) and worker (`web.rs`) in `native/recorder/` → `vendor/recorder/` via its `build.sh`; boot shims `js/recorder-worker.js`, `js/recorder-worklet.js` (browsers without `MediaStreamTrackProcessor`). Owner rule: no memory while not recording, so the worker, WASM and track copy exist only during a recording and nothing of it is precached or preloaded. It writes to the origin's private file system, never to memory. Gates: `cargo test -p recorder`, `tests/recorder.py` |
+| Track list and its persistence | ui-core `src/track_list.rs` (list in localStorage `mybrirTracks`, audio in IndexedDB `files` under `track:<id>`); playback in `js/audio-controls.js`, which calls `onAudioTracksChanged` |
+| UI (Leptos CSR, trunk) | `native/ui-core/` → `vendor/ui-core/` via `native/ui-core/build.sh`, loaded by a module boot shim in `index.html`: layout (`src/layout.rs`), room drawer (`src/room_drawer.rs`), system theme (`src/theme.rs`), intro (`src/intro.rs`), PEQ/APO (`src/peq_island.rs`, `src/peq_handlers.rs`), preset library (`src/preset_library.rs`), Live panel (`src/live_island.rs`), graph renderer (`src/graph_render.rs`); state via `__peqBridge` in `js/ash-worker-pool.js`. JS remaining: see `tests/r7-budget.py`; the ≤250-line shim budget is not met (ASH toolset, live ladder, MUSHRA, upmix71, audio engine, graph interaction are still JS) |
 | Upmix71 config params (migration, routing block assembly, auto-preamp, worst-case) | `native/upmix71/src/params.rs` → `vendor/upmix71/` behind `tests/r6-oracle.mjs` (JS `upmix71.js` orchestration still serves; routing/speaker gains were already core exports) |
-| ASH WebGPU (kernel 1 apply port + probe) | `native/ui-core/src/webgpu.rs` (`window.__ashWebgpuProbe`); spectrum/peak kernels + session marshaling remain in `js/ash-webgpu.js` as the explicit fallback |
 | Graph geometry + interaction math (freq grid, axis mapping, ±2.5 dB bounds, zoom/pan/inverse/hit-test) | app-core `src/graph.rs` wired into `js/graph-interaction.js` via `appGraph*` wrappers (JS formulas deleted; null = no-op), oracle Parts 4–5; rasterizer in ui-core `graph_render.rs` (JS deleted; pixel-identical vs the former JS renderer, verified by canvas sampling) |
 | WASM build system (cargo workspace, umbrella roles, ABI freeze) | `native/Cargo.toml` (workspace: shared dep pins + common release profile; member profiles removed), `native/mybrir/`, `tests/abi-inventory.py` + `tests/abi-inventory.txt` (export freeze, regenerate after intentional ABI changes); phased spec in `WORKSPACE-PLAN.md` |
-| Advanced-settings controls (`adv*` IDs read in `ash-synthesis.js`) | markup in `index.html`, moved into `#ashAdvancedHost` by `js/ui-tabs.js` |
-| Tabs (`analyze`/`mushra`), Display/SUM/Effetune popovers (portaled to `<body>`, fixed positioning in `wireDropdown`) | `js/ui-tabs.js` |
-| Theme logic | `js/theme.js` **and** the inline resolver in `index.html` `<head>` — keep both in sync (until ported in R4) |
+| Advanced-settings controls (`adv*` IDs read by the synthesis job) | markup in `index.html`, Room drawer → Advanced settings; the basic ones and their preview graph (ui-core `room_preview.rs`) are on the Room home view |
+| Rail tabs, side/bottom drawers, Display/Summing/Effects popovers (portaled to `<body>`), MUSHRA hand-off | ui-core `src/layout.rs`; markup and layout CSS in `index.html` |
+| Room picker, RT60 sort, speaker map, previous/next room of a type | ui-core `src/room_drawer.rs` (views of the existing selects; sets them with `change` events) |
+| Theme (follows the system) | inline resolver in `index.html` `<head>` + ui-core `src/theme.rs` |
 | MUSHRA generation/LUFS | `js/mushra-loudness-and-generation.js` (RNG/shuffle/score/BS.1770/biquad/specs pure helpers ported in app-core `src/mushra.rs`) |
 | MUSHRA deck/reveal | `js/mushra-audition.js` |
 
@@ -149,25 +175,19 @@ JS lines remaining.
    `reduction_gain/max_amp`. Do not reintroduce invented LF warmth, band
    flattening, or arbitrary peak normalizations. ASH synthesis helpers were
    validated against upstream/SciPy — change them only with a numeric check.
-   The worker pool partitions work by elevation to preserve
-   reduction order; the JS worker path must stay bit-identical to the
-   main-thread path (golden-verified), and any worker failure falls back
-   to that path unchanged. Performance changes must remain bit-identical
-   (hash-gated) unless the owner explicitly relaxes to the ≤1 PCM24 LSB
-   golden tolerance. **Ash-core exception (owner decision 2026-12-21):**
-   the Rust WASM kernels in `js/ash-worker.js` (f32 storage, f64 accumulators) are
-   gated at ≤ −80 dB rel. RMS vs golden (`tests/ash-core.mjs`,
-   `tests/ash-wasm.py`) instead of bit-identical; G10 parametric LM is
-   trajectory-sensitive and reported against golden only (Rust LM cost
-   must track the JS LM cost; gate in `tests/ash-core.mjs`). **No JS
-   fallback (2026-12-21):** ash-core is mandatory in workers and for
-   grid/DF/post/capture/spectra/LUFS generation stages — the duplicate
-   JS kernels and main-thread fallback loops were removed; load/task
-   failure aborts generation with an error. (Main-thread JS remains only
-   as primary orchestration/design, for non-generation spectra refreshes
-   via `analyzeBrirSpectraAndTelemetry`, and as bootstrap for the
-   synchronous analyzer octave smoothing in `js/calculation-engine.js` until the async
-   main-thread ash-core instance is ready.)
+   The engine is tempora's `ui-redesign` engine: shared-memory and
+   worker-message paths give identical output, and each backend (CPU,
+   WebGPU) is bit-identical to theirs; WebGPU and CPU differ only within the
+   golden gates. Performance changes must remain bit-identical (hash-gated)
+   unless the owner explicitly relaxes to the ≤1 PCM24 LSB golden
+   tolerance. **Ash-core exception (owner decision 2026-12-21):** the Rust
+   WASM kernels are gated at ≤ −80 dB rel. RMS vs golden
+   (`tests/ash-core.mjs`, `tests/ash-wasm.py`, with `--gpu` and
+   `--no-isolation`) instead of bit-identical; G10 parametric LM is
+   trajectory-sensitive and reported against golden only. **No JS fallback
+   (2026-12-21):** ash-core is mandatory; load/task failure aborts
+   generation with an error (WebGPU failures fall back to WASM with a
+   console warning).
 2. **Playback semantics (briq mandatory, owner decision 2026-12-24):** IR preparation
    (`prepareBrirEffeTune`, `js/brir-fft-and-parsers.js`) mirrors upstream `prepareIr`
    (leading-silence slice, energy normalization, preset `dw/de/dl/pd/dc/co/dt/tr`).
@@ -195,9 +215,8 @@ JS lines remaining.
    before the vendor engine was removed); `tests/engine-benchmark.py` measures
    render/create/size against a baseline tree. The reference chain in
    `test_suite/` is the ground truth.
-3. **Theme contract:** cookie `theme_preference` (`auto|light|dark`, 365 d);
-   `<html data-theme>` is always resolved to `dark`/`light`, never `auto`.
-   The tab-bar button cycles Auto → Light → Dark.
+3. **Theme contract:** the theme follows the system setting (no toggle);
+   `<html data-theme>` is always `dark` or `light`.
 4. **Removed features stay removed** unless explicitly re-requested: Dry/Wet
    slider/buttons, the ISO frequency matrix table, and the MUSHRA
    speaker-target-finder (per-stimulus tag questions + predicted-target
@@ -205,7 +224,9 @@ JS lines remaining.
 5. **Popovers must stay portaled** to `<body>`; in-flow popovers lose to the
    graph section's stacking context/canvas.
 6. **`test_suite/` fixtures are reference data — treat as read-only.** The
-   AS-043 reference BRIR and RED Olive preset define correctness targets.
+   AS-043 reference BRIR defines correctness targets, with the RED Olive preset
+   now at `tests/equivalence-preset.effetune_preset` (the factory preset is
+   `Michelle's RED tuning`).
 7. The ASH built-in catalog (`js/ash-catalog.js`, deleted in the R7
    finale) is served from the app-core rkyv archive
    (`catalog_spaces_json`/`catalog_datasets_json` via `appCatalog*` in
@@ -218,7 +239,8 @@ JS lines remaining.
 ```sh
 for f in js/*.js; do node --check "$f" || echo "FAIL $f"; done   # remaining JS syntax
 cargo test -p briq --manifest-path native/Cargo.toml             # core host tests (as applicable)
-trunk build --release --config native/ui-core/Trunk.toml         # when ui-core changed (see build.sh)
+cargo test -p ui-core -p ash-host --manifest-path native/Cargo.toml
+sh native/ui-core/build.sh                                       # when ui-core changed (also ash-host/sw-core build.sh)
 python3 -m http.server 8123                                     # serve repo root
 python3 tests/abi-inventory.py --check                          # ABI freeze
 ```
@@ -247,7 +269,7 @@ DSP changes follow a measure → single change → re-measure loop; no change
 lands on listening impressions alone.
 
 - **Harnesses live in `tests/`** (not session temp dirs):
-  `tests/equivalence.py` renders the factory preset + reference BRIR
+  `tests/equivalence.py` renders the RED Olive fixture preset + reference BRIR
   offline through briq and diffs against the frozen mirror baseline in
   `tests/equivalence-baseline.json` (gate ≤ −100 dB rel RMS; never
   `--save-baseline` — that would refreeze from briq itself).

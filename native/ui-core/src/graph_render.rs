@@ -10,10 +10,10 @@ use std::cell::RefCell;
 
 use wasm_bindgen::prelude::*;
 use web_sys::{
-    CanvasRenderingContext2d, Element, HtmlCanvasElement, HtmlElement, Window,
+    CanvasRenderingContext2d, Element, HtmlCanvasElement, HtmlElement, Path2d, Window,
 };
 
-use crate::dom;
+use crate::{dom, peq};
 
 const PAD_TOP: f64 = 28.0;
 const PAD_RIGHT: f64 = 20.0;
@@ -50,14 +50,31 @@ struct Palette {
     final_r: &'static str,
     band_fill: &'static str,
     band_stroke: &'static str,
-    handle_fill: &'static str,
-    handle_focus: &'static str,
     badge_bg: &'static str,
     badge_stroke: &'static str,
     badge_text: &'static str,
     hover_line: &'static str,
     dot_l: &'static str,
     dot_r: &'static str,
+}
+
+/// Node colour: the hue says the filter type, the shade says Q. Sharper filters
+/// stand out more: lighter on the dark graph, deeper on the light one.
+fn node_colour(filter: &str, q: f64, is_light: bool) -> String {
+    let (hue, sat) = match filter {
+        "ls" => (200, 85),
+        "hs" => (28, 90),
+        "lp" => (150, 65),
+        "hp" => (335, 80),
+        "bp" => (50, 90),
+        "no" => (0, 80),
+        "ap" => (215, 20),
+        _ => (270, 80), // peak
+    };
+    // 0 at Q 0.3 and below, 1 at Q 10 and above, logarithmic between.
+    let t = ((q.max(0.3).ln() - 0.3f64.ln()) / (10f64.ln() - 0.3f64.ln())).clamp(0.0, 1.0);
+    let light = if is_light { 46.0 - 22.0 * t } else { 52.0 + 32.0 * t };
+    format!("hsl({hue}, {sat}%, {light:.0}%)")
 }
 
 fn palette(is_light: bool) -> Palette {
@@ -91,8 +108,6 @@ fn palette(is_light: bool) -> Palette {
             final_r: "#ea580c",
             band_fill: "rgba(147, 51, 234, 0.15)",
             band_stroke: "rgba(147, 51, 234, 0.85)",
-            handle_fill: "rgba(147, 51, 234, 0.9)",
-            handle_focus: "#a855f7",
             badge_bg: "rgba(255, 255, 255, 0.97)",
             badge_stroke: "rgba(147, 51, 234, 0.8)",
             badge_text: "#581c87",
@@ -130,8 +145,6 @@ fn palette(is_light: bool) -> Palette {
             final_r: "#fb923c",
             band_fill: "rgba(192, 132, 252, 0.16)",
             band_stroke: "rgba(216, 180, 254, 0.75)",
-            handle_fill: "rgba(192, 132, 252, 0.85)",
-            handle_focus: "#d8b4fe",
             badge_bg: "rgba(15, 23, 42, 0.94)",
             badge_stroke: "rgba(192, 132, 252, 0.75)",
             badge_text: "#f3e8ff",
@@ -290,6 +303,19 @@ fn draw_polyline(
     }
     ctx.stroke();
     ctx.restore();
+}
+
+/// The response shape of a filter type as a canvas path (peak if unknown).
+fn node_shape(t: &str) -> Option<Path2d> {
+    thread_local!(static PATHS: RefCell<[Option<Path2d>; 8]> = Default::default());
+    let i = peq::NODE_SHAPES.iter().position(|shape| shape.0 == t).unwrap_or(0);
+    PATHS.with(|paths| {
+        let mut paths = paths.borrow_mut();
+        if paths[i].is_none() {
+            paths[i] = Path2d::new_with_path_string(peq::NODE_SHAPES[i].2).ok();
+        }
+        paths[i].clone()
+    })
 }
 
 fn get_ctx(canvas: &HtmlCanvasElement) -> Option<CanvasRenderingContext2d> {
@@ -558,7 +584,7 @@ pub fn render(window: &Window) {
     if !use_bg {
         ctx_set(&ctx, "letterSpacing", &JsValue::from_str("0px"));
         WM_TEXT_W.with(|c| *c.borrow_mut() = None);
-        ctx.set_font("600 9px 'JetBrains Mono', monospace");
+        ctx.set_font("600 9px -apple-system, BlinkMacSystemFont, system-ui, sans-serif");
         ctx_set(&ctx, "textAlign", &JsValue::from_str("center"));
         ctx_set(&ctx, "textBaseline", &JsValue::from_str("middle"));
         for (label, f0, f1, bg, fg) in zones {
@@ -634,7 +660,7 @@ pub fn render(window: &Window) {
         ctx_set(&ctx, "letterSpacing", &JsValue::from_str("0px"));
         WM_TEXT_W.with(|c| *c.borrow_mut() = None);
         fill_style(&ctx, p.axis_text);
-        ctx.set_font("11px 'JetBrains Mono', monospace");
+        ctx.set_font("11px -apple-system, BlinkMacSystemFont, system-ui, sans-serif");
         ctx_set(&ctx, "textAlign", &JsValue::from_str("right"));
         ctx_set(&ctx, "textBaseline", &JsValue::from_str("middle"));
         let mut db = first_db;
@@ -702,7 +728,7 @@ pub fn render(window: &Window) {
     if live_fft_on && live_active {
         let fft_grid = to_vec_f64(&state_val(window, "liveFftGrid"));
         let y_of_fft = |dbfs: f64| -> f64 {
-            let norm = ((dbfs + 96.0) / 90.0).clamp(0.0, 1.0);
+            let norm = ((dbfs + 120.0) / 126.0).clamp(0.0, 1.0);
             PAD_TOP + geom.plot_h - norm * geom.plot_h
         };
         ctx.save();
@@ -773,6 +799,14 @@ pub fn render(window: &Window) {
     let brir_paths = obj_get(&comp, "brirPaths");
     let surr_df = obj_get(&comp, "surroundDf");
     let iem_loaded = js_truthy(&state_val(window, "iemLoaded"));
+    // Curves without data are hidden in the legend (calculation-engine.js).
+    let available = |key: &str| {
+        call_window_fn(window, "isCurveAvailable", &[JsValue::from_str(key)])
+            .map(|v| js_truthy(&v))
+            .unwrap_or(true)
+    };
+    let pre_eq_shown = vc_get("preEqChain") && available("preEqChain");
+    let net_eq_shown = vc_get("netEqCurve") && available("netEqCurve");
 
     let draw_curves = |c2: &CanvasRenderingContext2d| {
         // 1. Target + bounds.
@@ -841,11 +875,11 @@ pub fn render(window: &Window) {
             draw_polyline(c2, &geom, &base_r, p.base, 1.5, &[3.0, 3.0]);
         }
         // 5. Pre-APO.
-        if vc_get("preEqChain") {
+        if pre_eq_shown {
             draw_polyline(c2, &geom, &pre_apo_r, p.pre_apo, 1.6, &[6.0, 4.0]);
         }
         // 6. Net DSP.
-        if vc_get("netEqCurve") {
+        if net_eq_shown {
             draw_polyline(c2, &geom, &net_l, p.net_l, 1.6, &[]);
             draw_polyline(c2, &geom, &net_r, p.net_r, 1.6, &[4.0, 3.0]);
         }
@@ -869,8 +903,8 @@ pub fn render(window: &Window) {
             vc_get("brirPaths"),
             vc_get("surroundDf"),
             vc_get("baseIem"),
-            vc_get("preEqChain"),
-            vc_get("netEqCurve"),
+            pre_eq_shown,
+            net_eq_shown,
             vc_get("leftFinal"),
             vc_get("rightFinal"),
             iem_loaded,
@@ -987,108 +1021,120 @@ pub fn render(window: &Window) {
         }
     }
 
-    let tool_mode = state_num_str(window, "graphToolMode");
-    if tool_mode == "eq" {
-        let pad_obj = new_obj();
-        obj_set(&pad_obj, "left", &JsValue::from_f64(PAD_LEFT));
-        obj_set(&pad_obj, "top", &JsValue::from_f64(PAD_TOP));
-        obj_set(&pad_obj, "right", &JsValue::from_f64(PAD_RIGHT));
-        obj_set(&pad_obj, "bottom", &JsValue::from_f64(PAD_BOTTOM));
-        if let Some(handles_v) = call_window_fn(
+    // Main Corrections nodes: a stem from 0 dB to each node, badged with its
+    // filter's response shape (upside down for a cut).
+    let pad_obj = new_obj();
+    obj_set(&pad_obj, "left", &JsValue::from_f64(PAD_LEFT));
+    obj_set(&pad_obj, "top", &JsValue::from_f64(PAD_TOP));
+    obj_set(&pad_obj, "right", &JsValue::from_f64(PAD_RIGHT));
+    obj_set(&pad_obj, "bottom", &JsValue::from_f64(PAD_BOTTOM));
+    // Pan mode hides the nodes: nothing to edit there.
+    let handles = if state_val(window, "graphToolMode").as_string().as_deref() == Some("pan") {
+        None
+    } else {
+        call_window_fn(
             window,
             "getMainCorrectionsActiveHandles",
             &[pad_obj, JsValue::from_f64(geom.plot_w), JsValue::from_f64(geom.plot_h)],
-        ) {
-            let handles = js_sys::Array::from(&handles_v);
-            let non_gain: Vec<String> = call_bridge(window, "getNonGainTypes", &[])
-                .as_ref()
-                .and_then(|v| {
-                    if js_sys::Array::is_array(v) {
-                        let a = js_sys::Array::from(v);
-                        Some(
-                            (0..a.length())
-                                .filter_map(|i| a.get(i).as_string())
-                                .collect(),
-                        )
-                    } else {
-                        None
-                    }
-                })
-                .unwrap_or_default();
-            for i in 0..handles.length() {
-                let h = handles.get(i);
-                let hx = obj_get(&h, "x").as_f64().unwrap_or(0.0);
-                let hy = obj_get(&h, "y").as_f64().unwrap_or(0.0);
-                let hs = obj_get(&h, "stageIdx").as_f64().unwrap_or(-1.0) as i64;
-                let hb = obj_get(&h, "bandIdx").as_f64().unwrap_or(-1.0) as i64;
-                let focused = focus_eq.map(|(s, b)| s as i64 == hs && b as i64 == hb).unwrap_or(false);
-                ctx.save();
-                ctx.begin_path();
-                ctx.arc(hx, hy, if focused { 6.5 } else { 4.2 }, 0.0, std::f64::consts::TAU);
-                fill_style(&ctx, if focused { p.handle_focus } else { p.handle_fill });
-                ctx.fill();
-                ctx.set_line_width(if focused { 2.0 } else { 1.25 });
-                stroke_style(&ctx, if focused { "#ffffff" } else { "#0f172a" });
-                ctx.stroke();
-                if focused {
-                    let f0 = obj_get(&h, "f0").as_f64().unwrap_or(0.0);
-                    let f_txt = if f0 >= 1000.0 {
-                        format!("{:.2}k", f0 / 1000.0)
-                    } else if f0 < 100.0 {
-                        format!("{f0:.1}")
-                    } else {
-                        format!("{f0:.0}")
-                    };
-                    let t0 = obj_get(&h, "t0").as_string().unwrap_or_default();
-                    let g0 = obj_get(&h, "g0").as_f64().unwrap_or(0.0);
-                    let q0 = obj_get(&h, "q0").as_f64().unwrap_or(1.0);
-                    let g_txt = if non_gain.iter().any(|t| t == &t0) {
-                        String::new()
-                    } else {
-                        format!("  {}{} dB", if g0 >= 0.0 { "+" } else { "" }, js_to_fixed(g0, 1))
-                    };
-                    let badge_text = format!(
-                        "MC #{:02} [{}]  {}Hz{}  Q {}",
-                        hb + 1,
-                        t0.to_uppercase(),
-                        f_txt,
-                        g_txt,
-                        js_to_fixed(q0, 2)
-                    );
-                    ctx_set(&ctx, "letterSpacing", &JsValue::from_str("0px"));
-                    ctx.set_font("600 10.5px 'JetBrains Mono', monospace");
-                    let tw = ctx
-                        .measure_text(&badge_text)
-                        .map(|m| m.width())
-                        .unwrap_or_else(|_| badge_text.len() as f64 * 6.0)
-                        + 14.0;
-                    let bx = (PAD_LEFT + 6.0).max((PAD_LEFT + geom.plot_w - tw - 6.0).min(hx - tw / 2.0));
-                    let by = if hy > PAD_TOP + 34.0 { hy - 28.0 } else { hy + 14.0 };
-                    fill_style(&ctx, p.badge_bg);
-                    stroke_style(&ctx, p.badge_stroke);
-                    ctx.set_line_width(1.0);
-                    ctx.begin_path();
-                    let ctx_js: JsValue = ctx.clone().into();
-                    let _ = dom::call_method(
-                        &ctx_js,
-                        "roundRect",
-                        &[
-                            JsValue::from_f64(bx),
-                            JsValue::from_f64(by),
-                            JsValue::from_f64(tw),
-                            JsValue::from(20u32),
-                            JsValue::from(6u32),
-                        ],
-                    );
-                    ctx.fill();
-                    ctx.stroke();
-                    fill_style(&ctx, p.badge_text);
-                    ctx_set(&ctx, "textAlign", &JsValue::from_str("left"));
-                    ctx_set(&ctx, "textBaseline", &JsValue::from_str("middle"));
-                    ctx.fill_text(&badge_text, bx + 7.0, by + 10.0);
-                }
-                ctx.restore();
+        )
+    };
+    if let Some(handles_v) = handles {
+        let handles = js_sys::Array::from(&handles_v);
+        for i in 0..handles.length() {
+            let h = handles.get(i);
+            let hx = obj_get(&h, "x").as_f64().unwrap_or(0.0);
+            let hy = obj_get(&h, "y").as_f64().unwrap_or(0.0);
+            let hs = obj_get(&h, "stageIdx").as_f64().unwrap_or(-1.0) as i64;
+            let hb = obj_get(&h, "bandIdx").as_f64().unwrap_or(-1.0) as i64;
+            let focused = focus_eq.map(|(s, b)| s as i64 == hs && b as i64 == hb).unwrap_or(false);
+            let t0 = obj_get(&h, "t0").as_string().unwrap_or_default();
+            let g0 = obj_get(&h, "g0").as_f64().unwrap_or(0.0);
+            let q = obj_get(&h, "q0").as_f64().unwrap_or(1.0);
+            let colour = node_colour(&t0, q, is_light);
+            ctx.save();
+            stroke_style(&ctx, &colour);
+            ctx.set_global_alpha(0.6);
+            ctx.set_line_width(1.0);
+            ctx.begin_path();
+            ctx.move_to(hx, geom.y_of_db(0.0));
+            ctx.line_to(hx, hy);
+            ctx.stroke();
+            ctx.set_global_alpha(1.0);
+
+            ctx.save();
+            let size = if focused { 1.3 } else { 1.0 };
+            let _ = ctx.translate(hx, hy);
+            let _ = ctx.scale(size, size);
+            ctx.begin_path();
+            let _ = ctx.arc(0.0, 0.0, 10.0, 0.0, std::f64::consts::TAU);
+            ctx.set_line_width(2.0);
+            stroke_style(&ctx, p.badge_bg);
+            ctx.stroke();
+            fill_style(&ctx, &colour);
+            ctx.fill();
+            if let Some(shape) = node_shape(&t0) {
+                let flip = if g0 < 0.0 && !peq::is_no_gain(&t0) { -1.0 } else { 1.0 };
+                let _ = ctx.scale(0.72, 0.72 * flip);
+                ctx_set(&ctx, "lineCap", &JsValue::from_str("round"));
+                ctx.set_line_width(2.6);
+                ctx.stroke_with_path(&shape);
             }
+            ctx.restore();
+
+            if focused {
+                let f0 = obj_get(&h, "f0").as_f64().unwrap_or(0.0);
+                let f_txt = if f0 >= 1000.0 {
+                    format!("{:.2}k", f0 / 1000.0)
+                } else if f0 < 100.0 {
+                    format!("{f0:.1}")
+                } else {
+                    format!("{f0:.0}")
+                };
+                let q0 = obj_get(&h, "q0").as_f64().unwrap_or(1.0);
+                let name = peq::NODE_SHAPES
+                    .iter()
+                    .find(|shape| shape.0 == t0)
+                    .map(|shape| shape.1.to_string())
+                    .unwrap_or_else(|| t0.to_uppercase());
+                let g_txt = if peq::is_no_gain(&t0) {
+                    String::new()
+                } else {
+                    format!("  {}{} dB", if g0 >= 0.0 { "+" } else { "" }, js_to_fixed(g0, 1))
+                };
+                let badge_text = format!("{name}  {f_txt}Hz{g_txt}  Q {}", js_to_fixed(q0, 2));
+                ctx_set(&ctx, "letterSpacing", &JsValue::from_str("0px"));
+                ctx.set_font("600 10.5px -apple-system, BlinkMacSystemFont, system-ui, sans-serif");
+                let tw = ctx
+                    .measure_text(&badge_text)
+                    .map(|m| m.width())
+                    .unwrap_or_else(|_| badge_text.len() as f64 * 6.0)
+                    + 14.0;
+                let bx = (PAD_LEFT + 6.0).max((PAD_LEFT + geom.plot_w - tw - 6.0).min(hx - tw / 2.0));
+                let by = if hy > PAD_TOP + 46.0 { hy - 42.0 } else { hy + 22.0 };
+                fill_style(&ctx, p.badge_bg);
+                stroke_style(&ctx, p.badge_stroke);
+                ctx.set_line_width(1.0);
+                ctx.begin_path();
+                let ctx_js: JsValue = ctx.clone().into();
+                let _ = dom::call_method(
+                    &ctx_js,
+                    "roundRect",
+                    &[
+                        JsValue::from_f64(bx),
+                        JsValue::from_f64(by),
+                        JsValue::from_f64(tw),
+                        JsValue::from(20u32),
+                        JsValue::from(6u32),
+                    ],
+                );
+                ctx.fill();
+                ctx.stroke();
+                fill_style(&ctx, p.badge_text);
+                ctx_set(&ctx, "textAlign", &JsValue::from_str("left"));
+                ctx_set(&ctx, "textBaseline", &JsValue::from_str("middle"));
+                let _ = ctx.fill_text(&badge_text, bx + 7.0, by + 10.0);
+            }
+            ctx.restore();
         }
     }
 
@@ -1130,7 +1176,7 @@ pub fn render(window: &Window) {
     // Watermark.
     let wm_size = (width * 0.016).clamp(10.0, 16.0);
     ctx.save();
-    ctx.set_font(&format!("italic 700 {wm_size}px 'JetBrains Mono', monospace"));
+    ctx.set_font(&format!("italic 700 {wm_size}px -apple-system, BlinkMacSystemFont, system-ui, sans-serif"));
     ctx_set(&ctx, "letterSpacing", &JsValue::from_str("0.5px"));
     let wm_w = WM_TEXT_W.with(|c| {
         let mut c = c.borrow_mut();
@@ -1211,9 +1257,6 @@ fn js_to_fixed(x: f64, digits: usize) -> String {
     format!("{rounded:.digits$}", digits = digits)
 }
 
-fn state_num_str(window: &Window, key: &str) -> String {
-    state_val(window, key).as_string().unwrap_or_default()
-}
 
 fn call_window_fn(window: &Window, name: &str, args: &[JsValue]) -> Option<JsValue> {
     let wj = dom::window_js(window);
@@ -1262,4 +1305,17 @@ pub fn init(window: &Window) -> bool {
         render(window);
     }
     true
+}
+
+#[cfg(test)]
+mod node_colour_tests {
+    use super::node_colour;
+
+    #[test]
+    fn hue_by_type_shade_by_q() {
+        assert_eq!(node_colour("pk", 0.1, false), "hsl(270, 80%, 52%)");
+        assert_eq!(node_colour("pk", 25.0, false), "hsl(270, 80%, 84%)");
+        assert_eq!(node_colour("hs", 0.3, true), "hsl(28, 90%, 46%)");
+        assert_eq!(node_colour("hs", 10.0, true), "hsl(28, 90%, 24%)");
+    }
 }

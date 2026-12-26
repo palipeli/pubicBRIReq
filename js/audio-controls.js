@@ -13,26 +13,26 @@
       }
     }
 
+    // Everything that names the tracks: the title (itself a select), the MUSHRA
+    // select and the list in the Files drawer (ui-core track_list.rs).
     function syncAudioTrackSelectors() {
       const topSel = document.getElementById("audioTrackSelect");
       const mushraSel = document.getElementById("mushraTrackSelect");
-      const tracks = audioEngine.tracks;
+      const { tracks, activeTrackIdx: active } = audioEngine;
+      const cur = tracks[active];
+      document.getElementById("audioTrackName").textContent = !cur
+        ? "No track loaded"
+        : tracks.length > 1 ? `[${active + 1}/${tracks.length}] ${cur.name}` : cur.name;
       if (topSel) {
-        if (tracks.length > 1) {
-          topSel.classList.remove("hidden");
-          topSel.innerHTML = tracks.map((t, i) => `<option value="${i}" ${i === audioEngine.activeTrackIdx ? "selected" : ""}>${i + 1}. ${t.name}</option>`).join("");
-        } else {
-          topSel.classList.add("hidden");
-          topSel.innerHTML = "";
-        }
+        topSel.disabled = tracks.length === 0;
+        topSel.replaceChildren(...tracks.map((t, i) => new Option(`${i + 1}. ${t.name}`, i, i === active, i === active)));
       }
       if (mushraSel) {
-        if (tracks.length === 0) {
-          mushraSel.innerHTML = `<option value="-1">No track loaded</option>`;
-        } else {
-          mushraSel.innerHTML = tracks.map((t, i) => `<option value="${i}" ${i === audioEngine.activeTrackIdx ? "selected" : ""}>Track ${i + 1}/${tracks.length}: ${t.name}</option>`).join("");
-        }
+        mushraSel.replaceChildren(...(tracks.length === 0
+          ? [new Option("No track loaded", "-1")]
+          : tracks.map((t, i) => new Option(`Track ${i + 1}/${tracks.length}: ${t.name}`, i, i === active, i === active))));
       }
+      window.onAudioTracksChanged?.();
     }
 
     async function selectAudioTrack(idx, autoPlayIfWasPlaying = true) {
@@ -50,9 +50,6 @@
       audioEl.load();
       audioEngine.trackLoaded = true;
 
-      document.getElementById("audioTrackName").textContent = audioEngine.tracks.length > 1
-        ? `[${idx + 1}/${audioEngine.tracks.length}] ${track.name}`
-        : track.name;
       document.getElementById("unloadAudioBtn").classList.remove("hidden");
       document.getElementById("audioScrubber").disabled = false;
       document.getElementById("audioCurrentTime").textContent = "00:00";
@@ -80,44 +77,26 @@
       }
     }
 
-    function addAudioTrackFiles(fileList) {
+    // savedIds: ids of tracks restored from storage (ui-core track_list.rs).
+    function addAudioTrackFiles(fileList, savedIds = null) {
       const files = Array.from(fileList || []).filter((f) => f && (f.type.startsWith("audio/") || /\.(flac|mp3|wav|ogg|m4a|aac|opus|webm)$/i.test(f.name)));
       if (files.length === 0) return;
       const firstNewIdx = audioEngine.tracks.length;
-      for (const file of files) {
+      files.forEach((file, i) => {
         audioEngine.tracks.push({
           name: file.name,
           url: URL.createObjectURL(file),
-          file
+          file,
+          savedId: savedIds?.[i]
         });
-      }
+      });
       if (audioEngine.activeTrackIdx < 0) {
         selectAudioTrack(firstNewIdx, false);
       } else {
-        const cur = audioEngine.tracks[audioEngine.activeTrackIdx];
-        document.getElementById("audioTrackName").textContent = audioEngine.tracks.length > 1
-          ? `[${audioEngine.activeTrackIdx + 1}/${audioEngine.tracks.length}] ${cur.name}`
-          : cur.name;
         syncAudioTrackSelectors();
       }
-      showToast(`Added ${files.length} audio test track${files.length === 1 ? "" : "s"} (${audioEngine.tracks.length} total).`, "success");
+      if (!savedIds) showToast(`Added ${files.length} audio test track${files.length === 1 ? "" : "s"} (${audioEngine.tracks.length} total).`, "success");
     }
-
-    // Template test track bundled with the project: load it automatically so
-    // playback is ready with no upload step (silent if unavailable).
-    (async function loadTemplateTestTrack() {
-      try {
-        const res = await fetch(encodeURI("test_suite/20 - 看花.flac"));
-        if (!res.ok) return;
-        const blob = await res.blob();
-        if (!blob.size) return;
-        const file = new File([blob], "20 - 看花.flac", { type: blob.type || "audio/flac" });
-        if (audioEngine.tracks.some((tr) => tr.name === file.name)) return;
-        addAudioTrackFiles([file]);
-      } catch (err) {
-        console.warn("Template test track unavailable:", err);
-      }
-    })();
 
     document.getElementById("audioFileInput").addEventListener("change", (e) => {
       if (e.target.files?.length) addAudioTrackFiles(e.target.files);
@@ -141,10 +120,15 @@
       if (files?.length) addAudioTrackFiles(files);
     });
 
-    document.getElementById("unloadAudioBtn").addEventListener("click", () => {
-      if (audioEngine.activeTrackIdx >= 0 && audioEngine.activeTrackIdx < audioEngine.tracks.length) {
-        const removed = audioEngine.tracks.splice(audioEngine.activeTrackIdx, 1)[0];
-        if (removed?.url) URL.revokeObjectURL(removed.url);
+    document.getElementById("unloadAudioBtn").addEventListener("click", () => removeAudioTrack(audioEngine.activeTrackIdx));
+
+    function removeAudioTrack(idx) {
+      const removed = audioEngine.tracks.splice(idx, idx >= 0 ? 1 : 0)[0];
+      if (removed?.url) URL.revokeObjectURL(removed.url);
+      if (removed && idx !== audioEngine.activeTrackIdx) {
+        if (idx < audioEngine.activeTrackIdx) audioEngine.activeTrackIdx--;
+        syncAudioTrackSelectors();
+        return;
       }
       if (audioEngine.tracks.length > 0) {
         const nextIdx = Math.min(audioEngine.activeTrackIdx, audioEngine.tracks.length - 1);
@@ -159,7 +143,6 @@
       audioEngine.objectUrl = null;
       audioEngine.trackLoaded = false;
       state.liveFftActive = false;
-      document.getElementById("audioTrackName").textContent = "No track loaded";
       document.getElementById("unloadAudioBtn").classList.add("hidden");
       document.getElementById("audioScrubber").disabled = true;
       document.getElementById("audioScrubber").value = "0";
@@ -178,7 +161,7 @@
       syncPlayPauseIcons();
       renderCanvas();
       showToast("Unloaded all audio tracks.", "info");
-    });
+    }
 
     async function toggleAudioPlayPause() {
       if (!audioEngine.trackLoaded) {
@@ -294,11 +277,11 @@
       if (audioEngine.dspActive) {
         btn.className = "lg-btn lg-btn-emerald px-3.5 py-1.5 text-xs font-semibold flex items-center gap-1.5";
         dot.className = "w-2 h-2 rounded-full bg-emerald-300 shadow-[0_0_8px_rgba(110,231,183,0.9)]";
-        lbl.textContent = "DSP: ACTIVE (A/B)";
+        lbl.textContent = "DSP on";
       } else {
         btn.className = "lg-btn lg-btn-amber px-3.5 py-1.5 text-xs font-semibold flex items-center gap-1.5";
         dot.className = "w-2 h-2 rounded-full bg-amber-300";
-        lbl.textContent = "DSP: BYPASSED (DRY)";
+        lbl.textContent = "DSP bypassed";
       }
       if (audioEngine.ctx) {
         const now = audioEngine.ctx.currentTime;
@@ -311,7 +294,7 @@
     document.getElementById("audioLimiterBtn").addEventListener("click", () => {
       audioEngine.limiterEnabled = !audioEngine.limiterEnabled;
       const btn = document.getElementById("audioLimiterBtn");
-      btn.textContent = audioEngine.limiterEnabled ? "Limiter: ON" : "Limiter: OFF";
+      btn.textContent = audioEngine.limiterEnabled ? "Limiter on" : "Limiter off";
       btn.className = audioEngine.limiterEnabled
         ? "lg-btn lg-btn-emerald px-3 py-1.5 text-xs font-mono"
         : "lg-btn px-3 py-1.5 text-xs font-mono text-slate-300";
@@ -379,11 +362,6 @@
 
     function syncAllSegmentedThumbs() {
       syncSegmentedThumb(
-        "toolModeSeg",
-        document.getElementById(state.graphToolMode === "eq" ? "toolModeEqBtn" : "toolModePanBtn"),
-        state.graphToolMode === "eq" ? "purple" : "sky"
-      );
-      syncSegmentedThumb(
         "anchorModeSeg",
         document.getElementById(
           state.anchorMode === "linked"
@@ -398,6 +376,11 @@
         "workbenchTabSeg",
         document.getElementById(state.activeWorkbenchTab === "effetune" ? "tabEffeTuneWorkbench" : "tabApoWorkbench"),
         state.activeWorkbenchTab === "effetune" ? "purple" : "amber"
+      );
+      syncSegmentedThumb(
+        "toolModeSeg",
+        document.getElementById(state.graphToolMode === "eq" ? "toolModeEqBtn" : "toolModePanBtn"),
+        state.graphToolMode === "eq" ? "purple" : "sky"
       );
     }
 

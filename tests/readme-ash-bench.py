@@ -4,7 +4,9 @@
 Same SADIE-KEMAR listener, settings and five configurations in both engines:
 AS-043 low/medium/high spatial resolution, AS-003 long room, AS-015 5-sector
 studio. Upstream runs in its own checkout/venv; MyBRIR runs in headless
-Chromium (Playwright) with the Rust/WASM worker pool. Medians of warm runs.
+Chromium (Playwright) with the Rust/WASM worker pool, as a returning visitor
+(page isolated by the service worker, so shared memory) with WebGPU.
+--no-gpu measures the WASM path. Medians of warm runs.
 
 Usage:
   python3 tests/readme-ash-bench.py \
@@ -117,9 +119,9 @@ async ([reps, warm]) => {
   let frames = 0;
   for (let i = 0; i < reps + warm; i++) {
     // Cold synthesis per rep (upstream has no cross-call reuse): drop the
-    // prepared-grid/room/target-FIR reuse caches so every rep rebuilds
+    // prepared-grid/room reuse so every rep rebuilds
     // the HRIR grid like generate_integrated_brir does per call.
-    try { ashPrepared = ashRoomCache = ashTargetFirCache = null; } catch (_) {}
+    try { ashHost.dropReuse(); } catch (_) {}
     const t = performance.now();
     await synthesizeAsh4chBrir();
     const dt = (performance.now() - t) / 1000;
@@ -149,7 +151,7 @@ def run_upstream(upstream, reps, warm=2):
     return data["times"], data.get("shape")
 
 
-def run_browser(upstream, reps, warm=2):
+def run_browser(upstream, reps, warm=2, gpu=True, env=None):
     server = subprocess.Popen(
         [sys.executable, "-m", "http.server", str(PORT), "--bind", "127.0.0.1"],
         cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -159,7 +161,8 @@ def run_browser(upstream, reps, warm=2):
     try:
         time.sleep(1.0)
         with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True, args=[
+            # The new headless mode has a real GPU adapter; the old shell has none.
+            browser = p.chromium.launch(headless=True, channel="chromium" if gpu else None, args=[
                 "--autoplay-policy=no-user-gesture-required",
                 "--use-fake-device-for-media-stream",
                 "--use-fake-ui-for-media-stream"])
@@ -185,6 +188,16 @@ def run_browser(upstream, reps, warm=2):
             page.route("**/*", route)
             page.goto(URL, wait_until="domcontentloaded")
             page.wait_for_timeout(5000)
+            # Second load: the service worker now isolates the page.
+            page.reload(wait_until="domcontentloaded")
+            page.wait_for_timeout(5000)
+            if gpu:
+                page.wait_for_function("typeof ashHost === 'undefined' || ashHost.gpuReady()", timeout=30000)
+            if env is not None:
+                env.update(page.evaluate("""() => ({ isolated: !!globalThis.crossOriginIsolated,
+                    webgpu: typeof ashHost !== 'undefined' && ashHost.gpuReady() === true,
+                    cores: navigator.hardwareConcurrency })"""))
+                env["browser"] = "headless Chromium " + browser.version
             page.evaluate("document.querySelector('.intro-x')?.click()")
             page.wait_for_timeout(300)
             for cfg in CONFIGS:
@@ -206,14 +219,16 @@ def main():
     ap.add_argument("--reps", type=int, default=5)
     ap.add_argument("--warm", type=int, default=2)
     ap.add_argument("--out", default=None)
+    ap.add_argument("--no-gpu", action="store_true")
     args = ap.parse_args()
 
     up_times, shape = run_upstream(args.upstream, args.reps, args.warm)
     print("upstream:", {k: [round(x, 3) for x in v] for k, v in up_times.items()}, flush=True)
-    br = run_browser(args.upstream, args.reps, args.warm)
+    env = {}
+    br = run_browser(args.upstream, args.reps, args.warm, not args.no_gpu, env)
     out = {"configs": CONFIGS, "upstreamShape": shape,
            "upstream": {k: v for k, v in up_times.items()},
-           "browser": br}
+           "browser": br, "env": dict(env, reps=args.reps)}
     text = json.dumps(out, indent=2)
     print(text)
     if args.out:

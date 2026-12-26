@@ -1,23 +1,23 @@
-//! ui-core binary (Leptos CSR, built by trunk to `vendor/ui-core/`).
-//!
-//! R4 progress: standalone PEQ panel demo (fixture preset) proving the
-//! Leptos panel port — markup/IDs/update semantics mirror
-//! `js/peq-workbench.js`. The served app still renders its JS panel;
-//! island takeover (state interop + deleting `peq-workbench.js` and
-//! `graph-*.js`/`ui-*.js`/`theme.js`/`intro-screen.js`) proceeds panel
-//! by panel as each port passes its gates.
+//! ui-core binary (Leptos CSR, built by trunk to `vendor/ui-core/`). In the
+//! served app it wires islands over index.html's markup: layout (tabs,
+//! drawers, popovers), room drawer, theme, intro tour, PEQ workbench, preset
+//! library, track list, live panel, recorder and graph renderer. Opened standalone it shows a PEQ
+//! panel demo.
 
 mod dom;
 mod graph_render;
 mod intro;
+mod layout;
 mod live_island;
 mod peq;
 mod peq_handlers;
 mod peq_island;
 mod preset_library;
+mod recorder;
+mod room_drawer;
+mod room_preview;
 mod theme;
-mod theme_wiring;
-mod webgpu;
+mod track_list;
 
 use leptos::prelude::*;
 
@@ -31,39 +31,32 @@ fn App() -> impl IntoView {
     view! {
         <main style="max-width:980px;margin:16px auto;padding:0 12px">
             <h1>"ui-core — PEQ panel (R4 standalone)"</h1>
-            <p style="color:#94a3b8;font-size:12px">
-                {format!(
-                    "theme resolve: auto+dark={} auto+light={} cycle={} meta(label)={}",
-                    theme::resolve("auto", true),
-                    theme::resolve("auto", false),
-                    theme::cycle_next("auto"),
-                    theme::meta_label("dark"),
-                )}
-            </p>
             <peq::PeqPanel idx=0 channel="BOTH" initial=initial originals=originals />
         </main>
     }
 }
 
 fn main() {
-    // Served-app mode: when the app shell markup is present, act as
-    // islands (theme toggle + intro tour) over the existing DOM and do
-    // NOT mount the standalone demo. Standalone dist (vendor page)
-    // falls through to the PEQ demo.
+    // Served app (its markup is present): islands over the existing DOM.
+    // Standalone dist (vendor page): the PEQ demo.
     let served = web_sys::window()
         .and_then(|w| w.document())
         .map(|d| d.get_element_by_id("introOverlay").is_some())
         .unwrap_or(false);
     if served {
         let window = web_sys::window().expect("browser window");
-        theme_wiring::init(&window);
+        theme::init(&window);
         intro::init(&window);
         peq_handlers::init(&window);
         peq_island::init(&window);
         preset_library::init_island(&window);
         live_island::init(&window);
         graph_render::init(&window);
-        webgpu::init(&window);
+        layout::init(&window);
+        room_drawer::init(&window);
+        room_preview::init(&window);
+        track_list::init(&window);
+        recorder::init(&window);
     } else {
         leptos::mount::mount_to_body(|| view! { <App /> });
     }

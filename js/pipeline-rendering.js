@@ -3,7 +3,18 @@
      * 7. SLOT UI SYNC & NON-PEQ PIPELINE UTILITIES RENDERING
      * ============================================================================
      */
+    // An uploaded room has no catalog id; choosing a catalog room replaces it.
+    function syncRoomFileSlot() {
+      const room = typeof ashState === "undefined" ? null : ashState.loadedRoomIr;
+      const loaded = !!room && !room.id;
+      document.getElementById("roomSlotDot").className = loaded
+        ? "w-2 h-2 rounded-full bg-sky-400 shrink-0"
+        : "w-2 h-2 rounded-full bg-slate-600 shrink-0";
+      document.getElementById("roomSlotLabel").textContent = loaded ? room.name : "None loaded";
+    }
+
     function syncSlotCardVisuals() {
+      syncRoomFileSlot();
       document.getElementById("iemSlotDot").className = state.iemLoaded
         ? "w-2 h-2 rounded-full bg-emerald-400 shrink-0"
         : "w-2 h-2 rounded-full bg-slate-600 shrink-0";
@@ -21,7 +32,7 @@
       document.getElementById("unloadPresetBtn").classList.toggle("hidden", !state.preset);
 
       document.getElementById("brirSlotDot").className = state.brirLoaded
-        ? "w-2 h-2 rounded-full bg-sky-400 shrink-0"
+        ? "w-2 h-2 rounded-full fold-dot-pink shrink-0"
         : "w-2 h-2 rounded-full bg-slate-600 shrink-0";
       document.getElementById("brirSlotLabel").textContent = state.brirLoaded
         ? `${state.brirFileName} (${state.brirLengthSamples.toLocaleString()} smp @ ${state.sampleRate} Hz)`
@@ -46,7 +57,7 @@
       const enableBtn = document.getElementById("enableAllDspBtn");
 
       if (!state.preset || !Array.isArray(state.preset.pipeline) || state.preset.pipeline.length === 0) {
-        list.innerHTML = `<div class="text-xs text-slate-400 font-mono py-3 text-center">No EffeTune preset loaded.</div>`;
+        list.innerHTML = `<div class="text-xs text-slate-400 font-mono py-3 text-center">No preset loaded.</div>`;
         bypassBtn.classList.add("hidden");
         enableBtn.classList.add("hidden");
         return;
@@ -168,7 +179,7 @@
                 <span class="font-medium text-white truncate">IR Reverb</span>
               </label>
               <div class="flex items-center gap-1.5 font-mono text-[11px] shrink-0">
-                <span class="text-slate-300/75" title="Exported EffeTune Wet Level (-96 to +12 dB)">Wet:</span>
+                <span class="text-slate-300/75" title="Wet level (-96 to +12 dB)">Wet:</span>
                 <input type="number" min="-96" max="12" step="0.5" value="${wetDb.toFixed(1)}" onchange="window.updateIrReverbWetDb(${idx}, parseFloat(this.value))" class="lg-input w-16 px-2 py-0.5 text-right text-sky-200" />
                 <span class="text-slate-300/75">dB</span>
                 ${isModified ? `<button type="button" onclick="window.resetIrReverbWetDb(${idx})" class="lg-btn px-2 py-0.5 text-[10px] text-amber-200" title="Restore original imported Wet Level (${origDw.toFixed(1)} dB)">↺</button>` : ""}
@@ -384,8 +395,8 @@
       const defaults = ADD_STAGE_DEFAULTS[kind];
       if (!defaults) return;
       if (!state.preset) {
-        state.preset = { name: "Custom EffeTune Preset", pipeline: [] };
-        state.presetFileName = "Custom EffeTune Preset";
+        state.preset = { name: "Custom preset", pipeline: [] };
+        state.presetFileName = "Custom preset";
       }
       if (!Array.isArray(state.preset.pipeline)) state.preset.pipeline = [];
       const stage = { name: kind, enabled: true, parameters: JSON.parse(JSON.stringify(defaults)) };

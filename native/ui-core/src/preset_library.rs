@@ -2,7 +2,7 @@
 //! library entries (preset JSON + paired BRIR blob) persisted via the
 //! existing `persistIdbGet/Put` path (rexie-primary since R7), share
 //! links (`#p=` deflate/base64url with raw fallback, bare tolerated),
-//! and the factory RED Olive loader. Rendering mounts into `#libList`;
+//! and the factory preset loader. Rendering mounts into `#libList`;
 //! buttons (`libSaveBtn/libShareBtn/libFactoryBtn`) and the name input
 //! stay host markup in index.html with Rust listeners attached here.
 //! Base64url is implemented locally (no app-core link); CompressionStream
@@ -384,7 +384,7 @@ async fn load_factory(window: &Window) {
     let Some(v) = call_window(
         window,
         "fetch",
-        &[JsValue::from_str("test_suite/RED%20Olive%20et%20al.effetune_preset")],
+        &[JsValue::from_str("test_suite/Michelle%27s%20RED%20tuning.effetune_preset")],
     ) else {
         fail(window, "fetch unavailable".to_string());
         return;
@@ -413,11 +413,11 @@ async fn load_factory(window: &Window) {
     if call_window(
         window,
         "loadEffeTunePresetObject",
-        &[parsed, JsValue::from_str("RED Olive et al.effetune_preset")],
+        &[parsed, JsValue::from_str("Michelle's RED tuning.effetune_preset")],
     )
     .is_some()
     {
-        toast(window, "Loaded factory RED Olive preset (reference fixture).", "success");
+        toast(window, "Loaded factory preset: Michelle's RED tuning.", "success");
     } else {
         fail(window, "loadEffeTunePresetObject failed".to_string());
     }
@@ -749,7 +749,7 @@ fn init(window: &Window) -> bool {
                 Some(preset) => export_preset_obj(&w, &preset, now_ms),
                 None => {
                     let o = new_obj();
-                    obj_set(&o, "name", &JsValue::from_str("Exported EffeTune Preset"));
+                    obj_set(&o, "name", &JsValue::from_str("Exported preset"));
                     obj_set(&o, "pipeline", &js_sys::Array::new().into());
                     o
                 }

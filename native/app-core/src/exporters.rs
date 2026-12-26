@@ -74,7 +74,7 @@ pub struct PresetExport {
 pub fn export_preset(preset: Option<&Value>, timestamp_ms: i64) -> PresetExport {
     let mut obj = match preset {
         Some(p) => p.clone(),
-        None => json!({ "name": "Exported EffeTune Preset", "pipeline": [] }),
+        None => json!({ "name": "Exported preset", "pipeline": [] }),
     };
     let mut wet_levels = Vec::new();
     if let Some(pipe) = obj.get_mut("pipeline").and_then(|p| p.as_array_mut()) {
@@ -175,7 +175,7 @@ fn apo_type(t: &str) -> &'static str {
 
 pub fn export_apo(preset: Option<&Value>, overlay: &Value) -> String {
     let mut lines: Vec<String> = vec![
-        "# Exported from MyBRIR — compensated headphone response, BRIR & EffeTune DSP analysis".to_string(),
+        "# Exported from MyBRIR — compensated headphone response, BRIR and preset analysis".to_string(),
         format!(
             "Preamp: {} dB",
             js_to_fixed(num_or(overlay.get("preampDb"), 0.0), 2)

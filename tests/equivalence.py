@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Offline equivalence harness for the realtime DSP chain (briq worklet).
 
-Renders the factory RED Olive preset + reference test_suite BRIR through
+Renders the RED Olive preset (tests/equivalence-preset.effetune_preset, the
+factory preset the baseline was taken with) + reference test_suite BRIR through
 the briq offline path (js/briq-worklet.js renderBriqOffline, latency-aligned)
 in an OfflineAudioContext and fingerprints the output.
 The frozen baseline in tests/equivalence-baseline.json is the former
@@ -115,7 +116,9 @@ def main():
             page.goto(URL, wait_until="domcontentloaded")
             page.wait_for_timeout(4000)
             page.evaluate("document.querySelector('.intro-x')?.click()")
-            page.evaluate("loadFactoryPreset()")
+            page.evaluate("""async () => loadEffeTunePresetObject(
+                await (await fetch('tests/equivalence-preset.effetune_preset')).json(),
+                'RED Olive et al.effetune_preset')""")
             page.wait_for_timeout(1200)
             ok = page.evaluate(LOAD_JS, brir_name)
             page.wait_for_timeout(1500)

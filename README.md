@@ -22,16 +22,19 @@ A single browser page with no runtime dependencies that calibrates your headphon
 
 <p align="center"><strong>1.3.0 — the total Rust/WASM build.</strong> The analyzer chain, graph rendering, PEQ/APO/theme/intro/preset-library panels, live-routing decisions, settings/history storage (rexie IndexedDB), the rkyv catalog/targets data and even the service worker now run in Rust; the JavaScript fallback implementations are deleted and core failures surface as errors instead of silent fallbacks. BRIR synthesis is now measured 23–50× faster than upstream ASH-Toolset on identical settings. See <a href="#performance">Performance</a>.</p>
 
+<p align="center"><strong>One screen, WebGPU synthesis.</strong> The page is now a single workspace with drawers and a bottom player bar, and BRIR generation runs on tempora's reworked engine with WebGPU calibration, both ported to Rust from the <code>ui-redesign</code> branch.</p>
+
 <h2 id="performance">Performance</h2>
 
 <p align="center">
-  <img src="media/readme/perf-vs-ash-toolset.png" alt="Bar chart: BRIR synthesis time of upstream ASH-Toolset (Python) vs MyBRIR (Rust/WASM) with the same SADIE-KEMAR listener and settings across five configurations — 25.7× faster at low resolution, 35.7× at medium, 50.4× at high, 48.0× on the long-room space and 23.1× on the 5-sector studio" width="100%">
+  <img src="media/readme/perf-vs-ash-toolset.png" alt="Bar chart: BRIR synthesis time of upstream ASH-Toolset (Python) vs MyBRIR (Rust/WASM with WebGPU) with the same SADIE-KEMAR listener and settings across five configurations — 30.8× faster at low resolution, 72.9× at medium, 90.3× at high, 58.1× on the long-room space and 37.0× on the 5-sector studio" width="100%">
 </p>
 
-- **23–50× faster than upstream ASH-Toolset itself**: same listener (SADIE-KEMAR), same acoustic spaces and settings, same machine, five configurations (upstream → MyBRIR medians):
-  AS-043 low res 2.13 s → 0.08 s (**25.7×**), medium 4.47 s → 0.13 s (**35.7×**), high 6.83 s → 0.14 s (**50.4×**),
-  AS-003 long room 5.86 s → 0.12 s (**48.0×**), AS-015 5-sector studio 2.07 s → 0.09 s (**23.1×**).
-  Upstream is the single-process Python reference; MyBRIR runs the Rust/WASM core across a worker pool in the browser.
+- **31–90× faster than upstream ASH-Toolset itself**: same listener (SADIE-KEMAR), same acoustic spaces and settings, same machine, five configurations (upstream → MyBRIR medians):
+  AS-043 low res 1.62 s → 0.052 s (**30.8×**), medium 4.28 s → 0.059 s (**72.9×**), high 5.30 s → 0.059 s (**90.3×**),
+  AS-003 long room 3.64 s → 0.063 s (**58.1×**), AS-015 5-sector studio 1.89 s → 0.051 s (**37.0×**).
+  Upstream is the single-process Python reference; MyBRIR runs in the browser with WebGPU and shared memory (Apple M1, headless Chromium, median of 5 warm runs). Without WebGPU it takes 0.069–0.098 s (**23–55×**). Reproduce with `tests/readme-ash-bench.py` and `tests/readme-charts.py`.
+- **What changes cost** (High grid, AS-043, golden-gate settings; Apple M1, headless Chromium, median of 30, BRIR ready): new room or listener 115 → 42 ms, direct-gain change 98 → 36 ms, EQ change 49 → 11 ms with WebGPU; 124 → 64 ms, 105 → 58 ms and 34 → 11 ms without it. On the same path (CPU or WebGPU) its output is bit-identical to the `ui-redesign` engine.
 
 <p align="center">
   <img src="media/readme/perf-dsp-briq-vs-effetune.png" alt="Bar chart: DSP time of upstream EffeTune SIMD WASM vs briq Rust/WASM for full chain, IR-only latency 1024, IR-only latency 0, PEQ only, and node creation — briq is 1.4× faster on the full chain, 2.7× faster on the zero-latency IR path, 17.1× faster at node creation, and at parity on latency-1024 IR and PEQ, with a 0.7 MB wasm binary vs 5.6 MB" width="100%">
@@ -50,9 +53,10 @@ The speedups above are contributions to the project by **tempora** (the 1.0.0 op
 - **High-performance FFT stack**: `rustfft`/`realfft` with SIMD128, a pruned L1-resident 256→65536 real FFT for DF work, and a minimax pow-to-dB approximation for the 118M-call dB sums.
 - **Linearity decomposition** of DF calibration, post-peak and capture: per-worker room + LF/EQ bases precomputed once, exact SOS ring-down on 256-sample HRIRs, small-FFT EQ convolution, O(1) suffix-max tail peak scans.
 - **Parallel scheduling**: direction-tiled DF calibration and post-peak over a replicated grid, sharded SOFA uploads, room sectors split by azimuth across workers, stateless shaping tasks round-robin.
-- **Memory & lifecycle**: zero-copy direct-write WASM buffers, lazy grid allocation, 6-worker cap, 3 s idle pool teardown with active-session refcount, Float32 listener IR storage.
-- **Deterministic cold start**: versioned scripts/WASM are served from a disk app-shell cache (Rust service worker precache on install + Cache Storage), catalog listeners/rooms from a parsed-dataset IndexedDB cache, and worker spawning overlaps dataset staging — so the first BRIR generation after a reload is as fast as a warm one regardless of CDN state, with no change to the 3 s worker teardown or resident memory. The ash-core module also warms (fetch+compile, instance dropped) during listener load, and the prewarm pair spawns immediately instead of on idle.
-- **Idle memory**: one-shot parsers and generation data are released instead of held — h5wasm is torn down after each SOFA parse (~30 MiB in heap snapshots), listener/room IRs are dropped to descriptors after synthesis and startup auto-load (reloaded from the parsed cache on demand), surround grid/BRIR-set data builds only on intent and drops on disable, the main-thread ash-core initializes lazily at first synthesis and drops its instance after each session, the CTF reference matrix is unpinned once staged into workers, undo history keeps only the newest channel sets resident (older ones reload from their IDB blobs), and room sector data reloads on demand. Progress/meter DOM writes are throttled to ~10 fps and the live FFT redraw to 20 fps so the main thread stays calm during generation and routing.
+- **Memory & lifecycle**: zero-copy direct-write WASM buffers, lazy grid allocation, up to 16 workers (cores − 1), 2 min idle pool teardown with active-session refcount, Float32 listener IR storage.
+- **Shared memory and WebGPU** (`native/ash-host`, ported from tempora's `ui-redesign`): one main-thread engine builds the HRIR grid and room in shared WASM memory once the service worker has made the page cross-origin isolated (from the second load), and spectrum averaging and diffuse-field calibration run on WebGPU where an adapter exists, with a logged WASM fallback.
+- **Deterministic cold start**: versioned scripts/WASM are served from a disk app-shell cache (Rust service worker precache on install + Cache Storage), catalog listeners/rooms from a parsed-dataset IndexedDB cache, and worker spawning overlaps dataset staging — so the first BRIR generation after a reload is as fast as a warm one regardless of CDN state, with no change to resident memory. The ash-core module also warms (fetch+compile, instance dropped) during listener load, and the prewarm pair spawns immediately instead of on idle.
+- **Idle memory**: one-shot parsers and generation data are released instead of held — h5wasm is torn down after each SOFA parse (~30 MiB in heap snapshots), listener/room IRs are dropped to descriptors after synthesis and startup auto-load (reloaded from the parsed cache on demand), surround grid/BRIR-set data builds only on intent and drops on disable, the main-thread ash-core initializes lazily, the CTF reference matrix is unpinned once staged into workers, undo history keeps only the newest channel sets resident (older ones reload from their IDB blobs), and room sector data reloads on demand. Progress/meter DOM writes are throttled to ~10 fps so the main thread stays calm during generation and routing; the playback spectrum draws at about 60 fps, only while audio plays on the graph (10 fps with the power-saver meter rate).
 - **Off the main thread**: spectrum shaping, room-band normalization, sub-BRIR alignment, CTF reference averaging and parametric fitting run in the worker pool; the full analyzer chain (including octave smoothing) runs in a main-thread ash-core instance.
 
 The upmix71 virtual-surround peak estimator (`computeUpmix71PeakDbFromIr`) was ported to the Rust/WASM core by **Shubham Mahajan** ([@imshubhamsocial](https://github.com/imshubhamsocial)), with an independent JS oracle test and the original JS path retained as fallback.
@@ -66,7 +70,7 @@ python3 -m http.server 8123
 # open http://127.0.0.1:8123/index.html
 ```
 
-Press play — the template track auto-loads. First visit needs internet (ASH datasets, cached in IndexedDB; the built-in ASH catalog ships inside app-core and covers offline/catalog failures). To rebuild the cores yourself you need a Rust toolchain + trunk 0.22.3: `sh native/mybrir/build.sh` builds every core into `vendor/`, `sh native/ui-core/build.sh` builds the Leptos UI, and `sh native/sw-core/build.sh` regenerates `sw.js` (see `AGENTS.md`).
+Press play — the template track auto-loads. First visit needs internet (ASH datasets, cached in IndexedDB; the built-in ASH catalog ships inside app-core and covers offline/catalog failures). To rebuild the cores yourself you need a Rust toolchain + trunk 0.22.3: `sh native/mybrir/build.sh` builds every core into `vendor/`, `sh native/ash-host/build.sh` builds the worker pool and WebGPU host, `sh native/ui-core/build.sh` builds the Leptos UI, and `sh native/sw-core/build.sh` regenerates `sw.js` (see `AGENTS.md`).
 
 ---
 
@@ -74,14 +78,16 @@ Press play — the template track auto-loads. First visit needs internet (ASH da
 
 Everything on one graph: compensated headphone response, EffeTune preset / Equalizer APO overlay, and 4ch true-stereo BRIR paths — played back live through the DSP chain.
 
+- **One screen:** the rail switches **Graph / Live / MUSHRA** and opens the **Files**, **Room**, **EQ** and **Surround** drawers; the player bar (transport, meters, A/B, limiter) stays at the bottom. The layout follows tempora's `ui-redesign`; the theme follows the system.
 - **Speaker targets** — Olive et al. (default), Olive trained/untrained, Floyd Toole, Harman, Toole Fig. 13(a), Raw flat, −1 dB/oct tilt — drawn dashed with a shaded **±2.5 dB bounds band**
-- **Draw your EQ** right on the canvas (drag · right-click dot = filter type · wheel = Q · right-drag = pan), or let **Auto EQ** steer broad tonal balance into the bounds while preserving narrow detail
-- **15-band PEQ workbench** + pipeline utilities (Volume, Tilt, Crossfeed, Stereo Blend, Balance), SUM Config for BRIR channel summing
+- **Draw your EQ** right on the canvas (drag · Shift-drag = shelf · right-click node = filter type or delete · double-click or Delete = remove · wheel = Q · right-drag = pan), or let **Auto EQ** steer broad tonal balance into the bounds while preserving narrow detail
+- **15-band PEQ workbench** + Effects (Volume, Tilt, Crossfeed, Stereo Blend, Balance), Summing for BRIR channels
 - Four independent slots: compensated headphone FR · `.effetune_preset` · 4ch BRIR `.wav` · Equalizer APO `.txt`
 - **briq Rust/WASM worklet engine** (`native/briq`, published to `vendor/briq/`) does realtime playback and MUSHRA renders; the core is golden-verified against the previous EffeTune reference engine (gate ≤ −100 dB rel. RMS, measured −124.4 dB), and load/conversion failures surface explicitly instead of silently falling back
-- Export: EffeTune preset, APO `.txt`, synthesized 4ch IR WAV, graph PNG, CSV
+- **Tracks** — add several under Files → Tracks; they stay in the browser after a reload. The title in the player bar is a track menu
+- Export: EffeTune preset, APO `.txt` and 4ch BRIR WAV under Files → Save; graph PNG and CSV from the graph toolbar
 
-## ASH binaural studio
+## ASH binaural studio (Room drawer)
 
 Synthesize your own 4ch BRIR in the browser, following upstream ASH-Toolset's `generate_integrated_brir` pipeline step for step.
 
@@ -91,7 +97,8 @@ Synthesize your own 4ch BRIR in the browser, following upstream ASH-Toolset's `g
 
 - **199 acoustic spaces** + dummy heads / human HRTF listeners from the ASH catalog — or your own `.sofa` / custom room
 - Per-speaker azimuth/elevation/gain, direct-sound gain, room target, driver-to-ear interaction, LF extension
-- **Generate IR** loads the result straight into the analyzer; **Export IR** writes 4ch WAV (24-bit / 32-bit float, up to 192 kHz)
+- Pick the room from a searchable list (sortable by RT60), drag speakers on the map, then **Generate IR** loads the result straight into the analyzer; **Files → BRIR WAV** writes 4ch WAV (24-bit / 32-bit float, up to 192 kHz)
+- **‹ ›** beside Generate IR generate the previous or next room of the same type
 - Verified against the upstream fixtures in `golden/` (gated at ≤ −80 dB rel. RMS across spaces, resolutions and export rates; exact frame counts, crop and peaks)
 
 ## MUSHRA studio
@@ -120,6 +127,7 @@ ITU-R BS.1534-style blind testing, rendered and loudness-matched (BS.1770) in-pa
 
 - **Arbitrary input → processed output:** any input device (virtual loopback, interface, mic) through your headphone preset, BRIR and surround stage, out to any output device (Chromium `setSinkId`), with gain, safety limiter and live meters.
 - **Runs on the briq Rust/WASM DSP engine** (in an AudioWorklet): engine + total latency readout, **IR latency** override (0–1024 samples), and live `setParam` patching so preset tweaks never rebuild the graph.
+- **Record** the raw input, before gain and effects, to FLAC, WAV, MP3, Opus or Ogg Vorbis, with or without live input running. The Rust/WASM recorder streams to disk and is loaded only while recording.
 - **Self-healing routing:** verified sink-rebind/resume ladder recovers automatically after unplug/replug or device changes, plus a manual **Reset audio output** for wedged OS streams.
 - **Power-aware:** meter fps, power saver, keep-awake and idle auto-suspend keep the always-on processing light.
 
@@ -130,7 +138,7 @@ ITU-R BS.1534-style blind testing, rendered and loudness-matched (BS.1770) in-pa
 | File | Purpose |
 |---|---|
 | `BRIR_AS-043 … Flat….wav` | Reference 4ch BRIR (AS-043, +3.0 dB, Flat) validating synthesis/playback |
-| `RED Olive et al.effetune_preset` | Reference EffeTune preset (Volume −5 dB → IR Reverb → PEQs → Balance) |
+| `Michelle's RED tuning.effetune_preset` | Factory preset (Volume −5 dB → IR Reverb → PEQs → Balance) |
 | `Truthear Zero_ RED Target - Headphones.com IEM DF.txt` | Example compensated DF measurement (480 pts) |
 | `20 - 看花.flac` | Default playback template track (auto-loaded) |
 
@@ -150,18 +158,21 @@ js/                 Remaining orchestration scripts sharing one global scope (DS
   mushra-audition.js          MUSHRA deck/reveal
   ash-toolset.js              ASH fetchers (built-in catalog served from app-core rkyv)
   ash-synthesis.js            ASH 4ch BRIR synthesis (upstream order) + WAV export
-  ash-worker.js / ash-worker-pool.js  Worker synthesis (pooled ash-core WASM) + app-core bridges
-  ash-webgpu.js               Optional WebGPU calibration + export peak (WASM fallback)
+  ash-worker.js               Worker boot shim (loads ash-host)
+  ash-worker-pool.js          ash-host setup, app-core bridges, toasts
   live-routing.js             Live input, output sink recovery ladder, wedge detector
   briq-worklet.js             briq WASM engine bridge (native/briq, vendor/briq/)
+  recorder-worker.js          Recorder worker boot shim (loads native/recorder while recording)
+  recorder-worklet.js         Recorder capture where MediaStreamTrackProcessor is missing
   briq-processor.js           briq AudioWorklet processor (not a page script)
-  ui-tabs.js                  Tabs/popovers
 native/             Rust workspace (cargo + trunk; built binaries land in vendor/)
   ash-core/                   Synthesis kernels + analyze_chain (extern "C" ABI)
   briq/                       Realtime DSP engine (AudioWorklet core)
   app-core/                   Analyzer adjuncts: parsers, exporters, undo/live/graph decisions, rexie IDB, rkyv catalog/targets
-  ui-core/                    Leptos panels (PEQ/APO, theme, intro, preset library, live) + graph renderer
+  ash-host/                   Generation orchestration, worker pool, shared memory, WebGPU (wasm-bindgen)
+  ui-core/                    Layout (tabs, drawers, popovers, room picker), Leptos panels (PEQ/APO, preset library, live), theme, intro + graph renderer
   upmix71/                    7.1 upmix DSP + config params
+  recorder/                   Live input recorder: streaming FLAC/WAV/MP3/Opus/Vorbis encoders, runs in a worker
   sw-core/                    Service worker (generates sw.js)
   mybrir/                     Umbrella build (all roles -> vendor/)
 vendor/             Shipped WASM cores (SIMD128) + version stamps
@@ -172,7 +183,7 @@ golden/             Upstream ASH golden BRIRs + expectations (see golden/README.
 
 ASH details worth knowing: datasets are fetched from the pinned upstream commit
 `8e36665…` (ASH-Toolset v4.2.2) and cached in IndexedDB; most hosted SOFAs need a
-CORS proxy (Advanced Settings) or a local `.sofa` upload, and generation fails
+CORS proxy (Room → Advanced settings) or a local `.sofa` upload, and generation fails
 closed with an explicit message if data can't be fetched. Defaults follow
 upstream (direct gain +3.0 dB, ±30° ITU stereo) with local preferences for export
 rate (48 kHz), room target (Flat) and spatial resolution (High). One documented

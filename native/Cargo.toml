@@ -6,8 +6,8 @@
 # `cargo build` in the workspace never tries to host-build the UI.
 [workspace]
 resolver = "2"
-members = ["app-core", "ash-core", "briq", "mybrir", "upmix71", "ui-core", "sw-core"]
-default-members = ["app-core", "ash-core", "briq", "mybrir", "upmix71"]
+members = ["app-core", "ash-core", "ash-host", "briq", "mybrir", "upmix71", "ui-core", "sw-core", "recorder"]
+default-members = ["app-core", "ash-core", "ash-host", "briq", "mybrir", "upmix71", "recorder"]
 
 [workspace.dependencies]
 rustfft = { version = "6.4", default-features = false }
@@ -49,3 +49,7 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# Orchestration only (the DSP is in ash-core): size over speed.
+[profile.release.package.ash-host]
+opt-level = "s"

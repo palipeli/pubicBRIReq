@@ -146,6 +146,29 @@
 
     function liveEl(id) { return document.getElementById(id); }
 
+    // Rail Live icon: the dot blinks red while live audio is processed.
+    // syncLiveIcon runs on start, stop and context state changes; the flips
+    // ride on the meter loop, sharing its redraws instead of adding a timer
+    // or a CSS animation (which redraws every display frame).
+    let liveBlinkDot = null;
+    let liveBlinkTs = 0;
+    let liveBlinkOn = true;
+    function syncLiveIcon() {
+      const btn = liveEl("uiTabBtn-live");
+      const dot = btn?.querySelector(".live-dot");
+      if (!dot) return;
+      const on = isLiveInputActive() && audioEngine.ctx?.state === "running";
+      btn.classList.toggle("is-processing", on);
+      liveBlinkDot = on && !matchMedia("(prefers-reduced-motion: reduce)").matches ? dot : null;
+      if (!liveBlinkDot) { liveBlinkOn = true; dot.style.opacity = ""; }
+    }
+    function tickLiveIcon(ts) {
+      if (!liveBlinkDot || ts - liveBlinkTs < 160) return;
+      liveBlinkTs = ts;
+      liveBlinkOn = !liveBlinkOn;
+      liveBlinkDot.style.opacity = liveBlinkOn ? "1" : "0";
+    }
+
     function setLiveRoutingStatus(text, live) {
       const dot = liveEl("liveRoutingStatusDot");
       const txt = liveEl("liveRoutingStatusText");
@@ -598,6 +621,7 @@
       liveRoutingState.ctxWatchdogAttached = true;
       ctx.addEventListener("statechange", () => {
         wedgeLog("statechange", { state: ctx.state, sinkId: ctx.sinkId || "" });
+        syncLiveIcon();
         updateLiveLatencyReadout();
         if ((ctx.state === "suspended" || ctx.state === "interrupted") && liveRoutingState.wantActive && !liveRoutingState.autoSuspended) {
           // Chromium also fires statechange=suspended *during* our own
@@ -736,6 +760,7 @@
         liveRoutingState.analyser = analyser;
         liveRoutingState.analyserBuf = new Float32Array(analyser.fftSize);
         liveRoutingState.active = true;
+        syncLiveIcon();
 
         if (track) {
           track.addEventListener("ended", () => {
@@ -829,6 +854,7 @@
       liveInputMeterHooked = true;
       window.__liveInputMeterTick = (ts) => {
         if (!liveRoutingState.active) return;
+        tickLiveIcon(ts);
         if (!liveRoutingState.analyser) return;
         // Input analyser only feeds the Live-tab readout: disconnect it
         // while another tab is shown so it costs no render-thread work.
@@ -881,6 +907,7 @@
       const sourceNode = liveRoutingState.sourceNode;
       const stream = liveRoutingState.stream;
       liveRoutingState.active = false;
+      syncLiveIcon();
       liveRoutingState.stream = null;
       liveRoutingState.sourceNode = null;
       liveRoutingState.gainNode = null;

@@ -16,7 +16,7 @@ use wasm_bindgen::prelude::*;
 use web_sys::{Document, Element, HtmlElement, HtmlInputElement, Window};
 
 use crate::dom;
-use crate::peq::{is_no_gain, stepped_gain, DEFAULT_15_BAND_FREQS};
+use crate::peq::{is_no_gain, stepped_gain, DEFAULT_15_BAND_FREQS, NODE_SHAPES};
 
 // ---------------------------------------------------------------------------
 // JS value helpers.
@@ -657,10 +657,10 @@ fn allocate_band(window: &Window, initial_freq: f64) -> JsValue {
         None => {
             created_preset = true;
             let p = new_obj();
-            obj_set(&p, "name", &JsValue::from_str("Custom EffeTune Preset"));
+            obj_set(&p, "name", &JsValue::from_str("Custom preset"));
             obj_set(&p, "pipeline", &js_sys::Array::new().into());
             let _ = call_bridge(window, "setPresetObject", &[p.clone()]);
-            let _ = call_bridge(window, "setPresetFileName", &[JsValue::from_str("Custom EffeTune Preset")]);
+            let _ = call_bridge(window, "setPresetFileName", &[JsValue::from_str("Custom preset")]);
             p
         }
     };
@@ -866,12 +866,6 @@ fn active_handles(window: &Window, pad: &JsValue, plot_w: f64, plot_h: f64) -> J
     let Some(preset) = get_preset(window) else { return out_js };
     let Some(pipe) = get_pipeline(&preset) else { return out_js };
     let Some(range) = find_range(&pipe) else { return out_js };
-    let Some(computed) = call_bridge(window, "getComputedObject", &[]) else {
-        return out_js;
-    };
-    if computed.is_null() || computed.is_undefined() {
-        return out_js;
-    }
     if let Some(section) = stage_at(&pipe, range.0) {
         if obj_get(&section, "enabled").as_bool() == Some(false) {
             return out_js;
@@ -885,11 +879,6 @@ fn active_handles(window: &Window, pad: &JsValue, plot_w: f64, plot_h: f64) -> J
     let pad_top = obj_get(pad, "top").as_f64().unwrap_or(0.0);
     let log_min = f_min.log10();
     let log_max = f_max.log10();
-    let grid_len = call_bridge(window, "getFreqGrid", &[])
-        .map(|g| obj_get(&g, "length").as_f64().unwrap_or(1024.0) as i64)
-        .unwrap_or(1024);
-    let final_l = obj_get(&computed, "finalL");
-    let final_r = obj_get(&computed, "finalR");
     for i in range.1..range.2.min(arr_len(&pipe)) {
         let st = arr_get(&pipe, i);
         if !js_truthy(&obj_get(&st, "enabled")) {
@@ -918,13 +907,10 @@ fn active_handles(window: &Window, pad: &JsValue, plot_w: f64, plot_h: f64) -> J
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "pk".to_string())
                 .to_lowercase();
-            let mut idx = ((f0 / 20.0).ln() / 1000f64.ln() * (grid_len - 1) as f64).round() as i64;
-            idx = idx.clamp(0, grid_len - 1);
-            let curve_db = 0.5
-                * (obj_get(&final_l, &idx.to_string()).as_f64().unwrap_or(f64::NAN)
-                    + obj_get(&final_r, &idx.to_string()).as_f64().unwrap_or(f64::NAN));
+            // A node sits at its own gain; filters without gain sit on 0 dB.
+            let node_db = if is_no_gain(&t0) { 0.0 } else { g0 };
             let x = pad_left + ((f0.log10() - log_min) / (log_max - log_min)) * plot_w;
-            let y = pad_top + ((y_max - curve_db) / (y_max - y_min)) * plot_h;
+            let y = pad_top + ((y_max - node_db) / (y_max - y_min)) * plot_h;
             let h = new_obj();
             obj_set(&h, "stageIdx", &JsValue::from(i as u32));
             obj_set(&h, "bandIdx", &JsValue::from(b as u32));
@@ -934,7 +920,6 @@ fn active_handles(window: &Window, pad: &JsValue, plot_w: f64, plot_h: f64) -> J
             obj_set(&h, "t0", &JsValue::from_str(&t0));
             obj_set(&h, "x", &JsValue::from_f64(x));
             obj_set(&h, "y", &JsValue::from_f64(y));
-            obj_set(&h, "curveDb", &JsValue::from_f64(curve_db));
             out.push(&h);
         }
     }
@@ -1221,6 +1206,18 @@ pub fn init(window: &Window) -> bool {
         let v: JsValue = cb.as_ref().unchecked_ref::<js_sys::Function>().clone().into();
         reg(window, "getMainCorrectionsActiveHandles", v);
         cb.forget();
+    }
+    // eqNodeShapes: names and shapes for the graph's filter menu.
+    {
+        let shapes = js_sys::Array::new();
+        for (id, name, path) in NODE_SHAPES {
+            let shape = new_obj();
+            obj_set(&shape, "id", &JsValue::from_str(id));
+            obj_set(&shape, "name", &JsValue::from_str(name));
+            obj_set(&shape, "path", &JsValue::from_str(path));
+            shapes.push(&shape);
+        }
+        reg(window, "eqNodeShapes", shapes.into());
     }
     // evalSingleBandResponseGrid(stageIdx, bandIdx)
     {

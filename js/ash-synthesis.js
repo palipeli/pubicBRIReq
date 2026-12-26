@@ -1,87 +1,19 @@
-    // Result of the stages before the EQ design, kept for the next generation
-    // (the matching channels stay resident in the main-thread core).
-    let ashPrepared = null;
+    let ashGenerating = 0; // syntheses in progress
 
-    // Drop the reuse caches after two minutes without a generation.
+    // Drop the reuse caches and dataset IRs after two minutes without a
+    // generation.
     let ashReuseTimer = null;
     function scheduleAshReuseRelease() {
       clearTimeout(ashReuseTimer);
       ashReuseTimer = setTimeout(() => {
-        if (document.getElementById("ashSynthesizeBtn")?.disabled) { scheduleAshReuseRelease(); return; }
-        ashPrepared = ashRoomCache = ashTargetFirCache = null;
+        if (ashGenerating) { scheduleAshReuseRelease(); return; }
+        try { ashHost.releaseCaches(); } catch (_) {}
         releaseAshDatasetCaches();
+        // Reloaded from the parsed IDB cache (or the persisted user blob).
+        releaseSofaIr(ashState.loadedListenerSofa);
+        releaseSofaIr(ashState.loadedRoomIr?.sofa);
+        releaseRoomSectors(ashState.loadedRoomIr);
       }, 120000);
-    }
-
-    // Zero-pad to n_fft, normalize_brir_band, fade window, early-reflection
-    // delay (upstream order). Returns { sectorChs: [nSec][2], customRoomChs: [4] },
-    // one of them null; custom WAV/SOFA rooms are a documented deviation.
-    let ashRoomCache = null; // { room, key, prepared }
-    async function prepareAshRoom(room, p, workerSession) {
-      const fs = 44100;
-      const key = JSON.stringify([p.nFft, p.fadeStartMs, p.erDelaySmp, room.sofa ? [p.flAzDeg, p.frAzDeg] : null]);
-      if (ashRoomCache && ashRoomCache.room === room && ashRoomCache.key === key) return ashRoomCache.prepared;
-      await ensureRoomSectorsLoaded(room);
-      if (room.sofa && !room.sofa.irFlat) await ensureSofaIrLoaded(room.sofa);
-      const padded = (src, srcFs) => {
-        const a = new Float32Array(p.nFft);
-        const s = src.length && srcFs && srcFs !== fs ? resampleExactMainWasm(src, srcFs, fs) : src;
-        if (!s) throw new Error("ash-core unavailable (room resample)");
-        a.set(s.subarray(0, Math.min(s.length, p.nFft)));
-        return a;
-      };
-      let sectorChs = null, customRoomChs = null;
-      if (room.sectors && room.sectors.length) {
-        sectorChs = room.sectors.map((pair) => pair.map((ch) => padded(ch, room.fs)));
-      } else if (room.channels) {
-        customRoomChs = [0, 1, 2, 3].map((c) => padded(room.channels[c] || room.channels[0], room.fs));
-      } else if (room.sofa) {
-        const rs = room.sofa;
-        customRoomChs = [p.flAzDeg, p.frAzDeg].flatMap((azDeg) => {
-          const idx = sofaFindNearestDirectionAsh(rs.sourcePositions, rs.nMeasurements, azDeg, 0, null);
-          return [0, 1].map((c) => {
-            const base = (idx * rs.nReceivers + Math.min(c, rs.nReceivers - 1)) * rs.irLen;
-            return padded(Float64Array.from({ length: rs.irLen }, (_, i) => Number(rs.irFlat[base + i]) || 0), rs.fs);
-          });
-        });
-      }
-      const chs = sectorChs ? sectorChs.flat() : customRoomChs;
-      if (chs) {
-        await workerSession.normalizeBrirBand(chs, fs, p.nFft, 600, 1400, 10000);
-        for (const ch of chs) {
-          if (!fadeDelayWasm(ch, p.fadeWin, p.erDelaySmp)) throw new Error("ash-core unavailable (room fade/delay)");
-        }
-      }
-      const prepared = { sectorChs, customRoomChs };
-      ashRoomCache = { room, key, prepared };
-      return prepared;
-    }
-
-    // Force symmetry — upstream in-place hemisphere copy semantics.
-    function mirrorAshGrid(grid, left) {
-      const totalAz = 72, half = Math.trunc(totalAz / 2);
-      const tmp = new Float32Array(ASH_TOTAL_SAMPLES_HRIR);
-      for (const row of grid) {
-        for (let azim = 0; azim < totalAz; azim++) {
-          if (!(left ? azim <= half : (azim >= half || azim === 0))) continue;
-          const azMirror = (totalAz - azim) % totalAz;
-          for (const [src, dst] of [["R", "L"], ["L", "R"]]) {
-            tmp.set(row[azMirror][src]);
-            row[azim][dst].set(tmp);
-          }
-        }
-      }
-    }
-
-    // Room target, driver ear, HP roll-off and loudness FIRs as one filter.
-    let ashTargetFirCache = null;
-    function ashTargetFir(parts) {
-      const used = parts.filter((p) => p && p.length > 1);
-      const c = ashTargetFirCache;
-      if (c && c.used.length === used.length && c.used.every((p, i) => p === used[i])) return c.fir;
-      const fir = Float32Array.from(used.length ? used.reduce((acc, p) => convolveF32MainWasm(acc, p)) : []);
-      ashTargetFirCache = { used, fir };
-      return fir;
     }
 
     /**
@@ -106,7 +38,6 @@
       const stageTxt = document.getElementById("ashSynthStageText");
       const timerTxt = document.getElementById("ashSynthTimerText");
       const synBtn = document.getElementById("ashSynthesizeBtn");
-      let workerSession = null;
       let lastYieldAt = tStart;
       const yieldUi = () => {
         const now = performance.now();
@@ -124,7 +55,9 @@
       // the main thread (the Tailwind observer re-scans on each mutation —
       // the top main-thread cost during generation in heap/CPU traces).
       // The final 100% update always flushes.
-      let lastProgDomAt = 0;
+      // Nothing is written in the first 100 ms: a DOM change queues a frame,
+      // which would run before the workers' replies.
+      let lastProgDomAt = tStart;
       let pendingProg = null;
       const flushProgDom = () => {
         if (!pendingProg) return;
@@ -132,10 +65,10 @@
         pendingProg = null;
         lastProgDomAt = performance.now();
         if (progWrap) progWrap.classList.remove("hidden");
-        const sec = ((lastProgDomAt - tStart) / 1000).toFixed(1);
+        const ms = Math.round(lastProgDomAt - tStart);
         if (progBar) progBar.style.width = `${Math.min(100, Math.max(0, pct))}%`;
         if (stageTxt) stageTxt.textContent = label;
-        if (timerTxt) timerTxt.textContent = `${sec}s (${Math.round(pct)}%)`;
+        if (timerTxt) timerTxt.textContent = `${ms} ms (${Math.round(pct)}%)`;
       };
       const updateProg = async (pct, label) => {
         pendingProg = { pct, label };
@@ -146,7 +79,8 @@
       const db2mag = (v) => Math.pow(10.0, v / 20.0);
       const fs = 44100; // CN.FS — upstream synthesis rate, always
 
-      if (synBtn) synBtn.disabled = true;
+      ashGenerating++;
+      const busyTimer = setTimeout(() => { if (synBtn) synBtn.disabled = true; }, 100);
       try {
         const exportFs = parseInt(document.getElementById("ashSampleRateSelect").value, 10) || 44100;
         // Parameter domains mirror the upstream GUI widgets (clamps in __main__.py).
@@ -184,18 +118,9 @@
         const lfXover = parseFloat(document.getElementById("ashLfXoverSlider").value) || 0;
         const roomTarget = document.getElementById("ashRoomTargetSelect").value;
 
-        // ---- Start the worker session and EQ/LF prefetches up front so
-        // worker spawn + importScripts + cache latency overlap listener /
-        // room staging instead of serializing after it (cold first
-        // Generate after a hard reload). The finally block releases the
-        // session on the early returns below. Prefetch failures still
-        // surface (fail-closed) when awaited at their stages.
-        // When the last result is still on the GPU, one worker (spectra) will
-        // most likely do; the full set is claimed later if not.
-        const gpu = typeof ashWebGpu !== "undefined" && ashWebGpu.ready() ? ashWebGpu : null;
-        const gpuReuseLikely = Boolean(gpu && ashPrepared && gpu.holds(ashPrepared) && !captureDirs);
-        workerSession = typeof createAshWorkerSession === "function" ? createAshWorkerSession(gpuReuseLikely ? 1 : undefined) : null;
-        if (!workerSession || workerSession.failed) throw new Error("ASH WASM worker session unavailable (ash-core required)");
+        // ---- Start the EQ/LF prefetches up front. Failures still surface
+        // (fail-closed) when awaited at their stages.
+        const host = await ashHostReady;
         const eqFirPrefetch = {
           room: fetchAshEqFir("room", roomTarget),
           pinna: fetchAshEqFir("pinna", document.getElementById("ashDriverEarSelect").value),
@@ -203,6 +128,8 @@
           lfComp: fetchAshHpRolloffFir(document.getElementById("ashHpRolloffCheck").checked)
         };
         for (const p of Object.values(eqFirPrefetch)) p.catch(() => {});
+        const eqFirs = Promise.all([eqFirPrefetch.room, eqFirPrefetch.pinna, eqFirPrefetch.lfComp, eqFirPrefetch.elf]);
+        eqFirs.catch(() => {});
         const lfBrirPrefetch = lfXover >= 8 && lfExt !== "none" ? fetchAshLfBrir(lfExt) : null;
         if (lfBrirPrefetch) lfBrirPrefetch.catch(() => {});
 
@@ -241,15 +168,12 @@
         const orderCrossover = (spaceRec && spaceRec.orderCrossover) || 9;
         const fadeStartMs = (spaceRec && spaceRec.fadeStart) || 0;
 
-        // ---- Stage 1/2: HRIR grid dataset (upstream load_hrirs_list +
-        // sofa_workflow_new_dataset). Anechoic spaces: upstream GUI disables
-        // HRIR LF suppression for that generation (name contains "anechoic").
-        await updateProg(8, "Stage 1/6: Building HRIR grid dataset (25x72)... ");
+        // Upstream GUI disables HRIR LF suppression for anechoic spaces
+        // (name contains "anechoic").
         const isAnechoicSpace = /anechoic/i.test(spaceRec?.name || room.name || "");
         const hrirPreprocessed = Boolean(sofa.ashPreprocessed);
         const lfSuppression = lfNoiseSupp && !isAnechoicSpace && !hrirPreprocessed;
-        const core = await initAshMainCore();
-        if (!core) throw new Error("ASH WASM core unavailable (ash-core required)");
+        if (!(await initAshMainCore())) throw new Error("ASH WASM core unavailable (ash-core required)");
 
         // Direct gain (GUI %.1f rounding, then generation round 2dp, clamp +-10 dB)
         let directGainDb = Math.round(Math.round(directGainDbRaw * 10) / 10 * 100) / 100;
@@ -260,211 +184,9 @@
         if (directPol === "Reversed" || directPol === "Invert") globalFlip = !fetchFlipApplied;
         else if (directPol === "Original") globalFlip = fetchFlipApplied;
         const gridScale = db2mag(directGainDb) * (globalFlip ? -1 : 1);
-        const flAzIdx = Math.trunc(spkFl.azDeg / 5) * 5;
-        const frAzIdx = Math.trunc(spkFr.azDeg / 5) * 5;
         const fbFiltering = zeroPhaseLfExt || lfXover < 45;
         const useSub = lfXover >= 8 && lfExt !== "none";
         const erDelaySmp = Math.trunc((earlyReflDelayMs / 1000) * fs);
-        const processElevs = ashProcessElevs(spatialRes);
-        const postGrid = ashPostGrid(spatialRes);
-        const dfNf = 65536, dfHalf = (dfNf >> 1) + 1;
-
-        // Everything up to the DF average depends only on these inputs; when
-        // none changed since the last generation, only the EQ design, peak
-        // and export below run again.
-        const subRows = useSub ? await (lfBrirPrefetch || fetchAshLfBrir(lfExt)) : null;
-        if (useSub && !subRows) throw new Error(`ASH LF-extension dataset unavailable for ${lfExt} — generation aborted (fail-closed).`);
-        const prepRefs = [sofa, room, subRows];
-        const prepKey = JSON.stringify([
-          document.getElementById("ashDirCorrectionSelect").value, lfSuppression, suppCutoffHz, zeroPhaseSupp, hrirPreprocessed,
-          gridScale, forceSym, nFft, measRt60Ms > 0, fadeStartMs, erDelaySmp, flAzIdx, frAzIdx, spkFl.azDeg, spkFr.azDeg,
-          spkFl.elevDeg, spkFr.elevDeg, useSub ? [lfXover, orderCrossover, fbFiltering] : null, spatialRes, tailCropDb]);
-        let prep = ashPrepared;
-        const reuse = Boolean(prep) && prep.key === prepKey && prep.refs.every((ref, i) => ref === prepRefs[i]);
-        const allWorkers = !reuse || Boolean(captureDirs) || !(gpu && gpu.holds(prep));
-        if (allWorkers && gpuReuseLikely) {
-          workerSession.release();
-          workerSession = createAshWorkerSession();
-          if (!workerSession || workerSession.failed) throw new Error("ASH WASM worker session unavailable (ash-core required)");
-        }
-
-        // Worker state is staged without waiting: each worker handles its
-        // messages in order, and `staged` is awaited before results are used.
-        const staged = [];
-        const stage = (p) => { p.catch(() => {}); staged.push(p); };
-        const neededEis = [...new Set([...processElevs, ...postGrid.elevs,
-          ...(captureDirs || []).map((d) => clampNum(Number(d.elevDeg), -60, 60, 0))].map((e) => Math.trunc((e + 60) / 5)))];
-        const roomPayload = () => ({ ...prep.room, flAzDeg: spkFl.azDeg, frAzDeg: spkFr.azDeg, nFft });
-        const stageRoom = () => {
-          stage(workerSession.setRoom(roomPayload()));
-          stage(workerSession.setLf(prep.lf));
-        };
-        let gridStaged = false;
-        const stageGrid = () => {
-          if (!gridStaged) stage(workerSession.setGridShards(prep.grid, neededEis));
-          gridStaged = true;
-        };
-
-        if (reuse) {
-          if (allWorkers) { stageRoom(); stageGrid(); }
-        } else {
-          ashPrepared = null;
-          prep = { key: prepKey, refs: prepRefs };
-          const builtPromise = buildAshHrirGridDataset(sofa, {
-            dirFixUi: document.getElementById("ashDirCorrectionSelect").value,
-            lfSuppression,
-            suppCutoffHz,
-            suppZeroPhase: zeroPhaseSupp,
-            preprocessed: hrirPreprocessed,
-            workerSession,
-            onProgress: async (frac, label) => { await updateProg(8 + frac * 16, label); }
-          });
-          // ---- Room preparation is independent of the HRIR grid, so it runs
-          // while the workers build that.
-          const fadeWin = buildAshFadeWindow(nFft, fadeStartMs, fs);
-          const [built, roomPrep] = await Promise.all([
-            builtPromise,
-            measRt60Ms > 0
-              ? prepareAshRoom(room, { nFft, fadeStartMs, fadeWin, erDelaySmp, flAzDeg: spkFl.azDeg, frAzDeg: spkFr.azDeg }, workerSession)
-              : { sectorChs: null, customRoomChs: null }
-          ]);
-          prep.room = roomPrep;
-          prep.ctf = built.ctf;
-          const grid = prep.grid = built.grid; // [25 elev][72 azim] {L,R} 256 smp @44100
-          if (gridScale !== 1) {
-            const gf = grid._flat;
-            for (let i = 0; i < gf.length; i++) gf[i] *= gridScale;
-          }
-          if (forceSym === "Mirror Left" || forceSym === "Mirror Right") mirrorAshGrid(grid, forceSym === "Mirror Left");
-
-          // Custom-room deviation: a 4ch WAV/SOFA room has only FL/FR ear pairs,
-          // so every direction takes the nearer speaker's pair. This keeps the
-          // DF-calibration and post-peak grids consistent with the TS sum
-          // (previously they excluded the custom room entirely).
-          const circDistDeg = (a, b) => { const x = Math.abs((((a - b) % 360) + 360) % 360); return Math.min(x, 360 - x); };
-          const roomPairForAz = (azDeg) => {
-            const { sectorChs, customRoomChs: cr } = roomPrep;
-            if (sectorChs) return sectorChs[ashRoomSectorIdx(azDeg, sectorChs.length)];
-            if (cr) return circDistDeg(azDeg, spkFl.azDeg) <= circDistDeg(azDeg, spkFr.azDeg) ? cr.slice(0, 2) : cr.slice(2);
-            return null;
-          };
-
-          // ---- True-stereo channels (upstream fde FL/FR elev/azim), LF level
-          // alignment, LF-extension (sub) integration and crop index. Upstream
-          // always uses the elev0/az30 LL sample for LF division, sub
-          // alignment and crop, regardless of the exported positions.
-          await updateProg(34, "Stage 4/6: Integrating HRIRs and reverberation...");
-          const n256 = ASH_TOTAL_SAMPLES_HRIR;
-          const cells = new Float32Array(5 * n256);
-          const roomFlat = roomPairForAz(0) ? new Float32Array(5 * nFft) : null;
-          [[spkFl.elevDeg, flAzIdx, 0], [spkFr.elevDeg, frAzIdx, 2], [0, 30, 4]].forEach(([elevDeg, azDeg, c]) => {
-            const cell = grid[Math.trunc((elevDeg + 60) / 5)][Math.trunc(azDeg / 5)];
-            const pair = roomPairForAz(azDeg);
-            cells.set(cell.L, c * n256);
-            if (pair) roomFlat.set(pair[0], c * nFft);
-            if (c === 4) return;
-            cells.set(cell.R, (c + 1) * n256);
-            if (pair) roomFlat.set(pair[1], (c + 1) * nFft);
-          });
-          const lfOrder = fbFiltering ? Math.max(1, Math.trunc(orderCrossover / 2)) : orderCrossover;
-          const sos = useSub ? [
-            designButterworthMainWasm(lfXover, fs, Math.max(1, Math.trunc(orderCrossover / 2)), false), // alignment
-            designButterworthMainWasm(lfXover, fs, lfOrder, false),
-            designButterworthMainWasm(lfXover, fs, lfOrder, true)
-          ] : [[], [], []];
-          if (!sos.every(Boolean)) throw new Error("ash-core unavailable (Butterworth design)");
-          let subIr = null;
-          withAshMainHeap((ex, heap) => {
-            let subPtr = 0;
-            if (useSub) {
-              const sub = new Float32Array(2 * nFft);
-              const avail = Math.min(65536, subRows[0].length, nFft); // upstream CN.N_FFT fill quirk
-              for (let c = 0; c < 2; c++) sub.set(subRows[c].subarray(0, avail), c * nFft);
-              subPtr = heap.put(sub);
-            }
-            const flat = Float64Array.from(sos.flat().flatMap((q) => [q.b0, q.b1, q.b2, q.a1, q.a2]));
-            const outPtr = heap.out(Float64Array, 2);
-            ex.ts_stage(heap.put(cells), roomFlat ? heap.put(roomFlat) : 0, subPtr, heap.put(fadeWin), heap.put(flat),
-              sos[0].length, sos[1].length, sos[2].length, fbFiltering ? 1 : 0, lfXover, nFft, tailCropDb, outPtr);
-            [prep.avgMagB, prep.cropIndex] = heap.read(Float64Array, outPtr, 2);
-            if (useSub) subIr = heap.read(Float32Array, ex.ts_sub_ptr(), 2 * nFft);
-          });
-          prep.lf = {
-            subIr, hpSos: useSub ? sos[2] : null, fbFiltering, subActive: useSub,
-            invAvgB: prep.avgMagB > 0 ? 1.0 / prep.avgMagB : 1.0
-          };
-
-          // ---- Integrated DF calibration over the exact process grid: WebGPU
-          // when available, otherwise tiled over the ash-core workers (each
-          // holding only its own azimuths of the grid).
-          await updateProg(58, "Stage 5/6: Integrated DF calibration (648-dir grid)...");
-          stageRoom();
-          if (gpu) {
-            try {
-              prep.avgDb = await gpu.calibrate(prep, workerSession, processElevs, roomPayload());
-            } catch (err) {
-              console.warn("WebGPU calibration failed, using WASM:", err);
-            }
-          }
-          if (!prep.avgDb) {
-            const dfProgress = (frac, label) => {
-              updateProg(58 + Math.round(14 * frac), label || "Stage 5/6: Integrated DF calibration (648-dir grid)...").catch(() => {});
-            };
-            stageGrid();
-            try { prep.avgDb = await workerSession.dfCalibMean(processElevs); } catch (_) {}
-            if (!prep.avgDb) {
-              // Elevation-partitioned fallback: needs the whole grid and room.
-              await workerSession.setRoom({ ...roomPayload(), replicate: true });
-              await workerSession.setGrid(grid, neededEis);
-              const elevResults = await workerSession.dfCalib(processElevs, dfProgress);
-              if (!elevResults || elevResults.some((r) => !r)) throw new Error("ASH DF calibration failed in worker");
-              const avgDb = prep.avgDb = new Float64Array(dfHalf);
-              for (const res of elevResults) for (let b = 0; b < dfHalf; b++) avgDb[b] += res[b] / elevResults.length;
-            }
-          }
-          ashPrepared = prep;
-        }
-        await Promise.all(staged);
-        const { ctf, avgMagB } = prep;
-
-        // ---- Crop length from the post-LF LL sample (upstream order)
-        let cropSamples = prep.cropIndex;
-        {
-          let outMax = measRt60Ms <= 0 ? 512 : measRt60Ms <= 400 ? 33075 : measRt60Ms <= 1250 ? 64500 : measRt60Ms <= 1500 ? 99225 : 127890;
-          if (outMax > nFft) outMax = Math.max(nFft, 4000);
-          if (cropSamples < 2000 || cropSamples > outMax) cropSamples = outMax;
-          if (cropSamples > maxOutLen) cropSamples = maxOutLen;
-        }
-
-        // ---- EQ FIR: DF average -> level ends -> 1/12- and 1/N-octave
-        // smoothing -> inverse -> minimum phase -> target/ear/loudness FIRs.
-        const [roomTargetFir, pinnaFir, lfCompFir, elfFir] = await Promise.all(
-          [eqFirPrefetch.room, eqFirPrefetch.pinna, eqFirPrefetch.lfComp, eqFirPrefetch.elf]);
-        if (!pinnaFir || !elfFir) throw new Error("ASH EQ dataset missing (driver-ear/loudness FIR) — generation aborted (fail-closed).");
-        const targetFir = ashTargetFir([roomTargetFir, pinnaFir, lfCompFir, elfFir]);
-        // HRIR CTF reversal modes (upstream hrtf_df_cal_mode)
-        let ctfDb = null;
-        if (hrtfDfCalMode === "Retain Diffuse-field" || hrtfDfCalMode === "Retain and level spectrum ends") {
-          ctfDb = (hrtfDfCalMode === "Retain Diffuse-field" ? ctf && ctf.plainDb : ctf && ctf.leDb) || null;
-          if (!ctfDb) showToast("CTF retain mode needs a SOFA-built HRIR dataset (precompiled NPY has no CTF); using Enable Calibration.", "warn");
-        }
-        const isParametricCalib = calibMethod.includes("Parametric");
-        const eqParams = Float64Array.of(calibLowHz, calibHighHz, fs, calibSmoothN, Math.max(0.05, calibFactor), firLen,
-          isParametricCalib ? 2 : calibMethod.includes("Simple") ? 1 : 0);
-        const designed = withAshMainHeap((ex, heap) => {
-          const invPtr = isParametricCalib ? heap.out(Float64Array, dfHalf) : 0;
-          const len = ex.eq_design(heap.put(prep.avgDb), heap.put(eqParams), ctf && ctf.adjDb ? heap.put(ctf.adjDb) : 0,
-            ctfDb ? heap.put(ctfDb) : 0, heap.put(targetFir), targetFir.length, invPtr);
-          return isParametricCalib ? heap.read(Float64Array, invPtr, dfHalf) : heap.read(Float32Array, ex.eq_ptr(), len);
-        });
-        let eqFilter = designed;
-        if (isParametricCalib) {
-          const base = Float32Array.from(await workerSession.buildParametricEq(designed, calibLowHz, calibHighHz));
-          eqFilter = withAshMainHeap((ex, heap) => {
-            const len = ex.eq_finish(heap.put(base), base.length, heap.put(targetFir), targetFir.length);
-            return heap.read(Float32Array, ex.eq_ptr(), len);
-          });
-        }
 
         // Legacy local-only room targets (not in upstream ROOM_TARGETS)
         const legacyEqBiquads = [];
@@ -476,81 +198,30 @@
           legacyEqBiquads.push(computeBiquadCoeffs("hs", 4000, -3.0, 0.45, fs));
         }
 
-        // ---- max_amp over the exact post-process grid (upstream export). It
-        // runs on the GPU or in the workers while the true-stereo channels
-        // are equalized here.
-        const stageEq = () => stage(workerSession.setEq({ eqFilter, cropSamples, legacyBiquads: legacyEqBiquads }));
-        const postPeakPromise = (async () => {
-          if (gpu && gpu.holds(prep)) {
-            try {
-              const peak = await gpu.peak(prep, postGrid, eqFilter, cropSamples, legacyEqBiquads);
-              if (peak !== null) return peak;
-            } catch (err) {
-              console.warn("WebGPU peak scan failed, using WASM:", err);
-            }
-            if (!allWorkers) stageRoom();
-          }
-          stageGrid();
-          stageEq();
-          return workerSession.postPeak(postGrid, (frac, label) => {
-            updateProg(84 + Math.round(12 * frac), label || "Stage 6/6: Computing export peak over post grid...").catch(() => {});
-          });
-        })();
-        postPeakPromise.catch(() => {});
+        const subRows = useSub ? await (lfBrirPrefetch || fetchAshLfBrir(lfExt)) : null;
+        if (useSub && !subRows) throw new Error(`ASH LF-extension dataset unavailable for ${lfExt} — generation aborted (fail-closed).`);
+        const dirFixUi = document.getElementById("ashDirCorrectionSelect").value;
 
-        // ---- Apply EQ to true-stereo channels (upstream: convolve the
-        // crop-length slice, crop to crop_samples). Upstream
-        // apply_eq_to_brirs zeroes every non-post direction in the exported
-        // array; a speaker position outside the post grid therefore exports
-        // as silence. Mirror that for the TS channels.
-        await updateProg(84, "Stage 6/6: Applying EQ chain & export scaling...");
-        const inPostGrid = (elev, az) => postGrid.elevs.includes(elev) && postGrid.azims.includes(az);
-        const keepMask = (inPostGrid(spkFl.elevDeg, flAzIdx) ? 3 : 0) | (inPostGrid(spkFr.elevDeg, frAzIdx) ? 12 : 0);
-        const tsPeak = withAshMainHeap((ex, heap) => {
-          const legacy = Float64Array.from(legacyEqBiquads.flatMap((q) => [q.b0, q.b1, q.b2, q.a1, q.a2]));
-          return ex.ts_apply_eq(cropSamples, heap.put(legacy), legacy.length, keepMask);
+        // Grid, room, DF calibration, EQ design, peak and export scaling
+        // (native/ash-host). Per-speaker gains apply after max_amp, as upstream;
+        // `captureDirs` also returns each direction's pair for the surround set.
+        const result = await host.synthesize({
+          sofa, room, subRows, eqFirs, progress: updateProg,
+          nFft, orderCrossover, fadeStartMs, measRt60Ms, erDelaySmp,
+          spkFl, spkFr, spatialRes, forceSym,
+          directGainDb, gridScale, fbFiltering, useSub, lfXover, tailCropDb, maxOutLen,
+          grid: {
+            dirFixUi, dirFix: ashDirFixFromUi(dirFixUi), preprocessed: hrirPreprocessed,
+            lfSuppression, suppCutoffHz, suppZeroPhase: zeroPhaseSupp
+          },
+          dfMode: hrtfDfCalMode, calibMethod, calibLowHz, calibHighHz, calibSmoothN, calibFactor, firLen,
+          legacy: Float64Array.from(legacyEqBiquads.flatMap((q) => [q.b0, q.b1, q.b2, q.a1, q.a2])),
+          exportFs,
+          captureDirs,
+          capturePairGainsDb: Array.isArray(opts?.capturePairGainsDb) ? opts.capturePairGainsDb : null
         });
-        let peakGlobal = Math.max(tsPeak, await postPeakPromise);
-        if (!(peakGlobal > 0)) peakGlobal = 1e-12;
-
-        // ---- Export scaling (upstream brir_export), float32, resample to UI rate.
-        // Per-speaker gains (fde_gain_*) apply here, after max_amp, as upstream.
-        const reductionGain = db2mag((10 - directGainDb) * -0.5);
-        const exportScale = reductionGain / peakGlobal;
-        const scales = Float64Array.of(spkFl.gainDb, spkFl.gainDb, spkFr.gainDb, spkFr.gainDb).map((g) => exportScale * db2mag(g));
-        let finalChs = withAshMainHeap((ex, heap) => {
-          const outPtr = heap.out(Float32Array, 4 * cropSamples);
-          ex.ts_export(heap.put(scales), outPtr, cropSamples);
-          return [0, 1, 2, 3].map((c) => heap.read(Float32Array, outPtr + c * cropSamples * 4, cropSamples));
-        });
-        if (exportFs !== fs) finalChs = finalChs.map((ch) => resampleExactMainWasm(ch, fs, exportFs));
-
-        // Opt-in multi-direction capture (js/upmix71-synth.js surround set): each extra
-        // direction runs the identical per-pair chain as the true-stereo
-        // channels above (LF division/stage, EQ convolution, legacy EQ,
-        // post-grid zeroing, export scaling) at 0 dB pair gain. All shared
-        // stages (grid, DF calibration, EQ FIR, crop, max_amp) ran once.
-        // The no-opts path below is unchanged (golden-gated).
-        if (captureDirs) {
-          const pairGainsDb = Array.isArray(opts?.capturePairGainsDb) ? opts.capturePairGainsDb : null;
-          const items = captureDirs.map((dir, idx) => {
-            const elevDeg = clampNum(Number(dir.elevDeg), -60, 60, 0);
-            const azDeg = clampNum(Number(dir.azimDeg), 0, 355, 0);
-            const azIdx = Math.trunc(azDeg / 5) * 5;
-            return {
-              ei: Math.trunc((elevDeg + 60) / 5),
-              azDeg: azIdx,
-              inPost: inPostGrid(elevDeg, azIdx),
-              pairGain: pairGainsDb ? db2mag(Number(pairGainsDb[idx]) || 0) : 1.0,
-            };
-          });
-          stageGrid();
-          stageEq();
-          await Promise.all(staged);
-          const pairs = await workerSession.capturePairs(items, exportScale, exportFs, cropSamples);
-          if (!pairs || pairs.length !== captureDirs.length) throw new Error("ASH capture failed in worker");
-          captureResult = { fs: exportFs, taps: pairs[0][0].length, pairs, exportScale, peakGlobal, cropSamples };
-        }
+        const { channels: finalChs, exportScale, peakGlobal, avgMagB, cropSamples } = result;
+        captureResult = result.capture || null;
 
         state.sampleRate = exportFs;
         state.brirNumChannels = 4;
@@ -561,7 +232,6 @@
         state.brirMaxAmpEst = peakGlobal;
         state.brirAvgMagBLf = avgMagB;
         state.brirCropSamples = cropSamples;
-        if (typeof persistGeneratedBrir === "function") persistGeneratedBrir();
         state.brirProvenance = {
           upstreamCommit: ASH_UPSTREAM_COMMIT,
           spatialRes,
@@ -576,7 +246,7 @@
           const metaBoxEl = document.getElementById("ashSofaMetaBox");
           if (metaBoxEl) {
             const p = state.brirProvenance;
-            metaBoxEl.textContent += ` | Synth: upstream@${ASH_UPSTREAM_COMMIT.slice(0, 7)} res${spatialRes} ${p.listenerKind}${p.listenerViaProxy ? " via proxy" : ""} FL(${spkFl.azDeg}°/${spkFl.elevDeg}°/${spkFl.gainDb}dB) FR(${spkFr.azDeg}°/${spkFr.elevDeg}°/${spkFr.gainDb}dB)`;
+            metaBoxEl.textContent = metaBoxEl.textContent.split(" | Synth:")[0] + ` | Synth: upstream@${ASH_UPSTREAM_COMMIT.slice(0, 7)} res${spatialRes} ${p.listenerKind}${p.listenerViaProxy ? " via proxy" : ""} FL(${spkFl.azDeg}°/${spkFl.elevDeg}°/${spkFl.gainDb}dB) FR(${spkFr.azDeg}°/${spkFr.elevDeg}°/${spkFr.gainDb}dB)`;
           }
         }
         const lSel = document.getElementById("ashListenerSelect");
@@ -586,30 +256,28 @@
         state.brirFileName = `ASH_${room.name.replace(/[^a-z0-9]+/gi, "_")}_${lName.replace(/[^a-z0-9]+/gi, "_")}.wav`;
         audioEngine.brirBufferCacheKey = "";
 
-        await applyWorkerBrirSpectra(workerSession);
         syncSlotCardVisuals();
-        recalculateAll();
+        scheduleAudioDspUpdate();
+        // Curves, telemetry and the copy for the next page load follow later;
+        // `background` callers put the previous BRIR back instead.
+        if (!opts?.background) {
+          deferBrirAnalysis(() => {
+            if (state.brirRawChannels === finalChs && typeof persistGeneratedBrir === "function") persistGeneratedBrir();
+          });
+        }
 
-        const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);
+        const elapsedMs = (performance.now() - tStart).toFixed(1);
         updateProg(100, `Complete: ${room.name} (${finalChs[0].length.toLocaleString()} samples @ ${exportFs} Hz)`);
-        if (timerTxt) timerTxt.textContent = `${elapsedSec}s (100%)`;
-        showToast(`BRIR ready: ${finalChs[0].length.toLocaleString()} samples @ ${exportFs} Hz (${elapsedSec}s).`, "success");
+        if (timerTxt) timerTxt.textContent = `${elapsedMs} ms (100%)`;
+        showToast(`BRIR ready: ${finalChs[0].length.toLocaleString()} samples @ ${exportFs} Hz (${elapsedMs} ms).`, "success", "ashReadyToast");
         return captureResult;
       } catch (err) {
         console.error("ASH synthesis failed:", err);
         showToast(`ASH synthesis failed: ${err.message || err}`, "error");
       } finally {
-        if (synBtn) synBtn.disabled = false;
-        if (workerSession) workerSession.release();
+        clearTimeout(busyTimer);
+        if (!--ashGenerating && synBtn?.disabled) synBtn.disabled = false;
         scheduleAshReuseRelease();
-        // Idle-memory lifecycle: listener/room IRs are re-derivable from
-        // the parsed IDB cache (or persisted user blob), so drop the
-        // resident Float32Arrays until the next generation reloads them.
-        try { if (typeof releaseSofaIr === "function") releaseSofaIr(ashState.loadedListenerSofa); } catch (_) {}
-        try { if (typeof releaseSofaIr === "function") releaseSofaIr(ashState.loadedRoomIr?.sofa); } catch (_) {}
-        // Room sectors reload on demand next synth; skipped for capture
-        // synths (js/upmix71-synth.js reads sector count for its meta after capture).
-        try { if (typeof releaseRoomSectors === "function" && !captureDirs) releaseRoomSectors(ashState.loadedRoomIr); } catch (_) {}
       }
     }
 
@@ -642,15 +310,8 @@
     populateAshSpaceSelect();
     populateAshDatasetSelect();
     try { if (typeof warmAshCoreModule === "function") warmAshCoreModule(); } catch (_) {}
-    fetchSelectedRoomFile().then(() => {
-      try { if (typeof releaseSofaIr === "function") releaseSofaIr(ashState.loadedRoomIr?.sofa); } catch (_) {}
-      try { if (typeof releaseRoomSectors === "function") releaseRoomSectors(ashState.loadedRoomIr); } catch (_) {}
-    }).catch(() => {});
-    fetchAshCatalog(false).then(() => fetchSelectedListenerSofa()).then(() => {
-      // Startup auto-load leaves only the descriptor resident; generation
-      // reloads the IR from the parsed cache on demand (ensureSofaIrLoaded).
-      try { if (typeof releaseSofaIr === "function") releaseSofaIr(ashState.loadedListenerSofa); } catch (_) {}
-    }).catch(() => {});
+    fetchSelectedRoomFile().catch(() => {});
+    fetchAshCatalog(false).then(() => fetchSelectedListenerSofa()).then(scheduleAshReuseRelease).catch(() => {});
 
     // Wire ASH Toolset Dropdown Click / Focus Fetching & Controls
     ["ashSpaceSelect", "ashSpaceCategorySelect", "ashListenerTypeSelect", "ashDatasetSelect", "ashListenerSelect", "ashRoomTargetSelect", "ashDriverEarSelect", "ashLfExtSelect"].forEach((id) => {
@@ -720,6 +381,7 @@
           ashState.loadedRoomIr = { name: file.name, fs: wav.sampleRate, rt60: wav.numFrames / wav.sampleRate, channels: wav.fourCh };
           document.getElementById("ashRoomStatusPill").textContent = `Custom WAV (${wav.numFrames} smp)`;
         }
+        syncRoomFileSlot();
         if (typeof persistUploadedBlob === "function") persistUploadedBlob("customRoom", file);
         showToast(`Loaded custom room IR: ${file.name}`, "success");
       } catch (err) {
@@ -826,7 +488,7 @@
       e.target.value = "";
     });
 
-    document.getElementById("ashSynthesizeBtn").addEventListener("click", synthesizeAsh4chBrir);
+    document.getElementById("ashSynthesizeBtn").addEventListener("click", () => { if (!ashGenerating) synthesizeAsh4chBrir(); });
 
     document.getElementById("ashExport4chBtn").addEventListener("click", async () => {
       if (!state.brirLoaded || !state.brirRawChannels) {

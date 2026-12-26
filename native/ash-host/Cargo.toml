@@ -1,0 +1,19 @@
+[package]
+name = "ash-host"
+version = "1.0.0"
+edition = "2021"
+description = "ASH BRIR generation host (Rust, wasm-bindgen): grid, room, calibration, export and worker jobs over the ash-core engine"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+js-sys.workspace = true
+web-sys = { workspace = true, features = [
+    "DedicatedWorkerGlobalScope", "ErrorEvent", "Event", "MessageChannel", "MessageEvent",
+    "MessagePort", "Response", "Window", "Worker",
+] }
+
+# Release profile lives in the workspace root (native/Cargo.toml).

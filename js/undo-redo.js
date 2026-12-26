@@ -695,6 +695,7 @@
             ashState.loadedRoomIr = { name: roomFile.name, fs: wav.sampleRate, rt60: wav.numFrames / wav.sampleRate, channels: wav.fourCh };
             document.getElementById("ashRoomStatusPill").textContent = `Custom WAV (${wav.numFrames} smp)`;
           }
+          syncRoomFileSlot();
         }
       } catch (_) {}
     }

@@ -34,6 +34,7 @@
     });
 
     document.getElementById("exportPngBtn").addEventListener("click", () => {
+      flushBrirAnalysis();
       const canvas = document.getElementById("frCanvas");
       canvas.toBlob((blob) => {
         if (blob) {
@@ -44,6 +45,7 @@
     });
 
     document.getElementById("exportCsvBtn").addEventListener("click", () => {
+      flushBrirAnalysis();
       const rustCsv = (typeof appCsvExport === "function") ? appCsvExport() : null;
       if (rustCsv === null) { showToast("app-core unavailable — CSV export failed.", "error"); return; }
       triggerDownload(new Blob([rustCsv], { type: "text/csv" }), "MyBRIR_Calculated_FR.csv");

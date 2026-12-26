@@ -8,17 +8,21 @@
 //! shell at install (per-URL failures tolerated), delete non-keep
 //! caches at activate, cache-first for `?v=`-versioned assets,
 //! stale-while-revalidate for unversioned vendor assets, never
-//! intercept navigations or cross-origin requests. Keep
-//! `APP_ASSET_V` in sync with the `?v=` cache-buster in index.html.
+//! intercept cross-origin requests. Navigations always go to the network.
+//! Documents, worker scripts and cached assets get the headers for
+//! cross-origin isolation, which the ASH host (native/ash-host) needs to
+//! share the engine's memory with its workers; the first visit runs
+//! without them. Keep `APP_ASSET_V` in sync with the `?v=` cache-buster in
+//! index.html.
 
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::{future_to_promise, JsFuture};
 use web_sys::{
-    Cache, ExtendableEvent, FetchEvent, Request, RequestMode, Response, ServiceWorkerGlobalScope,
-    Url,
+    Cache, ExtendableEvent, FetchEvent, Headers, Request, RequestDestination, RequestMode,
+    Response, ResponseInit, ResponseType, ServiceWorkerGlobalScope, Url,
 };
 
-const APP_ASSET_V: &str = "20261225-19";
+const APP_ASSET_V: &str = "20261226-19";
 // "ash-core-v2" is owned by the ASH worker pool (fetch-controlled WASM
 // cache) and must survive service-worker updates.
 const KEEP_ASH_CACHE: &str = "ash-core-v2";
@@ -32,12 +36,16 @@ const PRECACHE_PATHS: &[&str] = &[
     "js/briq-worklet.js",
     "js/mushra-loudness-and-generation.js", "js/mushra-audition.js",
     "js/ash-toolset.js", "js/ash-synthesis.js",
-    "js/ash-worker-pool.js", "js/ash-webgpu.js", "js/ui-tabs.js",
+    "js/ash-worker-pool.js",
     "js/undo-redo.js",
     "js/upmix71.js", "js/upmix71-synth.js", "js/ash-worker.js",
     "vendor/ash-core/ash-core-simd.wasm",
     "vendor/briq/briq-simd.wasm",
     "vendor/app-core/app-core.wasm",
+    "vendor/ash-host/ash_host.js",
+    "vendor/ash-host/ash_host_bg.wasm",
+    "vendor/ui-core/ui-core.js",
+    "vendor/ui-core/ui-core_bg.wasm",
     "css/tailwind.css",
 ];
 
@@ -89,6 +97,22 @@ async fn activate() {
     let _ = await_promise(scope().clients().claim()).await;
 }
 
+/// The same response with the headers for cross-origin isolation.
+fn isolated(value: JsValue) -> Result<JsValue, JsValue> {
+    let res: Response = value.dyn_into()?;
+    if matches!(res.type_(), ResponseType::Opaqueredirect | ResponseType::Error) {
+        return Ok(res.into());
+    }
+    let headers = Headers::new_with_headers(&res.headers())?;
+    headers.set("Cross-Origin-Opener-Policy", "same-origin")?;
+    headers.set("Cross-Origin-Embedder-Policy", "credentialless")?;
+    let init = ResponseInit::new();
+    init.set_status(res.status());
+    init.set_status_text(&res.status_text());
+    init.set_headers_headers(&headers);
+    Response::new_with_opt_readable_stream_and_init(res.body().as_ref(), &init).map(Into::into)
+}
+
 fn is_cacheable(pathname: &str) -> bool {
     pathname.starts_with("/js/")
         || pathname.starts_with("/css/")
@@ -108,11 +132,17 @@ fn handle_fetch(scope_s: ServiceWorkerGlobalScope, event: FetchEvent) {
     if url.origin() != scope_s.location().origin() {
         return;
     }
-    if req.mode() == RequestMode::Navigate {
-        return;
-    }
     let path = url.pathname();
     if path == "/sw.js" || path.ends_with("/sw.js") {
+        return;
+    }
+    // Documents (and worker scripts outside the cached paths) come from the
+    // network, isolated.
+    if req.mode() == RequestMode::Navigate
+        || (req.destination() == RequestDestination::Worker && !is_cacheable(&path))
+    {
+        let promise = future_to_promise(async move { isolated(fetch_network(&req).await?) });
+        let _ = event.respond_with(&promise);
         return;
     }
     if !is_cacheable(&path) {
@@ -123,7 +153,7 @@ fn handle_fetch(scope_s: ServiceWorkerGlobalScope, event: FetchEvent) {
         let cache = open_cache().await;
         let Some(cache) = cache else {
             // Cache API unavailable: plain network fetch.
-            return fetch_network(&req).await;
+            return isolated(fetch_network(&req).await?);
         };
         let hit = await_promise(cache.match_with_request(&req))
             .await
@@ -131,12 +161,12 @@ fn handle_fetch(scope_s: ServiceWorkerGlobalScope, event: FetchEvent) {
             .and_then(|v| v.dyn_into::<Response>().ok());
         if let Some(hit_resp) = hit {
             if versioned {
-                return Ok(hit_resp.into());
+                return isolated(hit_resp.into());
             }
             // Stale-while-revalidate for unversioned vendor assets.
             let reval_req = match req.clone() {
                 Ok(r) => r,
-                Err(_) => return Ok(hit_resp.into()),
+                Err(_) => return isolated(hit_resp.into()),
             };
             let reval_cache = cache.clone();
             let scope2 = scope();
@@ -152,7 +182,7 @@ fn handle_fetch(scope_s: ServiceWorkerGlobalScope, event: FetchEvent) {
                     }
                 }
             });
-            return Ok(hit_resp.into());
+            return isolated(hit_resp.into());
         }
         let resp = fetch_network(&req).await?;
         if let Ok(resp_typed) = resp.clone().dyn_into::<Response>() {
@@ -163,7 +193,7 @@ fn handle_fetch(scope_s: ServiceWorkerGlobalScope, event: FetchEvent) {
                     let _ = await_promise(cache.put_with_request(&req, &tee)).await;
                 }
             }
-            return Ok(resp_typed.into());
+            return isolated(resp_typed.into());
         }
         Ok(resp)
     });

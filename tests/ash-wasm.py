@@ -59,6 +59,13 @@ async (cfg) => {
     set('ashFrAzimSelect', String(cfg.fr.az)); set('ashFrElevSelect', String(cfg.fr.elev));
     document.getElementById('ashFrGainInput').value=String(cfg.fr.gain_db);
   }
+  // Listener and room downloads are started by the selects above.
+  const until=performance.now()+120000;
+  while (!String(ashState.loadedListenerSofa?.loadedListenerKey||'').startsWith('SADIE-KU-100|')) {
+    if (performance.now()>until) throw new Error('listener did not load: '+document.getElementById('ashSofaMetaBox').textContent.trim());
+    await new Promise(r=>setTimeout(r,200));
+  }
+  const listenerKind=ashState.loadedListenerSofa.loadedKind;
   const t=performance.now();
   await synthesizeAsh4chBrir();
   const dt=(performance.now()-t)/1000;
@@ -92,7 +99,7 @@ async (cfg) => {
     const ll=state.brirGridSpectra && state.brirGridSpectra.LL;
     if (ll && ll.magSq) { let s=0; for (let i=0;i<ll.magSq.length;i++) s+=ll.magSq[i]; specSum=s; }
   } catch(_) {}
-  return {sec:dt, frames:chs[0]?chs[0].length:0, peaks, scale:state.brirExportScale, crop:state.brirCropSamples,
+  return {listenerKind, sec:dt, frames:chs[0]?chs[0].length:0, peaks, scale:state.brirExportScale, crop:state.brirCropSamples,
           peakGlobal:state.brirMaxAmpEst, golden, telemetry:state.brirTelemetry, specSum};
 }
 """
@@ -176,19 +183,30 @@ def cfg_for(key, exp):
     }
 
 def main():
-    wanted = sys.argv[1].split(",") if len(sys.argv) > 1 else ["G1_AS043", "G3_AS148_anechoic", "G5_AS003_long", "G6_AS006_simple", "G8_AS043_high", "G9_AS043_48k", "G12_AS015_5sector"]
+    # Default: after the first visit the service worker isolates the page, so the
+    # ASH workers share the engine's memory. --no-isolation blocks it to gate
+    # the worker-message path.
+    isolate = "--no-isolation" not in sys.argv
+    # --gpu: new headless Chromium with a real adapter, so generations use WebGPU.
+    gpu = "--gpu" in sys.argv
+    names = [a for a in sys.argv[1:] if not a.startswith("--")]
+    wanted = names[0].split(",") if names else ["G1_AS043", "G3_AS148_anechoic", "G5_AS003_long", "G6_AS006_simple", "G8_AS043_high", "G9_AS043_48k", "G12_AS015_5sector"]
     server = subprocess.Popen([sys.executable, "-m", "http.server", str(PORT), "--bind", "127.0.0.1"],
                               cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     time.sleep(1.0)
     fails = []
     try:
         with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True, args=[
+            browser = p.chromium.launch(headless=True, channel="chromium" if gpu else None, args=[
                 "--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream",
                 "--autoplay-policy=no-user-gesture-required"])
-            page = browser.new_page()
+            page = browser.new_context(service_workers="allow" if isolate else "block").new_page()
             errors = []
             page.on("pageerror", lambda e: errors.append(str(e)))
+
+            # The goldens are built from the precompiled NPY listener. Block the
+            # SOFA URL so every run takes that path.
+            page.route("https://sofacoustics.org/**", lambda route: route.abort())
             page.goto(URL, wait_until="domcontentloaded")
             page.wait_for_timeout(5000)
             page.evaluate("document.querySelector('.intro-x')?.click()")
@@ -203,10 +221,15 @@ def main():
                     fails.append(f"pageerrors(lead-in {key}): {errors[:3]}")
                     errors.clear()
                 exp = EXP[key]
+                isolated = page.evaluate("globalThis.crossOriginIsolated")
+                if isolated != isolate:
+                    fails.append(f"{key}: crossOriginIsolated={isolated}, expected {isolate}")
+                if gpu:
+                    page.wait_for_function("ashHost.gpuReady()", timeout=30000)
                 rW = page.evaluate(SYNTH_JS, cfg_for(key, exp))
                 gW = rW.get("golden")
                 telW = rW.get("telemetry") or {}
-                print(f"== {key} frames exp={exp['frames']} wasm={rW['frames']} crop={rW['crop']}")
+                print(f"== {key} frames exp={exp['frames']} wasm={rW['frames']} crop={rW['crop']} listener={rW['listenerKind']} isolated={isolated}")
                 print(f"   time wasm={rW['sec']:.2f}s | peakGlobal wasm={rW['peakGlobal']:.6f} exp={exp['max_amp']:.6f}")
                 if gW:
                     print(f"   golden wasm relRMS {gW['relDb']:.1f} dB maxAbs {gW['maxAbs']:.2e} lenMatch={gW['lenMatch']}")

@@ -34,7 +34,7 @@ for p in sorted(glob.glob(os.path.join(ROOT, "vendor", "**", "*.wasm"), recursiv
 print(f"{wasmtotal:9d}  TOTAL shipped wasm (budget 2.5 MB = 2,500,000 B)")
 
 print("\n== Boot-shim candidates (platform glue, final R7 target <=250 lines total) ==")
-for rel in ["js/briq-processor.js", "js/ash-worker.js", "js/upmix71-worklet.js"]:
+for rel in ["js/briq-processor.js", "js/ash-worker.js", "js/upmix71-worklet.js", "js/recorder-worker.js", "js/recorder-worklet.js"]:
     p = os.path.join(ROOT, rel)
     if os.path.exists(p):
         print(f"{lines(p):6d}  {rel}")

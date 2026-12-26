@@ -8,6 +8,8 @@ mod analyze_chain;
 mod analyzer;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 mod dfsoa;
+mod cells;
+mod cexp;
 mod chain;
 mod dsp;
 
@@ -17,16 +19,19 @@ mod dsp;
 #[global_allocator]
 static TALC: talc::wasm::WasmDynamicTalc = talc::wasm::new_wasm_dynamic_allocator();
 mod fft;
+mod grid;
 mod parametric;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-mod rfft64k;
+mod room;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-mod ringdown;
+mod rfft64k;
+mod engine;
 mod session;
 mod sofa;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 mod sos_pair;
 mod spectrum;
+mod sub;
 
 use dsp::*;
 use dsp::resample_poly as dsp_resample_poly;
@@ -130,270 +135,7 @@ pub extern "C" fn free_bytes(ptr: usize, n: i32) {
 
 // ---------------- session tasks ----------------
 
-#[no_mangle]
-#[allow(clippy::too_many_arguments)]
-pub extern "C" fn sofa_init(
-    fs: i32,
-    n_meas: i32,
-    n_recv: i32,
-    ir_len: i32,
-    ir_ptr: usize,
-    ir_elems: i32,
-    pos_ptr: usize,
-    pos_elems: i32,
-    populate: i32,
-    lp_ptr: usize,
-    lp_nsec: i32,
-    fix_kind: i32,
-    fix_a: f64,
-    fix_b: f64,
-) {
-    let ir = unsafe { sl_f32_c(ir_ptr, n32(ir_elems)) };
-    let pos = unsafe { sl_f32_c(pos_ptr, n32(pos_elems)) };
-    let lp = unsafe { sl_f64_c(lp_ptr, n32(lp_nsec) * 5) };
-    sess().sofa_init(
-        fs,
-        n32(n_meas),
-        n32(n_recv),
-        n32(ir_len),
-        ir,
-        pos,
-        n32(populate),
-        lp,
-        fix_kind,
-        fix_a,
-        fix_b,
-    );
-}
-
-#[no_mangle]
-#[allow(clippy::too_many_arguments)]
-pub extern "C" fn sofa_init_positions(
-    fs: i32,
-    n_meas: i32,
-    n_recv: i32,
-    ir_len: i32,
-    pos_ptr: usize,
-    pos_elems: i32,
-    populate: i32,
-    lp_ptr: usize,
-    lp_nsec: i32,
-    fix_kind: i32,
-    fix_a: f64,
-    fix_b: f64,
-) {
-    let pos = unsafe { sl_f32_c(pos_ptr, n32(pos_elems)) };
-    let lp = unsafe { sl_f64_c(lp_ptr, n32(lp_nsec) * 5) };
-    sess().sofa_init_positions(
-        fs,
-        n32(n_meas),
-        n32(n_recv),
-        n32(ir_len),
-        pos,
-        n32(populate),
-        lp,
-        fix_kind,
-        fix_a,
-        fix_b,
-    );
-}
-
-#[no_mangle]
-pub extern "C" fn sofa_set_ir_subset(ir_ptr: usize, ir_elems: i32, remap_ptr: usize, remap_len: i32) {
-    let ir = unsafe { sl_f32_c(ir_ptr, n32(ir_elems)) };
-    let remap = unsafe { sl_i32_c(remap_ptr, n32(remap_len)) };
-    sess().set_ir_subset(ir, remap);
-}
-
-#[no_mangle]
-pub extern "C" fn sofa_nearest_rows(ei_ptr: usize, ei_n: i32, out_ptr: usize) {
-    let eis = unsafe { sl_i32_c(ei_ptr, n32(ei_n)) };
-    let out = unsafe {
-        std::slice::from_raw_parts_mut(out_ptr as *mut i32, eis.len() * AZIMS)
-    };
-    sess().nearest_rows(eis, out);
-}
-
-#[no_mangle]
-pub extern "C" fn set_resample_taps(ptr: usize, len: i32, up: i32, down: i32, half_len: i32) {
-    let taps = unsafe { sl_f32_c(ptr, n32(len)) };
-    sess().set_resample_taps(taps, up as i64, down as i64, half_len as i64);
-}
-
-#[no_mangle]
-pub extern "C" fn build_rows(ei_ptr: usize, ei_n: i32, nearest_ptr: usize) {
-    let eis = unsafe { sl_i32_c(ei_ptr, n32(ei_n)) };
-    let out = unsafe {
-        std::slice::from_raw_parts_mut(nearest_ptr as *mut i32, eis.len() * AZIMS)
-    };
-    sess().build_rows(eis, out);
-}
-
-#[no_mangle]
-pub extern "C" fn collect_rows(ei_ptr: usize, ei_n: i32, out_ptr: usize) {
-    let eis = unsafe { sl_i32_c(ei_ptr, n32(ei_n)) };
-    let out = unsafe { sl_f32(out_ptr, eis.len() * AZIMS * 2 * HRIR) };
-    sess().collect_rows(eis, out);
-}
-
-#[no_mangle]
-pub extern "C" fn scale_rows(factor: f32) {
-    sess().scale_rows(factor);
-}
-
-#[no_mangle]
-pub extern "C" fn force_symmetry(mirror_left: i32) {
-    sess().force_symmetry(mirror_left != 0);
-}
-
-#[no_mangle]
-pub extern "C" fn df_eq_rows(ei_ptr: usize, ei_n: i32, out_ptr: usize) {
-    let eis = unsafe { sl_i32_c(ei_ptr, n32(ei_n)) };
-    let out = unsafe { sl_f32(out_ptr, eis.len() * DF_HALF) };
-    sess().df_eq_rows(eis, out);
-}
-
-#[no_mangle]
-pub extern "C" fn apply_fir256(fir_ptr: usize, fir_len: i32, ei_ptr: usize, ei_n: i32) {
-    let fir = unsafe { sl_f32_c(fir_ptr, n32(fir_len)) };
-    let eis = unsafe { sl_i32_c(ei_ptr, n32(ei_n)) };
-    sess().apply_fir256(fir, eis);
-}
-
-#[no_mangle]
-pub extern "C" fn apply_lf_suppression(sos_ptr: usize, nsec: i32, zero_phase: i32, ei_ptr: usize, ei_n: i32) {
-    let sos = unsafe { sl_f64_c(sos_ptr, n32(nsec) * 5) };
-    let eis = unsafe { sl_i32_c(ei_ptr, n32(ei_n)) };
-    sess().apply_lf_suppression(sos, zero_phase != 0, eis);
-}
-
-#[no_mangle]
-pub extern "C" fn set_room(sector_ptr: usize, n_sec: i32, custom_ptr: usize, fl_az: f32, fr_az: f32, nfft: i32) {
-    let n = n32(nfft);
-    let sector = unsafe { sl_f32_c(sector_ptr, n32(n_sec) * 2 * n) };
-    let custom = unsafe { sl_f32_c(custom_ptr, 4 * n) };
-    sess().set_room(sector, n32(n_sec), custom, fl_az, fr_az, n);
-}
-
-#[no_mangle]
-pub extern "C" fn room_sector_write_ptr(len: i32) -> usize {
-    sess().room_sector_write_ptr(n32(len))
-}
-
-#[no_mangle]
-pub extern "C" fn room_custom_write_ptr(len: i32) -> usize {
-    sess().room_custom_write_ptr(n32(len))
-}
-
-#[no_mangle]
-pub extern "C" fn commit_room(n_sec: i32, has_custom: i32, fl_az: f32, fr_az: f32, nfft: i32) {
-    sess().commit_room(n32(n_sec), has_custom != 0, fl_az, fr_az, n32(nfft));
-}
-
-#[no_mangle]
-#[allow(clippy::too_many_arguments)]
-pub extern "C" fn commit_room_slots(
-    slot_map_ptr: usize,
-    n_sec: i32,
-    n_slots: i32,
-    has_custom: i32,
-    fl_az: f32,
-    fr_az: f32,
-    nfft: i32,
-) {
-    let sm = unsafe { sl_i32_c(slot_map_ptr, n32(n_sec)) };
-    sess().commit_room_slots(sm, n32(n_sec), n32(n_slots), has_custom != 0, fl_az, fr_az, n32(nfft));
-}
-
-#[no_mangle]
-pub extern "C" fn grid_row_write_ptr(ei: i32) -> usize {
-    sess().grid_row_write_ptr(n32(ei))
-}
-
-#[no_mangle]
-pub extern "C" fn lf_sub_write_ptr(len: i32) -> usize {
-    sess().lf_sub_write_ptr(n32(len))
-}
-
-#[no_mangle]
-pub extern "C" fn commit_lf(has_sub: i32, hp_ptr: usize, hp_nsec: i32, fb: i32, inv_avg_b: f64, active: i32) {
-    let hp = unsafe { sl_f64_c(hp_ptr, n32(hp_nsec) * 5) };
-    sess().commit_lf(has_sub != 0, hp, fb != 0, inv_avg_b, active != 0);
-}
-
-#[no_mangle]
-pub extern "C" fn grid_write_ptr() -> usize {
-    sess().grid_write_ptr()
-}
-
-#[no_mangle]
-pub extern "C" fn commit_grid() {
-    sess().commit_grid();
-}
-
-#[no_mangle]
-pub extern "C" fn set_lf(sub_ptr: usize, sub_elems: i32, hp_ptr: usize, hp_nsec: i32, fb: i32, inv_avg_b: f64, active: i32) {
-    let sub = unsafe { sl_f32_c(sub_ptr, n32(sub_elems)) };
-    let hp = unsafe { sl_f64_c(hp_ptr, n32(hp_nsec) * 5) };
-    sess().set_lf(sub, hp, fb != 0, inv_avg_b, active != 0);
-}
-
-#[no_mangle]
-pub extern "C" fn set_eq(eq_ptr: usize, eq_len: i32, crop: i32, legacy_ptr: usize, legacy_elems: i32) {
-    let eq = unsafe { sl_f32_c(eq_ptr, n32(eq_len)) };
-    let legacy = unsafe { sl_f64_c(legacy_ptr, n32(legacy_elems)) };
-    sess().set_eq(eq, n32(crop), legacy);
-}
-
-#[no_mangle]
-pub extern "C" fn room_base_spec(group: i32, out_ptr: usize) {
-    let out = unsafe { sl_f32(out_ptr, 4 * DF_HALF + 2 * 1536) };
-    sess().room_base_spec(n32(group), out);
-}
-
 // ---------------- main-thread chain (chain.rs) ----------------
-
-/// `sos`: align-LP, sub-LP, HP sections back to back (`sub_ptr` 0 = no sub).
-/// Writes `[band level, crop index]` to `out_ptr`.
-#[no_mangle]
-#[allow(clippy::too_many_arguments)]
-pub extern "C" fn ts_stage(
-    cells_ptr: usize,
-    room_ptr: usize,
-    sub_ptr: usize,
-    fade_ptr: usize,
-    sos_ptr: usize,
-    n_align: i32,
-    n_lp: i32,
-    n_hp: i32,
-    fb: i32,
-    fc: f64,
-    nfft: i32,
-    crop_db: f64,
-    out_ptr: usize,
-) {
-    let n = n32(nfft);
-    let (a, l, h) = (n32(n_align) * 5, n32(n_lp) * 5, n32(n_hp) * 5);
-    unsafe {
-        let sos = sl_f64_c(sos_ptr, a + l + h);
-        let lf = (sub_ptr != 0).then(|| chain::LfDesign {
-            sub: sl_f32_c(sub_ptr, 2 * n),
-            align_lp: &sos[..a],
-            lp: &sos[a..a + l],
-            hp: &sos[a + l..],
-            fb: fb != 0,
-            fc,
-        });
-        let room = if room_ptr == 0 { &[] } else { sl_f32_c(room_ptr, 5 * n) };
-        let (avg, crop) = sess().ts_stage(sl_f32_c(cells_ptr, 5 * HRIR), room, lf, sl_f64_c(fade_ptr, n), n, crop_db);
-        sl_f64(out_ptr, 2).copy_from_slice(&[avg, crop as f64]);
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn ts_sub_ptr() -> usize {
-    sess().chain.sub.as_ptr() as usize
-}
 
 /// EQ FIR from the DF average (dB). `params`: low Hz, high Hz, fs, smoothing
 /// N, factor, FIR length, mode (0 enhanced, 1 simple, 2 = only write the
@@ -448,15 +190,408 @@ pub extern "C" fn eq_ptr() -> usize {
     sess().chain.eq.as_ptr() as usize
 }
 
+/// Length of the FIR at `eq_ptr()`.
 #[no_mangle]
-pub extern "C" fn ts_apply_eq(crop: i32, legacy_ptr: usize, legacy_elems: i32, keep: i32) -> f32 {
-    let legacy = unsafe { sl_f64_c(legacy_ptr, n32(legacy_elems)) };
-    sess().ts_apply_eq(n32(crop), legacy, keep as u32)
+pub extern "C" fn eq_len() -> i32 {
+    sess().chain.eq.len() as i32
+}
+
+// ---------------- HRIR grid (grid.rs) ----------------
+
+/// `[25][72]` nearest measurement indices for positions `[n][3]`.
+#[no_mangle]
+pub extern "C" fn nearest_grid(pos_ptr: usize, n: i32, fix_kind: i32, fix_az: f32, fix_el: f32, out_ptr: usize) {
+    let (pos, out) = unsafe { (sl_f32_c(pos_ptr, n32(n) * 3), std::slice::from_raw_parts_mut(out_ptr as *mut i32, ELEVS * AZIMS)) };
+    grid::nearest_grid(pos, fix_kind, fix_az, fix_el, out);
+}
+
+/// See `Session::pairs_load`; `up` 0 = no resampling. Returns the resident
+/// cells, `[n][ear][256]`.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn pairs_load(
+    ir_ptr: usize,
+    ir_elems: i32,
+    n_recv: i32,
+    ir_len: i32,
+    keep: i32,
+    lp_ptr: usize,
+    lp_nsec: i32,
+    taps_ptr: usize,
+    n_taps: i32,
+    up: i32,
+    down: i32,
+    half: i32,
+) -> usize {
+    unsafe {
+        let rs = (up > 0).then(|| grid::Resampler { taps: sl_f32_c(taps_ptr, n32(n_taps)), up: up as i64, down: down as i64, half: half as i64 });
+        sess().pairs_load(sl_f32_c(ir_ptr, n32(ir_elems)), n32(n_recv), n32(ir_len), n32(keep), sl_f64_c(lp_ptr, n32(lp_nsec) * 5), rs);
+    }
+    sess().pairs.as_ptr() as usize
+}
+
+/// Peak-align 44.1 kHz measurements into `out_ptr`, `[n][2][256]`, without
+/// touching the resident ones.
+#[no_mangle]
+pub extern "C" fn align_pairs(ir_ptr: usize, n: i32, n_recv: i32, ir_len: i32, keep: i32, lp_ptr: usize, lp_nsec: i32, out_ptr: usize) {
+    let (n, nr, len) = (n32(n), n32(n_recv), n32(ir_len));
+    unsafe {
+        sess().align_pairs(sl_f32_c(ir_ptr, n * nr * len), nr, len, n32(keep), sl_f64_c(lp_ptr, n32(lp_nsec) * 5), None, sl_f32(out_ptr, n * 2 * HRIR));
+    }
+}
+
+/// Weighted dB sum over the resident cells, `[32769]`.
+#[no_mangle]
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+pub extern "C" fn pairs_db_sum(weight_ptr: usize, n: i32, out_ptr: usize) {
+    unsafe { sess().pairs_db_sum(sl_i32_c(weight_ptr, n32(n)), sl_f32(out_ptr, 32769)) }
+}
+
+/// Diffuse-field EQ and LF suppression (`nsec` 0 = none) of the resident
+/// cells; returns them.
+#[no_mangle]
+pub extern "C" fn pairs_finish(fir_ptr: usize, fir_len: i32, sos_ptr: usize, nsec: i32, zero_phase: i32) -> usize {
+    unsafe { sess().pairs_finish(sl_f32_c(fir_ptr, n32(fir_len)), sl_f64_c(sos_ptr, n32(nsec) * 5), zero_phase != 0) }
+    sess().pairs.as_ptr() as usize
+}
+
+/// Mean dB `[32769]` (and correction magnitudes, 0 = none) -> 256-tap EQ and
+/// `[2][32769]` dB curves (plain, leveled).
+#[no_mangle]
+pub extern "C" fn grid_eq(avg_ptr: usize, adj_ptr: usize, fir_ptr: usize, curves_ptr: usize) {
+    unsafe {
+        let adj = if adj_ptr == 0 { &[] } else { sl_f64_c(adj_ptr, 32769) };
+        sess().grid_eq(sl_f64_c(avg_ptr, 32769), adj, sl_f32(fir_ptr, HRIR), sl_f64(curves_ptr, 2 * 32769));
+    }
 }
 
 #[no_mangle]
-pub extern "C" fn ts_export(scale_ptr: usize, out_ptr: usize, crop: i32) {
-    unsafe { sess().ts_export(sl_f64_c(scale_ptr, 4), sl_f32(out_ptr, 4 * n32(crop))) };
+pub extern "C" fn min_phase_db(db_ptr: usize, fraction: f64, len: i32, out_ptr: usize) {
+    unsafe { sess().min_phase_db(sl_f64_c(db_ptr, 32769), fraction, n32(len), sl_f64(out_ptr, 32769)) }
+}
+
+// ---------------- main-thread engine (engine.rs) ----------------
+
+/// Allocate and return the dataset grid `[25][72][2][256]`.
+#[no_mangle]
+pub extern "C" fn engine_grid_ptr() -> usize {
+    let e = &mut sess().engine;
+    e.ready = 0;
+    e.grid.resize(ELEVS * AZIMS * 2 * HRIR, 0.0);
+    e.grid.as_mut_ptr() as usize
+}
+
+/// Buffer `[25][72][2][256 + modes]` for grid cells high-passed by
+/// `filter_pairs`; call `engine_cells_ready` once it and `engine_stats_ptr()`
+/// are filled. After `engine_grid_ptr`.
+#[no_mangle]
+pub extern "C" fn engine_cells_alloc(sos_ptr: usize, nsec: i32, fb: i32) -> usize {
+    let e = &mut sess().engine;
+    e.set_model(unsafe { sl_f64_c(sos_ptr, n32(nsec) * 5) }, fb != 0);
+    e.alloc_cells();
+    e.cells.as_ptr() as usize
+}
+
+/// `[25][72][2][3]`: see `engine::filter_with_stats`.
+#[no_mangle]
+pub extern "C" fn engine_stats_ptr() -> usize {
+    sess().engine.stats_ptr()
+}
+
+#[no_mangle]
+pub extern "C" fn engine_cells_ready() {
+    sess().engine.ready = (1 << ELEVS) - 1;
+}
+
+/// High-pass `n` cells of 256 samples into `out_ptr`, `[n][256 + modes]`, and
+/// their stats into `stats_ptr`, `[n][3]`.
+#[no_mangle]
+pub extern "C" fn filter_pairs(src_ptr: usize, n: i32, sos_ptr: usize, nsec: i32, fb: i32, out_ptr: usize, stats_ptr: usize) {
+    let (s, n) = (sess(), n32(n));
+    unsafe {
+        let sos = sl_f64_c(sos_ptr, n32(nsec) * 5);
+        if sos.is_empty() {
+            s.cell_model = None;
+        } else if s.cell_model.as_ref().is_none_or(|m| m.key != cells::HpModel::key(sos, fb != 0)) {
+            s.cell_model = Some(cells::HpModel::new(sos, fb != 0));
+        }
+        let stride = HRIR + s.cell_model.as_ref().map_or(0, |m| m.nb);
+        let stats = std::slice::from_raw_parts_mut(stats_ptr as *mut [f32; 3], n);
+        engine::filter_with_stats(s.cell_model.as_ref(), sl_f32_c(src_ptr, n * HRIR), sl_f32(out_ptr, n * stride), stats);
+    }
+}
+
+/// Set the FFT length, azimuth groups (72 bytes) and room normalization; returns the filtered
+/// room buffer `[groups][2][nfft]` to fill.
+#[no_mangle]
+pub extern "C" fn engine_room_ptr(groups: i32, nfft: i32, group_ptr: usize, gain: f64) -> usize {
+    let e = &mut sess().engine;
+    e.room_gain = gain;
+    e.nfft = n32(nfft);
+    e.group = unsafe { std::slice::from_raw_parts(group_ptr as *const u8, AZIMS) }.to_vec();
+    e.room.clear();
+    e.room.resize(n32(groups) * 2 * e.nfft, 0.0);
+    e.sample_band.clear();
+    e.sample.clear();
+    e.sample.resize(e.nfft, 0.0);
+    e.room.as_mut_ptr() as usize
+}
+
+/// Like `engine_room_ptr`, but the room and `engine_sample_ptr()` keep old
+/// contents: the caller writes every sample, then calls `engine_room_gain`.
+#[no_mangle]
+pub extern "C" fn engine_room_alloc(groups: i32, nfft: i32, group_ptr: usize) -> usize {
+    let e = &mut sess().engine;
+    e.nfft = n32(nfft);
+    e.group = unsafe { std::slice::from_raw_parts(group_ptr as *const u8, AZIMS) }.to_vec();
+    e.room.resize(n32(groups) * 2 * e.nfft, 0.0);
+    e.sample_band.clear();
+    e.sample.resize(e.nfft, 0.0);
+    e.room.as_mut_ptr() as usize
+}
+
+/// Set the room normalization and apply it to the sample.
+#[no_mangle]
+pub extern "C" fn engine_room_gain(gain: f64) {
+    let e = &mut sess().engine;
+    e.room_gain = gain;
+    e.sample.iter_mut().for_each(|v| *v = (*v as f64 * gain) as f32);
+}
+
+/// `[nfft]`: normalized left-ear room at azimuth 30 before the high-pass; fill it after
+/// `engine_room_ptr` (zero without a room).
+#[no_mangle]
+pub extern "C" fn engine_sample_ptr() -> usize {
+    sess().engine.sample.as_mut_ptr() as usize
+}
+
+/// `sos`: align-LP, sub-LP, HP sections back to back (`sub_ptr` 0 = no sub).
+/// `elevs`: bit per elevation index to filter now. Writes `[band level, crop
+/// index]`. With `defer_base`, call `engine_finish_base` for the crop index.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn engine_prepare(
+    gain: f64,
+    mirror: i32,
+    sub_ptr: usize,
+    fade_ptr: usize,
+    sos_ptr: usize,
+    n_align: i32,
+    n_lp: i32,
+    n_hp: i32,
+    fb: i32,
+    fc: f64,
+    crop_db: f64,
+    elevs: i32,
+    out_ptr: usize,
+    defer_base: i32,
+) {
+    let n = sess().engine.nfft;
+    let (a, l, h) = (n32(n_align) * 5, n32(n_lp) * 5, n32(n_hp) * 5);
+    unsafe {
+        let sos = sl_f64_c(sos_ptr, a + l + h);
+        let lf = (sub_ptr != 0).then(|| engine::LfParams {
+            sub: sl_f32_c(sub_ptr, 2 * n),
+            align_lp: &sos[..a],
+            lp: &sos[a..a + l],
+            hp: &sos[a + l..],
+            fb: fb != 0,
+            fc,
+        });
+        let (level, crop) = sess().engine_prepare(gain, mirror as u32, lf, sl_f64_c(fade_ptr, n), crop_db, elevs as u32, defer_base != 0);
+        sl_f64(out_ptr, 2).copy_from_slice(&[level, crop as f64]);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn engine_finish_base(level: f64, crop_db: f64) -> usize {
+    sess().finish_base(level, crop_db)
+}
+
+/// Buffers for the calibration: 0 = cells, 1 = bases, 2 = sub.
+#[no_mangle]
+pub extern "C" fn engine_ptr(what: i32) -> usize {
+    let e = &sess().engine;
+    match what {
+        0 => e.cells.as_ptr() as usize,
+        1 => e.base.as_ptr() as usize,
+        _ => e.sub().as_ptr() as usize,
+    }
+}
+
+/// Bytes at `engine_ptr(what)`.
+#[no_mangle]
+pub extern "C" fn engine_len(what: i32) -> i32 {
+    let e = &sess().engine;
+    (4 * match what {
+        0 => e.cells.len(),
+        1 => e.base.len(),
+        _ => e.sub().len(),
+    }) as i32
+}
+
+/// Factor still to be applied to the cells.
+#[no_mangle]
+pub extern "C" fn engine_scale() -> f64 {
+    sess().engine.scale
+}
+
+/// Number that changes whenever the sub does.
+#[no_mangle]
+pub extern "C" fn engine_sub_revision() -> u32 {
+    sess().engine.sub_revision()
+}
+
+/// Complete the CPU cells for peak search, render and WASM calibration.
+#[no_mangle]
+pub extern "C" fn engine_filter_cells(elevs: i32) {
+    sess().engine.filter_cells(elevs as u32);
+}
+
+/// Linear map from raw HRIR to filtered samples and tail coefficients.
+/// Each input impulse gives one contiguous row for the GPU matrix product.
+#[no_mangle]
+pub extern "C" fn engine_cell_matrix(out_ptr: usize) {
+    let Some(m) = &sess().engine.model else { return };
+    let mut impulses = vec![0.0f32; HRIR * HRIR];
+    for i in 0..HRIR {
+        impulses[i * (HRIR + 1)] = 1.0;
+    }
+    let out = unsafe { sl_f32(out_ptr, HRIR * (HRIR + m.nb)) };
+    m.filter(&impulses, out);
+}
+
+/// Mode table for js/ash-webgpu.js: number of modes, then spectra
+/// `[nb][32769]` (complex) of each mode from sample 256 on, if `out_ptr`.
+#[no_mangle]
+pub extern "C" fn engine_modes(out_ptr: usize) -> i32 {
+    let s = sess();
+    let Some(m) = &s.engine.model else { return 0 };
+    if out_ptr != 0 {
+        let out = unsafe { std::slice::from_raw_parts_mut(out_ptr as *mut Complex<f32>, m.nb * 32769) };
+        for (t, out) in m.tail.iter().zip(out.chunks_exact_mut(32769)) {
+            let mut x = vec![0.0f32; HRIR + t.len()];
+            x[HRIR..].copy_from_slice(t);
+            s.fft_cache.rfft_c(&x, 65536, out);
+        }
+    }
+    m.nb as i32
+}
+
+#[no_mangle]
+pub extern "C" fn engine_peak(dirs_ptr: usize, n_dirs: i32, crop: i32, legacy_ptr: usize, legacy_elems: i32, floor: f32) -> f32 {
+    let dirs = unsafe { sl_i32_c(dirs_ptr, n32(n_dirs) * 2) };
+    let legacy = unsafe { sl_f64_c(legacy_ptr, n32(legacy_elems)) };
+    sess().engine_peak(dirs, n32(crop), legacy, floor)
+}
+
+/// One non-silent input for worker convolution at engine_out_ptr().
+/// Returns the length of the common FIR at eq_ptr().
+#[no_mangle]
+pub extern "C" fn engine_render_input(elev: i32, az: i32, ear: i32, crop: i32) -> i32 {
+    let s = sess();
+    let (ei, ai, ch) = (n32(elev), n32(az), n32(ear));
+    s.engine.filter_cells(1 << ei);
+    s.chain.out = s.engine.channel(ei, ai, ch, n32(crop));
+    s.chain.eq.len() as i32
+}
+
+/// Render directions to `engine_out_ptr()`, `[dir][ear][crop]`; returns the peak.
+#[no_mangle]
+pub extern "C" fn engine_render(dirs_ptr: usize, n_dirs: i32, crop: i32, legacy_ptr: usize, legacy_elems: i32) -> f32 {
+    let dirs = unsafe { sl_i32_c(dirs_ptr, n32(n_dirs) * 2) };
+    let legacy = unsafe { sl_f64_c(legacy_ptr, n32(legacy_elems)) };
+    sess().engine_render(dirs, n32(crop), legacy)
+}
+
+#[no_mangle]
+pub extern "C" fn engine_out_ptr() -> usize {
+    sess().chain.out.as_ptr() as usize
+}
+
+/// One room pair `[2][nfft]`, zero from `len` on, in place (see room.rs).
+/// `spec_ptr` `[2][32769]` complex and `sample_ptr` `[nfft]` may be 0. Writes
+/// `[dB sum, bin count, length of the result]`.
+#[no_mangle]
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn room_pair(
+    pair_ptr: usize,
+    nfft: i32,
+    len: i32,
+    fade_ptr: usize,
+    fade_len: i32,
+    fade_start: i32,
+    delay: i32,
+    sos_ptr: usize,
+    nsec: i32,
+    fb: i32,
+    spec_ptr: usize,
+    sample_ptr: usize,
+    out_ptr: usize,
+) {
+    let n = n32(nfft);
+    unsafe {
+        let p = room::RoomParams {
+            fade: sl_f64_c(fade_ptr, n32(fade_len)),
+            fade_start: n32(fade_start),
+            delay: n32(delay),
+            sos: sl_f64_c(sos_ptr, n32(nsec) * 5),
+            fb: fb != 0,
+        };
+        let spec = if spec_ptr == 0 { &mut [][..] } else { std::slice::from_raw_parts_mut(spec_ptr as *mut Complex<f32>, 2 * DF_HALF) };
+        let (sum, count, end) = sess().room_pair(sl_f32(pair_ptr, 2 * n), n32(len).min(n), &p, spec, sl_f32(sample_ptr, n));
+        sl_f64(out_ptr, 3).copy_from_slice(&[sum, count as f64, end as f64]);
+    }
+}
+
+/// Worker: high-pass one room pair in place (`nsec` 0 = none) and write both
+/// ears' interleaved 65536-point half spectra to `spec_ptr` (0 = skip).
+#[no_mangle]
+pub extern "C" fn room_filter(pair_ptr: usize, nfft: i32, sos_ptr: usize, nsec: i32, fb: i32, spec_ptr: usize) {
+    let n = n32(nfft);
+    let pair = unsafe { sl_f32(pair_ptr, 2 * n) };
+    if nsec > 0 {
+        let sos = unsafe { sl_f64_c(sos_ptr, n32(nsec) * 5) };
+        let (l, r) = pair.split_at_mut(n);
+        dsp_sos_filter_pair_inplace(l, r, sos, fb != 0, &mut Vec::new());
+    }
+    if spec_ptr != 0 {
+        let spec = unsafe { std::slice::from_raw_parts_mut(spec_ptr as *mut Complex<f32>, 2 * 32769) };
+        for (x, s) in pair.chunks_exact(n).zip(spec.chunks_exact_mut(32769)) {
+            sess().fft_cache.rfft_c(&x[..n.min(65536)], 65536, s);
+        }
+    }
+}
+
+/// Worker: calibration dB sum over cells (see `Session::df_sum`).
+#[no_mangle]
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn df_sum(
+    cells_ptr: usize,
+    cells_len: i32,
+    gain: f32,
+    channel_ptr: usize,
+    n_cells: i32,
+    bases_ptr: usize,
+    n_bases: i32,
+    sos_ptr: usize,
+    nsec: i32,
+    fb: i32,
+    out_ptr: usize,
+) {
+    unsafe {
+        sess().df_sum(
+            sl_f32_c(cells_ptr, n32(cells_len)),
+            gain,
+            sl_i32_c(channel_ptr, n32(n_cells)),
+            sl_f32_c(bases_ptr, n32(n_bases) * 65536),
+            sl_f64_c(sos_ptr, n32(nsec) * 5),
+            fb != 0,
+            sl_f32(out_ptr, 32769),
+        )
+    }
 }
 
 #[no_mangle]
@@ -483,57 +618,6 @@ pub extern "C" fn ctf_db_sum_dirs(dir_ptr: usize, n: i32, out_ptr: usize) {
     let dirs = unsafe { sl_i32_c(dir_ptr, n32(n)) };
     let out = unsafe { sl_f32(out_ptr, DF_HALF) };
     sess().ctf_db_sum_dirs(dirs, out);
-}
-
-#[no_mangle]
-pub extern "C" fn set_grid(ptr: usize, len: i32) {
-    let data = unsafe { sl_f32_c(ptr, n32(len)) };
-    sess().set_grid(data);
-}
-
-/// dB sum over elevations `eis` and azimuths `az0..az1`, both ears.
-#[no_mangle]
-pub extern "C" fn df_calib_sum(ei_ptr: usize, ei_n: i32, az0: i32, az1: i32, out_ptr: usize) {
-    let eis = unsafe { sl_i32_c(ei_ptr, n32(ei_n)) };
-    let out = unsafe { sl_f32(out_ptr, DF_HALF) };
-    sess().df_calib_sum(eis, n32(az0), n32(az1), out);
-}
-
-#[no_mangle]
-pub extern "C" fn df_calib_range(ei: i32, az0: i32, az1: i32, out_ptr: usize) {
-    let out = unsafe { sl_f32(out_ptr, DF_HALF) };
-    sess().df_calib_range(n32(ei), n32(az0), n32(az1), out);
-}
-
-#[no_mangle]
-pub extern "C" fn df_calib(ei_ptr: usize, ei_n: i32, out_ptr: usize) {
-    let eis = unsafe { sl_i32_c(ei_ptr, n32(ei_n)) };
-    let out = unsafe { sl_f32(out_ptr, eis.len() * DF_HALF) };
-    sess().df_calib(eis, out);
-}
-
-#[no_mangle]
-pub extern "C" fn post_peak_items(data_ptr: usize, n_items: i32) -> f32 {
-    let n = n32(n_items);
-    let data = unsafe { sl_f32_c(data_ptr, n * (1 + 2 * HRIR)) };
-    sess().post_peak_items(data, n)
-}
-
-/// Zero-copy resident-grid post-peak scan: `dirs_ptr` holds `n_dirs * 2` i32s
-/// (`[ei0, az_idx0, ...]`).
-#[no_mangle]
-pub extern "C" fn post_peak_grid_dirs(dirs_ptr: usize, n_dirs: i32) -> f32 {
-    let n = n32(n_dirs);
-    let dirs = unsafe { sl_i32_c(dirs_ptr, n * 2) };
-    sess().post_peak_grid_dirs(dirs, n)
-}
-
-#[no_mangle]
-pub extern "C" fn compute_pairs(meta_ptr: usize, n_items: i32, export_scale: f64, out_ptr: usize, crop: i32) {
-    let n = n32(n_items);
-    let meta = unsafe { sl_f32_c(meta_ptr, n * 4) };
-    let out = unsafe { sl_f32(out_ptr, n * 2 * n32(crop)) };
-    sess().compute_pairs(meta, n, export_scale, out);
 }
 
 // ---------------- stateless kernels ----------------

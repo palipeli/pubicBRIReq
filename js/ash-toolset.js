@@ -224,6 +224,13 @@
       if (sofa.ashParsedKey) return true;
       return String(sofa.loadedListenerKey || "").startsWith("user|");
     }
+    // Copy freshly loaded datasets into the ASH shared memory (isolated pages).
+    function stageAshSharedSources() {
+      ashHostReady.then((host) => {
+        host.stageSources(ashState.loadedRoomIr, ashState.loadedListenerSofa);
+        scheduleAshReuseRelease();
+      }).catch((err) => console.warn("ASH dataset staging failed:", err));
+    }
     function releaseSofaIr(sofa) {
       if (sofaIrReloadable(sofa)) sofa.irFlat = null;
     }
@@ -715,22 +722,6 @@
       return bestIdx;
     }
 
-    // Upstream generate_rounded_directions_from_indices (spatial_res 0: 5 deg).
-    function roundedDirectionsFromIndicesAsh(nearestIndices, positions) {
-      const out = [];
-      for (const idxRaw of nearestIndices) {
-        const idx = Math.trunc(idxRaw);
-        if (idx < 0) continue;
-        const az = Number(positions[idx * 3]) || 0;
-        const el = Number(positions[idx * 3 + 1]) || 0;
-        let azR = 5 * roundHalfEven(az / 5);
-        azR = ((azR % 360) + 360) % 360;
-        const elR = 5 * roundHalfEven(el / 5);
-        out.push([Math.trunc(azR), Math.trunc(elR)]);
-      }
-      return out;
-    }
-
     async function fetchAshCatalog(force = false) {
       if (ashState.catalogLoaded && !force) return;
       if (ashState.catalogPromise && !force) return await ashState.catalogPromise;
@@ -740,6 +731,15 @@
 
       ashState.catalogPromise = (async () => {
         try {
+          // The online rows take their NPY paths from the built-in seed, which
+          // loads from app-core asynchronously: have it first. The app-core
+          // helpers are in a later script, and boot calls this while parsing.
+          if (!ASH_NPY_BY_SHORT.size) {
+            if (typeof appCatalogSpaces !== "function") {
+              await new Promise((r) => document.addEventListener("DOMContentLoaded", r, { once: true }));
+            }
+            await refreshAshCuratedCatalog();
+          }
           const catOpts = { cache: !force };
           const [metaRes, reverbRes, hrirRes] = await Promise.allSettled([
             fetchAshArrayBuffer(`${ASH_GITHUB_RAW_BASE}metadata.json`, catOpts),
@@ -856,7 +856,7 @@
         }
         return sp.category === cat;
       });
-      sel.innerHTML = filtered.map((sp) => `<option value="${sp.id}">${sp.id} — ${String(sp.name).replace(/\s*-\s*AS-\d+\s*$/, "")}${sp.rt60 > 0 ? ` (RT60 ~${sp.rt60.toFixed(2)}s)` : ""}</option>`).join("");
+      sel.innerHTML = filtered.map((sp) => `<option value="${sp.id}" data-category="${sp.category || ""}">${sp.id} — ${String(sp.name).replace(/\s*-\s*AS-\d+\s*$/, "")}${sp.rt60 > 0 ? ` (RT60 ~${sp.rt60.toFixed(2)}s)` : ""}</option>`).join("");
       // No valid previous selection -> upstream GUI default (first CSV space).
       if (filtered.some((sp) => sp.id === prev)) sel.value = prev;
       else if (filtered.length) sel.value = filtered[0].id;
@@ -910,7 +910,18 @@
       }
     }
 
-    async function fetchSelectedRoomFile() {
+    // Generating right after a room change shares that change's load.
+    let ashRoomLoad = null;
+    function fetchSelectedRoomFile() {
+      const id = document.getElementById("ashSpaceSelect").value;
+      if (ashRoomLoad?.id === id) return ashRoomLoad.promise;
+      const load = { id };
+      load.promise = loadSelectedRoomFile().finally(() => { if (ashRoomLoad === load) ashRoomLoad = null; syncRoomFileSlot(); });
+      ashRoomLoad = load;
+      return load.promise;
+    }
+
+    async function loadSelectedRoomFile() {
       const spaceId = document.getElementById("ashSpaceSelect").value;
       const sp = ashState.spaces.find((s) => s.id === spaceId);
       const pill = document.getElementById("ashRoomStatusPill");
@@ -946,6 +957,7 @@
                 ashParsedRoomPut(roomKey, roomNpy);
               }
               ashState.loadedRoomIr = { id: sp.id, name: sp.name, fs: roomNpy.fs, rt60: sp.rt60, channels: roomNpy.fourCh, isAshNpy: true, sectors: roomNpy.sectors || null, ashParsedKey: roomKey };
+              stageAshSharedSources();
               pill.textContent = `ASH NPY (${roomNpy.numFrames} smp)`;
               showToast(`Fetched ASH-Toolset room: ${sp.name}`, "success");
               return;
@@ -1045,6 +1057,7 @@
           sofa.loadedListenerKey = `${listener.id}|${cand.kind}`;
           sofa.ashParsedKey = parsedKey;
           ashState.loadedListenerSofa = sofa;
+          stageAshSharedSources();
           const tag = cand.kind === "npy" ? "NPY" : "SOFA";
           pill.textContent = `${tag} Loaded (${sofa.irLen} smp)`;
           const prov = cand.kind === "npy"
@@ -1067,19 +1080,7 @@
     // =========================================================================
     // 1:1 ASH-TOOLSET DSP HELPERS (IFFT, FFT CONVOLUTION, OCTAVE SMOOTH, CEPSTRUM)
     // =========================================================================
-    function hannWindowValue(m, k) {
-      if (m <= 1) return 1.0;
-      return 0.5 - 0.5 * Math.cos((2.0 * Math.PI * k) / (m - 1));
-    }
-
     // ---- Spatial-resolution direction grids (upstream CN.SP... tables) ----
-    // Process grid (variant 0): elev multiple of PR step, azim multiple of 5.
-    function ashProcessElevs(spatialRes) {
-      const out = [];
-      if (spatialRes === 0) { for (let e = -60; e <= 60; e += 15) out.push(e); }
-      else { for (let e = -60; e <= 60; e += 5) out.push(e); }
-      return out;
-    }
     // Post-processing grid (variant 1) — also the max_amp domain upstream.
     function ashPostGrid(spatialRes) {
       if (spatialRes === 2) {
@@ -1097,33 +1098,6 @@
         return { elevs: [...es].sort((x, y) => x - y), azims };
       }
       return { elevs: [-30, -15, 0, 15, 30], azims };
-    }
-
-    // Upstream reverberation fade-out window (brir_generation.py): with
-    // fade_start>0, unity then a 4000-sample Hann fade starting at
-    // fade_start*0.95 ms; otherwise unity to 0.9*nFft then Hann to zero.
-    function buildAshFadeWindow(nFft, fadeStartMs, fs) {
-      const out = new Float64Array(nFft);
-      const nFadeWinStart = Math.trunc((fadeStartMs * 0.95 / 1000.0) * fs);
-      // At higher local sample rates the fade start can exceed the fixed
-      // upstream FFT length; fall back to the no-fade-start window instead
-      // of silencing the room (upstream 44.1 kHz never reaches this case).
-      const noiseFade = fadeStartMs > 0 && nFadeWinStart < nFft;
-      const rt60SnapStart = Math.trunc(nFft * 0.9);
-      if (noiseFade) {
-        for (let i = 0; i < Math.min(nFadeWinStart, nFft); i++) out[i] = 1.0;
-        for (let j = 0; j < 4000; j++) {
-          const idx = nFadeWinStart + j;
-          if (idx < nFft) out[idx] = hannWindowValue(8000, 4000 + j);
-        }
-      } else {
-        for (let i = 0; i < Math.min(rt60SnapStart, nFft); i++) out[i] = 1.0;
-        const lSize = Math.abs(rt60SnapStart - nFft) * 2;
-        for (let idx = rt60SnapStart; idx < nFft; idx++) {
-          out[idx] = hannWindowValue(lSize, lSize / 2 + (idx - rt60SnapStart));
-        }
-      }
-      return out;
     }
 
     // =========================================================================
@@ -1326,109 +1300,16 @@
     for (let a = 0; a < 360; a += 5) ASH_GRID_AZIMS.push(a);
     const ASH_TOTAL_SAMPLES_HRIR = 256;
 
-    let ashGridCache = null; // { src, key, built }
     function releaseAshDatasetCaches() {
-      ashGridCache = ashLfBrirCache = null;
+      ashLfBrirCache = null;
     }
 
-    // The grid depends only on the dataset and these options; callers get
-    // their own copy to scale/mirror in place.
+    // The HRIR grid [25][72][2][256] is built and cached by native/ash-host;
+    // callers get their own copy.
     async function buildAshHrirGridDataset(src, opts) {
-      const key = JSON.stringify([opts.dirFixUi, Boolean(opts.preprocessed),
-        opts.lfSuppression ? [opts.suppCutoffHz, Boolean(opts.suppZeroPhase)] : null]);
-      let entry = ashGridCache;
-      if (!entry || entry.src !== src || entry.key !== key) {
-        entry = { src, key, built: await buildAshHrirGridFromSofa(src, opts) };
-        ashGridCache = entry;
-      }
-      return { ...entry.built, grid: ashGridFromFlat(entry.built.grid._flat.slice()) };
-    }
-
-    async function buildAshHrirGridFromSofa(src, opts) {
-      // Released listener IRs (idle-memory lifecycle) reload on demand from
-      // the parsed IDB cache / persisted user blob before staging.
-      if (src && !src.irFlat) {
-        try { await ensureSofaIrLoaded(src); } catch (_) {}
-        if (!src.irFlat && ashState.loadedListenerSofa && ashState.loadedListenerSofa !== src && ashState.loadedListenerSofa.irFlat) {
-          src = ashState.loadedListenerSofa;
-        }
-      }
-      if (!src || !src.irFlat) throw new Error("listener IR unavailable (released and reload failed)");
-      // ash-core WASM is mandatory (no JS fallback): the worker session
-      // builds the grid; any failure aborts generation via the js/ash-synthesis.js catch.
-      if (!opts.workerSession || opts.workerSession.failed || typeof buildAshHrirGridDatasetWorker !== "function") {
-        throw new Error("ASH WASM worker session unavailable (ash-core required)");
-      }
-      return await buildAshHrirGridDatasetWorker(src, opts, opts.workerSession);
-    }
-
-    // Upstream adjust_ctf_based_on_directions: adjustment = (all-direction
-    // reference CTF) - (selected-directions CTF), dB domain, 1/12-oct smoothed.
-    async function adjustCtfBasedOnDirectionsAsh(roundedDirs, onProgress, session = null) {
-      const dfNf = 65536, dfHalf = (dfNf >> 1) + 1;
-      let ref = await fetchAshNpyMatrix("data/interim/hrir/intrp/hrir_averaged_reference.npy");
-      const s = ref.shape;
-      const hasLead = s.length === 5;
-      const nElev = hasLead ? s[1] : s[0];
-      const nAzim = hasLead ? s[2] : s[1];
-      const nCh = hasLead ? s[3] : s[2];
-      const nSamp = s[s.length - 1];
-      // Worker-parallel dB sums over direction subsets (session staged
-      // once). The session is required: no sequential fallback.
-      if (!session || session.failed || typeof session.ctfDbSumDirs !== "function") {
-        throw new Error("ASH WASM worker session unavailable (CTF reference requires ash-core)");
-      }
-      let ctfStaged = false;
-      const dbSumDirs = async (indices) => {
-        if (!ctfStaged) {
-          await session.setCtfRef(Float32Array.from(ref.values), nCh, nSamp);
-          ctfStaged = true;
-          // The cached ctfRefAllDb promise below captures this closure (and
-          // thus `ref`): drop the several-MB matrix now that the workers
-          // hold their staged copy so it does not sit resident all session.
-          ref = null;
-        }
-        return await session.ctfDbSumDirs(indices);
-      };
-      // All-direction mean (cached on ashState; 1800 dirs x 2 ch FFTs, once)
-      if (!ashState.ctfRefAllDb) {
-        ashState.ctfRefAllDb = (async () => {
-          const allDb = new Float64Array(dfHalf);
-          let cnt = 0;
-          const total = nElev * nAzim;
-          const allIdx = new Int32Array(total);
-          for (let d = 0; d < total; d++) allIdx[d] = d;
-          const chunkDirs = Math.max(1, Math.ceil(total / 6));
-          for (let s = 0; s < total; s += chunkDirs) {
-            const e = Math.min(total, s + chunkDirs);
-            const part = await dbSumDirs(allIdx.subarray(s, e));
-            for (let b = 0; b < dfHalf; b++) allDb[b] += part.sumDb[b];
-            cnt += part.count;
-            if (onProgress) onProgress(0.8 + 0.08 * (e / total), "Stage 2/6: CTF reference average (sparse adjustment)...");
-          }
-          if (cnt > 0) for (let b = 0; b < dfHalf; b++) allDb[b] /= cnt;
-          return allDb;
-        })();
-      }
-      const allDb = await ashState.ctfRefAllDb;
-      const selected = new Set();
-      for (const [azR, elR] of roundedDirs) {
-        let eIdx = roundHalfEven((elR - (-60)) / 5);
-        eIdx = Math.max(0, Math.min(nElev - 1, eIdx));
-        let aIdx = ((roundHalfEven(azR / 5) % nAzim) + nAzim) % nAzim;
-        aIdx = Math.max(0, Math.min(nAzim - 1, aIdx));
-        selected.add(eIdx * nAzim + aIdx);
-      }
-      const selPart = await dbSumDirs(Int32Array.from(selected));
-      const selDb = Float64Array.from(selPart.sumDb);
-      if (selPart.count > 0) for (let b = 0; b < dfHalf; b++) selDb[b] /= selPart.count;
-      const adjMag = new Float64Array(dfHalf);
-      for (let b = 0; b < dfHalf; b++) adjMag[b] = Math.pow(10.0, (allDb[b] - selDb[b]) / 20.0);
-      // The reference matrix (several MB as Float64) is staged into the
-      // workers above and no longer needed on the main thread: evict the
-      // cached parse so it doesn't sit resident for the page lifetime.
-      try { ashState.npyCache?.delete("data/interim/hrir/intrp/hrir_averaged_reference.npy"); } catch (_) {}
-      return await session.smoothGaussianOctave(adjMag, 12);
+      const host = await ashHostReady;
+      const flat = await host.gridFlat(src, { ...opts, dirFix: ashDirFixFromUi(opts.dirFixUi) });
+      return { grid: ashGridFromFlat(flat), positions: src.sourcePositions };
     }
 
     // Upstream AZ_ANGLES_ALL_WAV_CIRC (channel_config_azimuths.csv "yes" set);

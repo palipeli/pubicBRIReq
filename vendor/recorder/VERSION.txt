@@ -1,0 +1,4 @@
+recorder: live input to FLAC, WAV, MP3, Opus or Vorbis (wasm-bindgen, global recorder)
+source: native/recorder/ (Rust, wasm32-unknown-unknown, simd128)
+rustc: rustc 1.100.1 (20ddd0171 2026-11-25)
+built: 2026-12-26T03:42:21Z

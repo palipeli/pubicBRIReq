@@ -282,11 +282,11 @@
       treeCollapsedSections: new Set(),
       treeExpandedPeqs: new Set(),
       // Graph Viewport Scale & Pan
+      graphToolMode: "eq", // "eq" (Click+Drag EQ Draw) | "pan"
       yMin: -30,
       yMax: 30,
       fMin: 20,
       fMax: 20000,
-      graphToolMode: "eq", // "eq" (Click+Drag EQ Draw) | "pan"
       liveFftGrid: new Float64Array(GRID_SIZE).fill(-120),
       liveFftActive: false,
       visibleCurves: {
@@ -316,6 +316,7 @@
       startGain: 0,
       moved: false,
       qChanged: false,
+      shelfType: null, // "ls" | "hs", set at drag start; applied while Shift is held
       snapshot: null
     };
     let hoveredEqHandle = null;

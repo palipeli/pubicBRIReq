@@ -11,6 +11,8 @@ crate-type = ["cdylib", "rlib"]
 wasm-bindgen.workspace = true
 wasm-bindgen-futures.workspace = true
 js-sys.workspace = true
-web-sys.workspace = true
+web-sys = { workspace = true, features = [
+    "Headers", "ReadableStream", "RequestDestination", "ResponseInit", "ResponseType",
+] }
 
 # Release profile lives in the workspace root (native/Cargo.toml).

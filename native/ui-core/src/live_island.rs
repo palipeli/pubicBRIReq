@@ -601,7 +601,7 @@ fn refresh_labels(window: &Window) {
     set_label(
         window,
         "liveDspToggleLabel",
-        if dsp { "DSP: ACTIVE (A/B)" } else { "DSP: BYPASSED (DRY)" },
+        if dsp { "DSP on" } else { "DSP bypassed" },
     );
     set_class(
         window,
@@ -624,7 +624,7 @@ fn refresh_labels(window: &Window) {
         ),
     );
     let lim = js_truthy(&obj_get(&ae, "limiterEnabled"));
-    set_label(window, "liveLimiterBtn", if lim { "Limiter: ON" } else { "Limiter: OFF" });
+    set_label(window, "liveLimiterBtn", if lim { "Limiter on" } else { "Limiter off" });
     let lim_cls = if lim {
         "lg-btn lg-btn-emerald px-3 py-1.5 text-xs font-mono"
     } else {

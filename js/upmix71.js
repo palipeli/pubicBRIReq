@@ -994,18 +994,17 @@
     }
 
     function upmix71StudioSynthRunning() {
-      return !!document.getElementById("ashSynthesizeBtn")?.disabled;
+      return ashGenerating > 0;
     }
 
     // Sole HRIR-grid builder, background-driven (panel interval) but gated
     // on surround intent (enabled or upmix71GridWanted, set by the toggle)
     // so the prepared grid does not sit resident for users who never enable
     // surround. The toggle awaits this builder on intent; it still never
-    // builds while the ASH studio is synthesizing (shared-pool safety).
+    // builds while the ASH studio is synthesizing.
     function buildUpmix71GridBackground() {
       if (upmix71GridBuildPromise) return upmix71GridBuildPromise;
       const flight = (async () => {
-        let session = null;
         try {
           if (upmix71PrepBlocked) return null;
           const sofa = ashState.loadedListenerSofa;
@@ -1021,20 +1020,17 @@
             upmix71GridNextRetryAt = 0;
           }
           if (Date.now() < upmix71GridNextRetryAt) return null;
-          try { session = typeof createAshWorkerSession === "function" ? createAshWorkerSession(3) : null; } catch (_) { session = null; }
           const built = await buildAshHrirGridDataset(sofa, {
             dirFixUi: document.getElementById("ashDirCorrectionSelect")?.value || "none",
             lfSuppression: false,
             suppCutoffHz: 120,
             suppZeroPhase: false,
             preprocessed: Boolean(sofa.ashPreprocessed),
-            workerSession: session && !session.failed ? session : null,
+            maxWorkers: 3,
             onProgress: async (frac, label) => {
               upmix71SetStatus(`Preparing HRTF grid in background ${Math.round((frac || 0) * 100)}% — ${label || ""}`);
             }
           });
-          const usedSession = built.workerSession || session;
-          try { usedSession?.release?.(); } catch (_) {}
           if (ashState.loadedListenerSofa === sofa) upmix71GridCache = { key, grid: built.grid };
           try { if (typeof releaseSofaIr === "function") releaseSofaIr(sofa); } catch (_) {}
           upmix71GridFailCount = 0;
@@ -1042,7 +1038,6 @@
           return built.grid;
         } catch (err) {
           console.warn("upmix71 background HRTF grid build failed:", err);
-          try { session?.release?.(); } catch (_) {}
           upmix71GridFailCount++;
           upmix71GridNextRetryAt = Date.now() + Math.min(60000, 2000 * Math.pow(2, upmix71GridFailCount));
           return null;
@@ -2237,7 +2232,7 @@
         const label = id === "FL" ? "L" : id === "FR" ? "R" : id;
         const lfeActive = cfg.profile !== "exact" && ["upmix71", "upmix51", "true51", "true71"].includes(upmix71ModeOf(cfg));
         const muted = ch.muted || (id === "LFE" && !lfeActive) || (cfg.layout === "5.1" && (id === "RL" || id === "RR"));
-        svg += `<g opacity="${muted ? 0.35 : 1}"><rect x="${(x - 14).toFixed(1)}" y="${(y - 10).toFixed(1)}" width="28" height="20" rx="4" fill="#1e293b" stroke="#64748b"/><text x="${x.toFixed(1)}" y="${(y + 4).toFixed(1)}" text-anchor="middle" font-size="10" fill="#e2e8f0" font-family="monospace">${label}</text></g>`;
+        svg += `<g opacity="${muted ? 0.35 : 1}"><rect x="${(x - 14).toFixed(1)}" y="${(y - 10).toFixed(1)}" width="28" height="20" rx="4" fill="#1e293b" stroke="#64748b"/><text x="${x.toFixed(1)}" y="${(y + 4).toFixed(1)}" text-anchor="middle" font-size="10" fill="#e2e8f0" font-family="-apple-system, system-ui, sans-serif">${label}</text></g>`;
       }
       svg += `</svg>`;
       host.innerHTML = svg;
@@ -2455,12 +2450,6 @@
     function upmix71InitPanel() {
       const panel = document.getElementById("upmix71Panel");
       if (!panel) return;
-      // Own full-width card in the analyze grid, right after the Advanced
-      // Settings host (fills the horizontal row below graph+aside).
-      const advHost = document.getElementById("ashAdvancedHost");
-      const aside = document.getElementById("analyzeAside");
-      if (advHost) advHost.after(panel);
-      else if (aside && panel.parentElement !== aside) aside.appendChild(panel);
       upmix71BuildChannelRows();
       const onPanelEdit = (e) => {
         // Native <select> fires `input` before `change`; syncing from state

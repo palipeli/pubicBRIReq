@@ -316,7 +316,7 @@ pub fn variant_specs(peak_freq: f64, peak_cut: f64) -> Value {
         {
             "id": "ref",
             "name": "Hidden Reference (Current Preset)",
-            "description": "Unmodified preloaded EffeTune preset + BRIR + APO chain.",
+            "description": "Unmodified loaded preset + BRIR + APO chain.",
             "profile": Value::Null,
         },
         {

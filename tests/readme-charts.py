@@ -80,14 +80,20 @@ def render_ash():
     up = [statistics.median(data["upstream"][k]) for k in keys]
     br = [statistics.median(data["browser"][k]["times"]) for k in keys]
     out = os.path.join(ROOT, "media", "readme", "perf-vs-ash-toolset.png")
+    env = data.get("env", {})
+    gpu = env.get("webgpu")
+    footnote = (f"Apple M1, {env.get('browser', 'headless Chromium')}; medians of {env.get('reps', 5)} "
+                "warm runs, each rebuilding the HRIR grid and room. Lower is better.")
     grouped_chart(
         labels, up, br,
-        "ASH-Toolset (upstream, Python)", "MyBRIR (Rust/WASM, browser)",
+        "ASH-Toolset (upstream, Python)",
+        "MyBRIR (Rust/WASM + WebGPU, browser)" if gpu else "MyBRIR (Rust/WASM, browser)",
         "BRIR synthesis speed: ASH-Toolset vs MyBRIR  (SADIE-KEMAR, same settings, same machine)",
         "BRIR synthesis time (seconds, lower is better)",
         out,
         lambda v: f"{v:.2f}s",
         lambda a, b: f"{a / b:.1f}× faster",
+        footnote=footnote,
     )
     ratios = [a / b for a, b in zip(up, br)]
     print("ASH medians upstream:", [round(v, 3) for v in up])

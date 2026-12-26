@@ -39,6 +39,25 @@
       return !!targetStage.enabled;
     }
 
+    // Whether a curve has anything to show with what is loaded now.
+    function isCurveAvailable(key) {
+      const hasApo = state.apoOverlay.filters.length > 0 || Math.abs(state.apoOverlay.preampDb) > 1e-4;
+      switch (key) {
+        case "baseIem": return state.iemLoaded;
+        case "netEqCurve": return hasApo || Boolean(state.preset);
+        case "preEqChain": return hasApo;
+        case "brirPaths": return state.brirLoaded;
+        case "surroundDf": return Boolean(state.computed?.surroundDf);
+        default: return true;
+      }
+    }
+
+    function syncGraphLegend() {
+      for (const btn of document.querySelectorAll(".legend-toggle")) {
+        btn.classList.toggle("hidden", !isCurveAvailable(btn.dataset.curve));
+      }
+    }
+
     // Shared DOM finish for recalculateAll (JS math path and the Rust
     // analyze_chain primary path below): badges/summaries/render/schedule.
     function evalBand1kDbTop(arr, domain) {
@@ -113,6 +132,7 @@
       document.getElementById("sectionCountBadge").textContent = `Sections: ${secCount} | PEQ Blocks: ${peqCount}`;
       document.getElementById("apoTabCount").textContent = String(state.apoOverlay.filters.length);
 
+      syncGraphLegend();
       renderCanvas();
 
       // opts.skipAudio: analyzer-only refresh (graph follows live param patches
@@ -123,11 +143,11 @@
     }
 
     function recalculateAll(opts = null) {
-      // Idle-cost hooks (guarded; both are defined by later scripts): bump
-      // the undo version counter so the 1 s undo poll can skip stringifying
-      // unchanged state, and throttled-sync the header source chips.
+      if (brirAnalysisPending) analyzeBrirSpectraAndTelemetry();
+      // Idle-cost hook (guarded; defined by a later script): bump the undo
+      // version counter so the 1 s undo poll can skip stringifying
+      // unchanged state.
       try { if (typeof window.__undoBump === "function") window.__undoBump(); } catch (_) {}
-      try { if (typeof window.__syncSlotChips === "function") window.__syncSlotChips(); } catch (_) {}
       // Sole analyzer path: Rust analyze_chain (ash-core B5 port incl.
       // surround aggregate/post stages, golden-gated in
       // tests/r2-oracle.mjs against tests/analyze-chain-golden.json).
