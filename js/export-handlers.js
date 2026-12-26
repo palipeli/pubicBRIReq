@@ -35,7 +35,13 @@
 
     document.getElementById("exportPngBtn").addEventListener("click", () => {
       flushBrirAnalysis();
-      const canvas = document.getElementById("frCanvas");
+      const graph = document.getElementById("frCanvas");
+      const spectrum = document.getElementById("spectrumCanvas");
+      const canvas = document.createElement("canvas");
+      canvas.width = graph.width; canvas.height = graph.height;
+      const ctx = canvas.getContext("2d");
+      ctx.drawImage(graph, 0, 0);
+      if (spectrum.width) ctx.drawImage(spectrum, 0, 0, graph.width, graph.height);
       canvas.toBlob((blob) => {
         if (blob) {
           triggerDownload(blob, "MyBRIR_Frequency_Response.png");

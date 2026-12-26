@@ -142,7 +142,6 @@
       audioEngine.activeTrackIdx = -1;
       audioEngine.objectUrl = null;
       audioEngine.trackLoaded = false;
-      state.liveFftActive = false;
       document.getElementById("unloadAudioBtn").classList.add("hidden");
       document.getElementById("audioScrubber").disabled = true;
       document.getElementById("audioScrubber").value = "0";

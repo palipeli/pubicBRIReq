@@ -27,57 +27,91 @@ pub struct Path {
     pub ir_channel: usize,
 }
 
-/// Complex MAC `acc += x * h` on interleaved [re, im] f32 slices.
-#[inline]
-pub fn mac_complex(acc: &mut [f32], x: &[f32], h: &[f32]) {
-    debug_assert_eq!(acc.len(), x.len());
-    debug_assert_eq!(acc.len(), h.len());
+/// Bins multiplied per pass: the sums of one pass stay in the L1 cache.
+const TILE: usize = 128;
+
+/// `acc = sum of x * h` over all `terms` (offsets of their first bin in the
+/// spectra `x` and `h`). The products of each bin are summed as they come,
+/// [xr*hr, xi*hi] and [xr*hi, xi*hr], and combined into real and imaginary part
+/// only once at the end, which halves the work of complex multiply-adds.
+macro_rules! multiply_sum {
+    ($name:ident, $madd:ident $(, $feature:meta)?) => {
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        $(#[$feature])?
+        fn $name(acc: &mut [Complex<f32>], x: &[Complex<f32>], h: &[Complex<f32>], terms: &[(usize, usize)]) {
+            use core::arch::wasm32::*;
+            #[inline(always)]
+            fn plain(a: v128, b: v128, c: v128) -> v128 {
+                f32x4_add(f32x4_mul(a, b), c)
+            }
+            #[allow(unused_imports)]
+            use f32x4_relaxed_madd as relaxed;
+            let bins = acc.len();
+            let even = bins & !1;
+            for &(xo, ho) in terms {
+                assert!(xo + bins <= x.len() && ho + bins <= h.len());
+            }
+            let mut start = 0;
+            while start < even {
+                let pairs = (even - start).min(TILE) / 2;
+                let mut p = [f32x4_splat(0.0); TILE / 2];
+                let mut q = [f32x4_splat(0.0); TILE / 2];
+                let mut two = terms.chunks_exact(2);
+                // SAFETY: `start + 2 * pairs <= bins`, and every term has `bins` bins.
+                unsafe {
+                    for t in &mut two {
+                        let xa = x.as_ptr().add(t[0].0 + start) as *const v128;
+                        let ha = h.as_ptr().add(t[0].1 + start) as *const v128;
+                        let xb = x.as_ptr().add(t[1].0 + start) as *const v128;
+                        let hb = h.as_ptr().add(t[1].1 + start) as *const v128;
+                        for i in 0..pairs {
+                            let (xv, hv) = (v128_load(xa.add(i)), v128_load(ha.add(i)));
+                            let (yv, gv) = (v128_load(xb.add(i)), v128_load(hb.add(i)));
+                            p[i] = $madd(yv, gv, $madd(xv, hv, p[i]));
+                            let (hs, gs) = (i32x4_shuffle::<1, 0, 3, 2>(hv, hv), i32x4_shuffle::<1, 0, 3, 2>(gv, gv));
+                            q[i] = $madd(yv, gs, $madd(xv, hs, q[i]));
+                        }
+                    }
+                    for t in two.remainder() {
+                        let xa = x.as_ptr().add(t.0 + start) as *const v128;
+                        let ha = h.as_ptr().add(t.1 + start) as *const v128;
+                        for i in 0..pairs {
+                            let (xv, hv) = (v128_load(xa.add(i)), v128_load(ha.add(i)));
+                            p[i] = $madd(xv, hv, p[i]);
+                            q[i] = $madd(xv, i32x4_shuffle::<1, 0, 3, 2>(hv, hv), q[i]);
+                        }
+                    }
+                    let out = acc.as_mut_ptr().add(start) as *mut v128;
+                    for i in 0..pairs {
+                        let re = f32x4_sub(i32x4_shuffle::<0, 2, 4, 6>(p[i], q[i]), i32x4_shuffle::<1, 3, 5, 7>(p[i], q[i]));
+                        let im = f32x4_add(i32x4_shuffle::<0, 2, 4, 6>(p[i], q[i]), i32x4_shuffle::<1, 3, 5, 7>(p[i], q[i]));
+                        // re[0..2] = real parts, im[2..4] = imaginary parts.
+                        v128_store(out.add(i), i32x4_shuffle::<0, 6, 1, 7>(re, im));
+                    }
+                }
+                start += 2 * pairs;
+            }
+            for i in even..bins {
+                acc[i] = terms.iter().map(|&(xo, ho)| x[xo + i] * h[ho + i]).sum();
+            }
+        }
+    };
+}
+multiply_sum!(multiply_sum_plain, plain);
+multiply_sum!(multiply_sum_relaxed, relaxed, target_feature(enable = "relaxed-simd"));
+
+fn multiply_sum(acc: &mut [Complex<f32>], x: &[Complex<f32>], h: &[Complex<f32>], terms: &[(usize, usize)]) {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    unsafe {
-        use core::arch::wasm32::*;
-        let n = acc.len();
-        let ap = acc.as_mut_ptr();
-        let xp = x.as_ptr();
-        let hp = h.as_ptr();
-        let mut i = 0usize;
-        while i + 4 <= n {
-            let a = v128_load(ap.add(i) as *const v128);
-            let xv = v128_load(xp.add(i) as *const v128);
-            let hv = v128_load(hp.add(i) as *const v128);
-            let hs = i32x4_shuffle::<1, 0, 3, 2>(hv, hv); // [hi, hr, hi, hr]
-            let p = f32x4_mul(xv, hv); // [xr*hr, xi*hi, ...]
-            let q = f32x4_mul(xv, hs); // [xr*hi, xi*hr, ...]
-            let ps = i32x4_shuffle::<1, 0, 3, 2>(p, p);
-            let qs = i32x4_shuffle::<1, 0, 3, 2>(q, q);
-            let re = f32x4_sub(p, ps); // even lanes = real part
-            let im = f32x4_add(q, qs); // even lanes = imag part
-            let out = i32x4_shuffle::<0, 4, 2, 6>(re, im);
-            v128_store(ap.add(i) as *mut v128, f32x4_add(a, out));
-            i += 4;
-        }
-        while i < n {
-            let xr = *xp.add(i);
-            let xi = *xp.add(i + 1);
-            let hr = *hp.add(i);
-            let hi = *hp.add(i + 1);
-            *ap.add(i) += xr * hr - xi * hi;
-            *ap.add(i + 1) += xr * hi + xi * hr;
-            i += 2;
-        }
-        return;
-    }
-    #[allow(unreachable_code)]
     {
-        let mut i = 0usize;
-        while i < acc.len() {
-            let xr = x[i];
-            let xi = x[i + 1];
-            let hr = h[i];
-            let hi = h[i + 1];
-            acc[i] += xr * hr - xi * hi;
-            acc[i + 1] += xr * hi + xi * hr;
-            i += 2;
+        if crate::relaxed_enabled() {
+            unsafe { multiply_sum_relaxed(acc, x, h, terms) }
+        } else {
+            multiply_sum_plain(acc, x, h, terms)
         }
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    for (i, a) in acc.iter_mut().enumerate() {
+        *a = terms.iter().map(|&(xo, ho)| x[xo + i] * h[ho + i]).sum();
     }
 }
 
@@ -94,11 +128,13 @@ struct Stage {
     /// [inputs][partitions + 1][bins] ring of input spectra
     in_spec: Vec<Complex<f32>>,
     depth: usize,
-    /// [outputs][bins]
+    /// [bins]
     acc: Vec<Complex<f32>>,
+    /// Products of one output: at most every path times every partition.
+    terms: Vec<(usize, usize)>,
     /// [inputs][n] time-domain FFT input
     time_in: Vec<f32>,
-    /// [outputs][n] inverse output
+    /// [n] inverse output
     time_out: Vec<f32>,
     scratch_fwd: Vec<Complex<f32>>,
     scratch_inv: Vec<Complex<f32>>,
@@ -114,7 +150,7 @@ impl Stage {
         partitions: usize,
         ir_channels: usize,
         inputs: usize,
-        outputs: usize,
+        paths: usize,
         planner: &mut RealFftPlanner<f32>,
     ) -> Stage {
         let n = 2 * block;
@@ -135,9 +171,10 @@ impl Stage {
             ir_spec: vec![Complex::new(0.0, 0.0); ir_channels * partitions * bins],
             in_spec: vec![Complex::new(0.0, 0.0); inputs * depth * bins],
             depth,
-            acc: vec![Complex::new(0.0, 0.0); outputs * bins],
+            acc: vec![Complex::new(0.0, 0.0); bins],
+            terms: Vec::with_capacity(paths * partitions),
             time_in: vec![0.0; inputs * n],
-            time_out: vec![0.0; outputs * n],
+            time_out: vec![0.0; n],
             scratch_fwd,
             scratch_inv,
             counter: 0,
@@ -188,10 +225,10 @@ impl Stage {
         for i in 0..inputs {
             let src = &hist[i];
             let dst = &mut self.time_in[i * n..(i + 1) * n];
-            let base = end.wrapping_sub(n as u64);
-            for j in 0..n {
-                dst[j] = src[((base.wrapping_add(j as u64)) as usize) & (RING_IN - 1)];
-            }
+            let from = (end.wrapping_sub(n as u64) as usize) & (RING_IN - 1);
+            let head = n.min(RING_IN - from);
+            dst[..head].copy_from_slice(&src[from..from + head]);
+            dst[head..].copy_from_slice(&src[..n - head]);
             let slot = (self.block_index as usize) % self.depth;
             let _ = self.fwd.process_with_scratch(
                 dst,
@@ -199,42 +236,31 @@ impl Stage {
                 &mut self.scratch_fwd,
             );
         }
-        let mask = RING_OUT - 1;
-        for o in 0..outputs {
-            let acc = &mut self.acc[o * bins..(o + 1) * bins];
-            acc.fill(Complex::new(0.0, 0.0));
+        let start = ((self.block_index as usize) * b + self.offset + latency) & (RING_OUT - 1);
+        let scale = 1.0 / n as f32;
+        for (o, out) in out.iter_mut().enumerate().take(outputs) {
+            self.terms.clear();
             for path in paths.iter().filter(|p| p.output == o) {
-                let hbase = path.ir_channel * self.partitions * bins;
                 for p in 0..self.partitions {
                     let slot = ((self.block_index + self.depth as u64 - p as u64)
                         % self.depth as u64) as usize;
-                    let xoff = (path.input * self.depth + slot) * bins;
-                    let hoff = hbase + p * bins;
-                    let (acc_f32, x_f32, h_f32) = unsafe {
-                        (
-                            std::slice::from_raw_parts_mut(acc.as_mut_ptr() as *mut f32, 2 * bins),
-                            std::slice::from_raw_parts(
-                                self.in_spec[xoff..].as_ptr() as *const f32,
-                                2 * bins,
-                            ),
-                            std::slice::from_raw_parts(
-                                self.ir_spec[hoff..].as_ptr() as *const f32,
-                                2 * bins,
-                            ),
-                        )
-                    };
-                    mac_complex(acc_f32, x_f32, h_f32);
+                    self.terms.push((
+                        (path.input * self.depth + slot) * bins,
+                        (path.ir_channel * self.partitions + p) * bins,
+                    ));
                 }
             }
-            acc[0].im = 0.0;
-            acc[bins - 1].im = 0.0;
-            let (time_out, scratch) = (&mut self.time_out, &mut self.scratch_inv);
-            let _ = self.inv.process_with_scratch(acc, &mut time_out[o * n..(o + 1) * n], scratch);
-            let scale = 1.0 / n as f32;
-            let start = (self.block_index as usize) * b + self.offset + latency;
-            let dst = &mut out[o];
-            for j in 0..b {
-                dst[(start + j) & mask] += self.time_out[o * n + b + j] * scale;
+            multiply_sum(&mut self.acc, &self.in_spec, &self.ir_spec, &self.terms);
+            self.acc[0].im = 0.0;
+            self.acc[bins - 1].im = 0.0;
+            let _ = self.inv.process_with_scratch(&mut self.acc, &mut self.time_out, &mut self.scratch_inv);
+            let head = b.min(RING_OUT - start);
+            let (first, wrapped) = self.time_out[b..].split_at(head);
+            for (d, v) in out[start..start + head].iter_mut().zip(first) {
+                *d += v * scale;
+            }
+            for (d, v) in out.iter_mut().zip(wrapped) {
+                *d += v * scale;
             }
         }
         self.block_index += 1;
@@ -277,7 +303,7 @@ impl Convolver {
         let mut planner = RealFftPlanner::<f32>::new();
         let stages = build_ladder(ir_frames, latency)
             .into_iter()
-            .map(|(b, o, p)| Stage::new(b, o, p, ir_channels, inputs, outputs, &mut planner))
+            .map(|(b, o, p)| Stage::new(b, o, p, ir_channels, inputs, paths.len(), &mut planner))
             .collect();
         Convolver {
             inputs,
@@ -380,85 +406,98 @@ impl Convolver {
         self.silent_run = 0;
     }
 
-    /// Processes one frame and returns the convolved output per output channel
-    /// into `out` (which must be zeroed by the caller for this frame or
-    /// overwritten). Uses a small stack buffer to avoid per-frame heap use.
-    #[inline]
+    /// One frame, for tests.
+    #[cfg(test)]
     pub fn process_frame(&mut self, input: &[f32], out: &mut [f32]) {
-        let pos = self.pos;
-        for i in 0..self.inputs {
-            self.hist[i][(pos as usize) & (RING_IN - 1)] = input[i];
-        }
-        // Silence tracking: -0.0 compares equal to 0.0; NaN does not (safe).
-        if input[..self.inputs].iter().all(|&v| v == 0.0) {
-            self.silent_run = self.silent_run.saturating_add(1);
-        } else {
-            self.silent_run = 0;
-        }
-        let silent_run = self.silent_run;
-        let n_inputs = self.inputs;
-        // Stages due on this frame.
-        for stage in &mut self.stages {
-            stage.counter += 1;
-            if stage.counter == stage.block {
+        let [mut l, mut r] = [[0.0f32], [0.0f32]];
+        self.process_block([&input[..1], &input[1..2]], [&mut l, &mut r]);
+        (out[0], out[1]) = (l[0], r[0]);
+    }
+
+    /// Convolves a block of any length, two channels in and out. Runs in spans
+    /// that end where the next stage is due: a stage only writes output from the
+    /// frame after its block, so within a span the output ring is complete.
+    pub fn process_block(&mut self, input: [&[f32]; 2], mut output: [&mut [f32]; 2]) {
+        debug_assert!(self.inputs == 2 && self.outputs == 2);
+        let frames = input[0].len();
+        let mut done = 0;
+        while done < frames {
+            let in_at = (self.pos as usize) & (RING_IN - 1);
+            let out_at = (self.pos as usize) & (RING_OUT - 1);
+            let span = self
+                .stages
+                .iter()
+                .map(|s| s.block - s.counter)
+                .min()
+                .unwrap_or(usize::MAX)
+                .min(frames - done)
+                .min(RING_IN - in_at)
+                .min(RING_OUT - out_at);
+            let part = [&input[0][done..done + span], &input[1][done..done + span]];
+            for (hist, x) in self.hist.iter_mut().zip(part) {
+                hist[in_at..in_at + span].copy_from_slice(x);
+            }
+            // -0.0 compares equal to 0.0; NaN does not (safe).
+            let quiet = (0..span).rev().take_while(|&f| part[0][f] == 0.0 && part[1][f] == 0.0).count();
+            let silent_before = self.silent_run;
+            self.silent_run = if quiet == span { self.silent_run + span as u64 } else { quiet as u64 };
+
+            let [out_l, out_r] = &mut output;
+            let out = [&mut out_l[done..done + span], &mut out_r[done..done + span]];
+            for (ring, out) in self.ring.iter_mut().zip(out) {
+                let ring = &mut ring[out_at..out_at + span];
+                out.copy_from_slice(ring);
+                ring.fill(0.0);
+            }
+            if self.latency == 0 {
+                // A window that was silent before and stays so adds nothing.
+                let silent = quiet == span && silent_before >= DIRECT_HEAD as u64;
+                let [out_l, out_r] = &mut output;
+                self.head(part, [&mut out_l[done..done + span], &mut out_r[done..done + span]], silent);
+            }
+            self.pos += span as u64;
+            done += span;
+
+            for stage in &mut self.stages {
+                stage.counter += span;
+                if stage.counter < stage.block {
+                    continue;
+                }
                 stage.counter = 0;
                 // Retained spectra cover the last (depth + 1) blocks of
                 // input; once the silent run covers that span every MAC
                 // term is exactly zero, so skip the transforms.
-                let needed = (stage.partitions as u64 + 2) * stage.block as u64;
-                if silent_run >= needed {
-                    stage.skip_run(n_inputs);
-                    continue;
-                }
-                let paths = &self.paths;
-                let hist = &self.hist;
-                let ring = &mut self.ring;
-                let inputs = self.inputs;
-                let outputs = self.outputs;
-                let latency = self.latency;
-                stage.run(hist, pos + 1, ring, latency, paths, inputs, outputs);
-            }
-        }
-        // Direct head (zero-latency mode only).
-        if self.latency == 0 {
-            let hpos = self.head_pos;
-            for i in 0..self.inputs {
-                let base = i * 2 * DIRECT_HEAD;
-                self.head_hist[base + hpos] = input[i];
-                self.head_hist[base + hpos + DIRECT_HEAD] = input[i];
-            }
-            let win = hpos + 1;
-            if self.silent_run >= DIRECT_HEAD as u64 {
-                // The whole head window is silent: every tap product is 0.
-                for o in 0..self.outputs {
-                    out[o] = 0.0;
-                }
-            } else {
-                for o in 0..self.outputs {
-                    let mut acc = 0.0f32;
-                    for path in self.paths.iter().filter(|p| p.output == o) {
-                        let taps = &self.head_taps
-                            [path.ir_channel * DIRECT_HEAD..(path.ir_channel + 1) * DIRECT_HEAD];
-                        let hist = &self.head_hist
-                            [path.input * 2 * DIRECT_HEAD + win..][..DIRECT_HEAD];
-                        acc += fir_dot(taps, hist);
-                    }
-                    out[o] = acc;
+                if self.silent_run >= (stage.partitions as u64 + 2) * stage.block as u64 {
+                    stage.skip_run(self.inputs);
+                } else {
+                    stage.run(&self.hist, self.pos, &mut self.ring, self.latency, &self.paths, self.inputs, self.outputs);
                 }
             }
-            self.head_pos = (hpos + 1) & (DIRECT_HEAD - 1);
-        } else {
-            for o in 0..self.outputs {
-                out[o] = 0.0;
+        }
+    }
+
+    /// Adds the direct head (zero-latency mode only).
+    fn head(&mut self, input: [&[f32]; 2], output: [&mut [f32]; 2], silent: bool) {
+        let [out_l, out_r] = output;
+        for f in 0..input[0].len() {
+            let at = self.head_pos;
+            for (c, x) in input.iter().enumerate() {
+                let base = c * 2 * DIRECT_HEAD;
+                self.head_hist[base + at] = x[f];
+                self.head_hist[base + at + DIRECT_HEAD] = x[f];
+            }
+            self.head_pos = (at + 1) & (DIRECT_HEAD - 1);
+            if silent {
+                continue;
+            }
+            for (o, out) in [&mut out_l[f], &mut out_r[f]].into_iter().enumerate() {
+                for path in self.paths.iter().filter(|p| p.output == o) {
+                    let taps = &self.head_taps[path.ir_channel * DIRECT_HEAD..][..DIRECT_HEAD];
+                    let hist = &self.head_hist[path.input * 2 * DIRECT_HEAD + at + 1..][..DIRECT_HEAD];
+                    *out += fir_dot(taps, hist);
+                }
             }
         }
-        let mask = RING_OUT - 1;
-        for o in 0..self.outputs {
-            let idx = (pos as usize) & mask;
-            out[o] += self.ring[o][idx];
-            self.ring[o][idx] = 0.0;
-        }
-        self.pos += 1;
     }
 }
 
@@ -534,37 +573,37 @@ fn fir_dot(taps: &[f32], hist: &[f32]) -> f32 {
     ((a0 + a1) + (a2 + a3)).reduce_add()
 }
 
-/// Stage ladder: (block, offset, partitions).
+/// Stage ladder: (block, offset, partitions). A stage of block `b` can start at
+/// tap `b - latency` (its output is due right after its input block), and each
+/// stage covers the taps up to the next one's start. Which block sizes to use is
+/// a trade: every stage costs its FFTs, every partition its multiply-adds. Picks
+/// the cheapest set for this length.
 pub fn build_ladder(ir_frames: usize, latency: usize) -> Vec<(usize, usize, usize)> {
-    let mut ladder = Vec::new();
-    let head_block = if latency == 0 { DIRECT_HEAD } else { latency };
-    let mut block = head_block.max(128);
-    let mut offset = if latency == 0 { DIRECT_HEAD } else { 0 };
-    // First stage: [offset, 4 * block).
-    let end = 4 * block;
-    if ir_frames > offset {
-        let taps = ir_frames.min(end) - offset;
-        ladder.push((block, offset, taps.div_ceil(block)));
-    }
-    // Doubling stages: [2B, 4B) until the ladder maximum.
-    while block * 2 < MAX_BLOCK {
-        block *= 2;
-        offset = 2 * block;
-        if offset >= ir_frames {
-            break;
+    let first = latency.max(DIRECT_HEAD);
+    let larger: Vec<usize> = (1..).map(|i| first << i).take_while(|&b| b <= MAX_BLOCK).collect();
+    let mut best = (f64::INFINITY, Vec::new());
+    for pick in 0..1u32 << larger.len() {
+        let mut blocks = vec![first];
+        blocks.extend(larger.iter().enumerate().filter(|(i, _)| pick >> i & 1 == 1).map(|(_, &b)| b));
+        let mut ladder = Vec::new();
+        for (i, &block) in blocks.iter().enumerate() {
+            let offset = block - latency;
+            let end = blocks.get(i + 1).map_or(ir_frames, |next| (next - latency).min(ir_frames));
+            if end > offset {
+                ladder.push((block, offset, (end - offset).div_ceil(block)));
+            }
         }
-        let end = 4 * block;
-        let taps = ir_frames.min(end) - offset;
-        ladder.push((block, offset, taps.div_ceil(block)));
+        let cost = ladder.iter().map(|&(block, _, parts)| STAGE_COST * (2 * block).ilog2() as f64 + parts as f64).sum();
+        if cost < best.0 {
+            best = (cost, ladder);
+        }
     }
-    // Final stage: everything from 2 * MAX_BLOCK.
-    offset = 2 * MAX_BLOCK;
-    if ir_frames > offset {
-        let taps = ir_frames - offset;
-        ladder.push((MAX_BLOCK, offset, taps.div_ceil(MAX_BLOCK)));
-    }
-    ladder
+    best.1
 }
+
+/// One stage's FFTs per frame, per log2 of their size, in units of one
+/// partition's multiply-adds (measured with tests/briq-bench.mjs).
+const STAGE_COST: f64 = 0.9;
 
 #[cfg(test)]
 mod tests {
@@ -714,10 +753,19 @@ mod tests {
 
     #[test]
     fn ladder_shape() {
-        let l = build_ladder(26424, 0);
-        assert_eq!(l[0], (128, 128, 3));
-        assert_eq!(l[1], (256, 512, 2));
-        let l2 = build_ladder(26424, 1024);
-        assert_eq!(l2[0], (1024, 0, 4));
+        for latency in [0, 128, 256, 512, 1024] {
+            for frames in [1, 129, 600, 4096, 26424, 96000] {
+                let ladder = build_ladder(frames, latency);
+                // Gapless from the head to the last tap, never due too early.
+                let mut next = if latency == 0 { DIRECT_HEAD } else { 0 };
+                for (block, offset, partitions) in ladder {
+                    assert_eq!(offset, next);
+                    assert!(offset + latency >= block);
+                    next = offset + partitions * block;
+                }
+                assert!(next >= frames);
+            }
+        }
+        assert_eq!(build_ladder(26424, 1024), [(1024, 0, 3), (4096, 3072, 6)]);
     }
 }

@@ -321,11 +321,11 @@ pub extern "C" fn live_settle_wait_ms(appeared_ts: f64, now_ms: f64) -> f64 {
 
 pub fn effective_meter_fps(pref_raw: &str, power_saver: bool, charging_plus1: i32) -> i32 {
     let mut fps = js_parse_int_10(pref_raw).unwrap_or(-1);
-    if !matches!(fps, 60 | 30 | 10) {
-        fps = 30;
+    if !matches!(fps, 60 | 30 | 20 | 15 | 10 | 5) {
+        fps = 10;
     }
     if power_saver && charging_plus1 == 0 {
-        fps = fps.min(10);
+        fps = fps.min(5);
     }
     fps as i32
 }
@@ -346,7 +346,7 @@ pub fn meter_gap_ms(fps_setting: i32, hidden: bool, silent_long: bool) -> f64 {
     let gap = if fps_setting != 0 {
         1000.0 / fps_setting as f64
     } else {
-        33.0
+        100.0
     };
     if hidden || silent_long {
         gap.max(100.0)
@@ -542,13 +542,13 @@ mod tests {
     #[test]
     fn fps_and_ctx_prefs() {
         assert_eq!(effective_meter_fps("60", false, -1), 60);
-        assert_eq!(effective_meter_fps("10", true, 0), 10);
-        assert_eq!(effective_meter_fps("60", true, 0), 10);
+        assert_eq!(effective_meter_fps("10", true, 0), 5);
+        assert_eq!(effective_meter_fps("60", true, 0), 5);
         assert_eq!(effective_meter_fps("60", true, 1), 60);
-        assert_eq!(effective_meter_fps("junk", false, -1), 30);
+        assert_eq!(effective_meter_fps("junk", false, -1), 10);
         assert_eq!(effective_meter_fps("30abc", false, -1), 30);
         assert_eq!(meter_gap_ms(30, false, false), 1000.0 / 30.0);
-        assert_eq!(meter_gap_ms(0, false, false), 33.0);
+        assert_eq!(meter_gap_ms(0, false, false), 100.0);
         assert_eq!(meter_gap_ms(60, true, false), 100.0);
         assert_eq!(ctx_prefs(None), (48000, 0));
         let s = json!({ "controls": {

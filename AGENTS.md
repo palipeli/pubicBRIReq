@@ -87,7 +87,7 @@ transparencies and fonts; no card boxes. Stages, all done:
 4. One-screen menu layout: static markup in `index.html`, behaviour in
    ui-core `layout.rs` and `room_drawer.rs` (`js/ui-tabs.js` deleted).
 5. Graph nodes (own gain, shape badges, delete, Shift-shelves; no Draw/Pan
-   toggle), Effects naming, curves listed only with data, seek bar, 60 fps
+   toggle), Effects naming, curves listed only with data, seek bar,
    tilted playback spectrum, theme follows the system.
 
 Kept from this project although tempora removed them (not menu layout):
@@ -138,7 +138,8 @@ rows. Graph interaction (`js/graph-interaction.js`) is still JS.
 |---|---|
 | Speaker targets, `TARGET_BOUNDS_DB`, default target (`olive_all`), `state` | `js/targets-and-state.js` (+ option list in `index.html`) — rkyv port in R1 |
 | Analyzer chain math, target RMSE/adherence | Rust only: ash-core `analyze_chain` (`native/ash-core/src/analyze_chain.rs`, incl. surround aggregate + post-stage relocation) via `analyzeChainWasm` in `js/ash-worker-pool.js`, golden-gated by `tests/analyze-chain-golden.json` in `tests/r2-oracle.mjs`. `js/calculation-engine.js` (139 lines) retains only the DOM finish, `isPipelineStageEffectivelyEnabled`, and `accumulateBiquadDbGridFreqs`; pre-boot recalcs no-op until the load-gated recalc |
-| Graph drawing incl. ±2.5 dB bounds band (gated on `speakerTarget && targetBounds !== false`) | Rust only: ui-core `src/graph_render.rs` (registered as `window.renderCanvas`; bg/curves layer caches + ResizeObserver + hidden-tab drop preserved; boot stub in `js/calculation-engine.js`); live-FFT grid mapping in app-core `graph_fft_map` via `appGraphFftMap` in `js/audio-engine.js` (JS formula retained as fallback) |
+| Graph drawing incl. ±2.5 dB bounds band (gated on `speakerTarget && targetBounds !== false`) | Rust only: ui-core `src/graph_render.rs` (registered as `window.renderCanvas`; ResizeObserver; boot stub in `js/calculation-engine.js`) |
+| Playback spectrum, its detail (bands per octave) and the player-bar meters | ui-core `src/spectrum.rs` (own canvas `#spectrumCanvas` at 1 px per CSS px, so a frame never redraws the graph) and `src/meters.rs` (`#playerMeters`, `analyserPeak`), both drawn by the meter tick in `js/audio-engine.js` at the display rate (`meterFps`, default 10). Keep per-sample loops out of that tick: they made V8 optimize and discard it several times a second |
 | Legend toggles, zoom/pan/hover, EQ node editing (drag, Shift shelf, delete, filter menu) | `js/graph-interaction.js`; node badges and shapes in ui-core `graph_render.rs` + `peq.rs` `NODE_SHAPES`; curves without data are hidden by `isCurveAvailable` in `js/calculation-engine.js` |
 | Bounds button handler (dedicated, `aria-pressed`) + speaker-target select handler | `js/mushra-audition.js` |
 | Playback DSP (EffeTune chain application, BRIR convolver) | `js/audio-engine.js`, IR prep in `js/brir-fft-and-parsers.js` |
@@ -293,6 +294,13 @@ lands on listening impressions alone.
   no-IR A/B) instead of degrading quality to chase the number. The
   bit-identical constraint stands unless the owner explicitly relaxes it
   (cf. invariant 1).
+- `tests/tab-usage.py` measures one tab like Chrome's Task Manager (graph, live,
+  hidden): compare its `Mcycles/s`, since CPU % moves with core type and clock.
+  `--js-flags "--trace-opt --trace-deopt"` finds V8 deopt loops, `--warm` skips
+  start-up compilation. `tests/briq-bench.mjs` times the audio core per frame.
+- README images: `tests/readme-shots.py` (screenshots), `tests/readme-charts.py`
+  (benchmark charts), `tests/social-card.py` (link preview; bump its `?v=` in
+  `index.html`).
 - Headless Chromium cannot measure real-device CPU; owner Task Manager
   numbers are the authority for CPU, headless for correctness/equivalence.
 

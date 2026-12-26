@@ -16,8 +16,6 @@
       analyserR: null,
       fftAnalyser: null,
       fftBinsBuf: null,
-      meterTimeBufL: null,
-      meterTimeBufR: null,
       activeBranch: null,
       activePatch: null,
       engineInfo: null,
@@ -39,7 +37,6 @@
       rebuildTimer: null,
       rebuildSeq: 0,
       meterRafId: null,
-      spectrumRafId: null,
       isScrubbing: false
     };
 
@@ -138,16 +135,18 @@
 
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
       const ctxPrefs = readLiveCtxPrefs();
-      // Configurable render quantum (Chrome 114+): "hardware" matches the
-      // OS buffer so peak load equals average load on the live route.
-      // Feature-detected; unsupported browsers keep the latencyHint path.
+      // Configurable render quantum: a tab in the background spends most of
+      // its CPU waking the audio thread, once per quantum. These sizes fill the
+      // buffer Chrome uses for "interactive" anyway (256 frames up to 48 kHz,
+      // 512 above), so they halve the wake-ups without adding latency.
       const quantumSupported = (() => {
         try { return !!(window.BaseAudioContext && "renderQuantumSize" in window.BaseAudioContext.prototype); }
         catch (_) { return false; }
       })();
-      const hintOpts = quantumSupported
-        ? { renderSizeHint: "hardware" }
-        : { latencyHint: ctxPrefs.latencyHint };
+      const hintOpts = { latencyHint: ctxPrefs.latencyHint };
+      if (quantumSupported) {
+        hintOpts.renderSizeHint = ctxPrefs.latencyHint === "interactive" && ctxPrefs.sampleRate <= 48000 ? 256 : 512;
+      }
       let ctx;
       try {
         ctx = new AudioCtx({ sampleRate: ctxPrefs.sampleRate, ...hintOpts });
@@ -190,15 +189,12 @@
       audioEngine.analyserR = ctx.createAnalyser();
       audioEngine.analyserL.fftSize = 1024;
       audioEngine.analyserR.fftSize = 1024;
-      audioEngine.meterTimeBufL = new Float32Array(audioEngine.analyserL.fftSize);
-      audioEngine.meterTimeBufR = new Float32Array(audioEngine.analyserR.fftSize);
       audioEngine.meterSplitter.connect(audioEngine.analyserL, 0);
       audioEngine.meterSplitter.connect(audioEngine.analyserR, 1);
       audioEngine.meterTapConnected = true;
 
       audioEngine.fftAnalyser = ctx.createAnalyser();
       audioEngine.fftAnalyser.fftSize = 8192;
-      audioEngine.fftBinsBuf = new Float32Array(audioEngine.fftAnalyser.frequencyBinCount);
 
       audioEngine.dryBypassGain.gain.value = audioEngine.dspActive ? 0.0 : 1.0;
       audioEngine.dspMasterGain.gain.value = audioEngine.dspActive ? 1.0 : 0.0;
@@ -243,9 +239,6 @@
       audioEngine.analyserL = null;
       audioEngine.analyserR = null;
       audioEngine.fftAnalyser = null;
-      audioEngine.fftBinsBuf = null;
-      audioEngine.meterTimeBufL = null;
-      audioEngine.meterTimeBufR = null;
       audioEngine.activeBranch = null;
       audioEngine.activePatch = null;
       audioEngine.engineInfo = null;
@@ -439,48 +432,34 @@
 
     function startAudioMeterLoop() {
       if (audioEngine.meterRafId) return;
-      const barL = document.getElementById("meterBarL");
-      const barR = document.getElementById("meterBarR");
-      const dbL = document.getElementById("meterDbL");
-      const dbR = document.getElementById("meterDbR");
       const clipLed = document.getElementById("audioClipLed");
-      // Live-tab duplicates of the same readouts (player is Analyze-only).
-      const liveBarL = document.getElementById("liveMeterBarL");
-      const liveBarR = document.getElementById("liveMeterBarR");
-      const liveDbL = document.getElementById("liveMeterDbL");
-      const liveDbR = document.getElementById("liveMeterDbR");
       const liveClipLed = document.getElementById("liveClipLed");
 
       let meterWasPlaying = false;
+      let spectrumShown = false;
+      let lastTickTs = 0;
       // Silence-adaptive cadence: while playing but below -90 dBFS for
       // >2 s (or while the document is hidden) the chain drops to 10 fps
       // instead of the configured meter rate — nobody can see 30 fps
       // meters on silence or on a background tab.
       let lastAudibleTs = performance.now();
-      // DOM write guards: identical transform/text writes still trigger
-      // style recalc + the Tailwind runtime observer, so cache last values.
-      const barCache = new Map(), textCache = new Map();
-      const setBar = (el, pct) => {
-        if (!el) return;
-        const v = (pct / 100).toFixed(3);
-        if (barCache.get(el) !== v) { barCache.set(el, v); el.style.transform = `scaleX(${v})`; }
-      };
-      const setText = (el, v) => {
-        if (el && textCache.get(el) !== v) { textCache.set(el, v); el.textContent = v; }
-      };
       // Timeout chain at the meter cadence instead of a display-rate rAF
       // loop gate-checking timestamps (120 Hz screens woke it 4x/step).
       // Meter cadence from Live power settings (js/live-routing.js sets
-      // window.__liveMeterFps; power saver caps it at 10). Default 30 fps.
+      // window.__liveMeterFps; power saver caps it at 5). Default 10 fps.
       const tick = () => {
         const ts = performance.now();
         if (!audioEngine.ctx || !audioEngine.analyserL) { audioEngine.meterRafId = null; return; }
-        const meterGap = window.__liveMeterFps ? 1000 / window.__liveMeterFps : 33;
+        const meterGap = window.__liveMeterFps ? 1000 / window.__liveMeterFps : 100;
         audioEngine.lastMeterTs = ts;
 
         const isPlaying = (typeof isLiveInputActive === "function" && isLiveInputActive())
           || (!audioEl.paused && !audioEl.ended && audioEngine.trackLoaded);
         const meterTab = window.__uiActiveTab || "analyze";
+        // All readouts and the Live icon change in the same frame, five
+        // times a second.
+        const repaint = ts - (audioEngine.lastMeterTextTs || 0) >= 190 || !isPlaying;
+        if (repaint) audioEngine.lastMeterTextTs = ts;
 
         // Re-sync analyser taps BEFORE reading them: on the first tick
         // after play/live-start this connects the meter tap (paused-gated),
@@ -494,46 +473,13 @@
         //    the first visible tick, incl. the pending rest-state pass).
         if ((isPlaying || meterWasPlaying) && !document.hidden) {
         meterWasPlaying = isPlaying;
-        audioEngine.analyserL.getFloatTimeDomainData(audioEngine.meterTimeBufL);
-        audioEngine.analyserR.getFloatTimeDomainData(audioEngine.meterTimeBufR);
-        let peakL = 0, peakR = 0;
-        for (let i = 0; i < audioEngine.meterTimeBufL.length; i++) {
-          const al = Math.abs(audioEngine.meterTimeBufL[i]);
-          const ar = Math.abs(audioEngine.meterTimeBufR[i]);
-          if (al > peakL) peakL = al;
-          if (ar > peakR) peakR = ar;
-        }
-        if (peakL > 3.2e-5 || peakR > 3.2e-5) lastAudibleTs = ts;
-        const dbfsL = peakL > 1e-6 ? 20.0 * Math.log10(peakL) : -96.0;
-        const dbfsR = peakR > 1e-6 ? 20.0 * Math.log10(peakR) : -96.0;
-        const pctL = Math.max(0, Math.min(100, ((dbfsL + 60) / 60) * 100));
-        const pctR = Math.max(0, Math.min(100, ((dbfsR + 60) / 60) * 100));
-
-        // Tab-aware writes: the player-bar meters on every tab except the
-        // blind test, the Live ones only there (transform scaleX =
-        // compositor-only, no layout). Clip LED below is event-rare and
-        // still written for both.
-        // Bars (compositor-only transforms) update every meter tick; the
-        // numeric readouts write at ~10 fps — text mutations feed the
-        // Tailwind observer/layout, the dominant steady-state main cost.
-        const writeMeterText = ts - (audioEngine.lastMeterTextTs || 0) >= 100;
-        if (writeMeterText) audioEngine.lastMeterTextTs = ts;
-        if (meterTab !== "mushra") {
-          setBar(barL, pctL); setBar(barR, pctR);
-          if (writeMeterText) {
-            setText(dbL, dbfsL <= -90 ? "-∞" : dbfsL.toFixed(1));
-            setText(dbR, dbfsR <= -90 ? "-∞" : dbfsR.toFixed(1));
-          }
-        }
-        if (meterTab === "live") {
-          setBar(liveBarL, pctL); setBar(liveBarR, pctR);
-          if (writeMeterText) {
-            setText(liveDbL, dbfsL <= -90 ? "-∞" : dbfsL.toFixed(1));
-            setText(liveDbR, dbfsR <= -90 ? "-∞" : dbfsR.toFixed(1));
-          }
-        }
-
-        if ((peakL >= 0.99 || peakR >= 0.99) && !audioEngine.clipped) {
+        // Peaks and player-bar meters in Rust (ui-core meters.rs): a loop over
+        // the samples here made V8 optimize and drop this function forever.
+        // The meters show on every tab except the blind test.
+        const peak = typeof drawPlayerMeters === "function"
+          ? drawPlayerMeters(audioEngine.analyserL, audioEngine.analyserR, meterTab !== "mushra", repaint) : 0;
+        if (peak > 3.2e-5) lastAudibleTs = ts;
+        if (peak >= 0.99 && !audioEngine.clipped) {
           audioEngine.clipped = true;
           clipLed.className = "lg-pill px-2.5 py-1 text-[10px] font-mono font-bold bg-rose-500/40 border-rose-300/60 text-rose-100 shrink-0 transition";
           if (liveClipLed) liveClipLed.className = "lg-pill px-2.5 py-1 text-[10px] font-mono font-bold bg-rose-500/40 border-rose-300/60 text-rose-100 shrink-0 transition cursor-pointer";
@@ -542,17 +488,20 @@
 
         // Live-input readout shares this timer chain (js/live-routing.js):
         // one wake-up per meter frame instead of a second parallel chain.
-        if (typeof window.__liveInputMeterTick === "function") window.__liveInputMeterTick(ts);
+        if (typeof window.__liveInputMeterTick === "function") window.__liveInputMeterTick(ts, repaint);
         if (isPlaying) detectAndRecoverWedge(ts);
 
-        // 2. Playback spectrum, drawn from its own animation frames (graph
-        // only: no extra wake-ups on the Live and MUSHRA tabs).
-        if (isPlaying && state.visibleCurves.liveFft && meterTab === "analyze") startSpectrumLoop();
+        // 2. Playback spectrum (graph only), drawn by ui-core spectrum.rs in
+        // the same page redraw as the meters. It fades out after playback.
+        const showSpectrum = audioEngine.fftTapConnected || (!isPlaying && spectrumShown);
+        spectrumShown = typeof drawPlaybackSpectrum === "function"
+          && drawPlaybackSpectrum(showSpectrum ? audioEngine.fftAnalyser : null, isPlaying, Math.min(200, ts - lastTickTs));
+        lastTickTs = ts;
 
         // Sleep: nothing is feeding the meters, so stop the timeout chain
         // entirely instead of waking forever. Wake points:
         // audioEl play (js/audio-controls.js) and live-input start (js/live-routing.js).
-        if (!isPlaying && !meterWasPlaying) {
+        if (!isPlaying && !meterWasPlaying && !spectrumShown) {
           audioEngine.meterRafId = null;
         } else {
           const silentLong = isPlaying && ts - lastAudibleTs > 2000;
@@ -564,56 +513,6 @@
       };
 
       audioEngine.meterRafId = setTimeout(tick, 0);
-    }
-
-    // +4.5 dB/oct around 1 kHz.
-    const SPECTRUM_TILT_DB = freqGrid.map((f) => 4.5 * Math.log2(f / 1000));
-    const SPECTRUM_SMOOTHING_MS = 35;
-    const SPECTRUM_FALL_DB_PER_S = 70;
-
-    // The playback spectrum (graph only): about 60 fps with time-based
-    // smoothing while audio plays, then a decay until it is gone.
-    function startSpectrumLoop() {
-      if (audioEngine.spectrumRafId) return;
-      let last = performance.now();
-      const frame = (ts) => {
-        audioEngine.spectrumRafId = null;
-        const analyser = audioEngine.fftAnalyser;
-        if (!analyser || !state.visibleCurves.liveFft || (window.__uiActiveTab || "analyze") !== "analyze") {
-          state.liveFftActive = false;
-          return;
-        }
-        const isPlaying = (typeof isLiveInputActive === "function" && isLiveInputActive())
-          || (!audioEl.paused && !audioEl.ended && audioEngine.trackLoaded);
-        if (!isPlaying && !state.liveFftActive) return;
-        audioEngine.spectrumRafId = requestAnimationFrame(frame);
-
-        // The 10 fps meter setting (power saver) applies here too.
-        const dt = ts - last;
-        if (dt < (window.__liveMeterFps === 10 ? 95 : 12)) return;
-        last = ts;
-
-        const grid = state.liveFftGrid;
-        if (isPlaying) {
-          // The analyser smooths once per read, so scale it to the frame time.
-          analyser.smoothingTimeConstant = Math.exp(-dt / SPECTRUM_SMOOTHING_MS);
-          const bins = audioEngine.fftBinsBuf;
-          analyser.getFloatFrequencyData(bins);
-          const binHz = audioEngine.ctx.sampleRate / analyser.fftSize;
-          if (!(typeof appGraphFftMap === "function" && appGraphFftMap(bins, freqGrid, binHz, grid))) return;
-          for (let i = 0; i < GRID_SIZE; i++) grid[i] += SPECTRUM_TILT_DB[i];
-          state.liveFftActive = true;
-        } else {
-          let peak = -120;
-          for (let i = 0; i < GRID_SIZE; i++) {
-            grid[i] = Math.max(-120, grid[i] - SPECTRUM_FALL_DB_PER_S * dt / 1000);
-            if (grid[i] > peak) peak = grid[i];
-          }
-          if (peak <= -120) state.liveFftActive = false;
-        }
-        renderCanvas();
-      };
-      audioEngine.spectrumRafId = requestAnimationFrame(frame);
     }
 
     function wakeAudioMeterLoop() {

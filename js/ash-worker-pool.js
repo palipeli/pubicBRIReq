@@ -1128,32 +1128,6 @@ function appGraphYToDb(y, yMin, yMax, height) {
   const ex = appCoreEx();
   return (ex && typeof ex.graph_y_to_db === "function") ? ex.graph_y_to_db(y, yMin, yMax, height) : null;
 }
-function appGraphFftMap(bins, freqs, binHz, out) {
-  const ex = appCoreEx();
-  if (!ex || typeof ex.graph_fft_map !== "function" || !bins?.length || !freqs?.length || !out?.length) return null;
-  const inPtr = ex.alloc_bytes(Math.max(8, bins.byteLength));
-  const outPtr = ex.alloc_bytes(Math.max(8, out.length * 8));
-  try {
-    new Float32Array(ex.memory.buffer, inPtr, bins.length).set(bins);
-    if (!ex.graph_fft_map(inPtr, bins.length, ashFreqPtrForAppCore(ex, freqs), freqs.length, binHz, outPtr)) return null;
-    out.set(new Float64Array(ex.memory.buffer, outPtr, out.length));
-    return true;
-  } catch (_) { return null; } finally {
-    try { ex.free_bytes(inPtr, Math.max(8, bins.byteLength)); } catch (_) {}
-    try { ex.free_bytes(outPtr, Math.max(8, out.length * 8)); } catch (_) {}
-  }
-}
-// ashFreqPtr caches in ash-core scratch state; app-core instance needs
-// its own staging (same helper shape, separate cache slot via ex check).
-function ashFreqPtrForAppCore(ex, freqs) {
-  const s = ashMainCoreState.appFreqCache;
-  if (s && s.ex === ex && s.key === freqs && s.len === freqs.length) return s.ptr;
-  if (s) { try { ex.free_bytes(s.ptr, s.cap); } catch (_) {} }
-  const ptr = ex.alloc_bytes(freqs.length * 8);
-  new Float64Array(ex.memory.buffer, ptr, freqs.length).set(freqs);
-  ashMainCoreState.appFreqCache = { ex, key: freqs, len: freqs.length, ptr, cap: freqs.length * 8 };
-  return ptr;
-}
 function appGraphNearest(mx, my, points) {
   const ex = appCoreEx();
   if (!ex || typeof ex.graph_nearest_handle !== "function" || !points?.length) return null;

@@ -248,48 +248,6 @@ pub extern "C" fn graph_nearest_handle(mx: f64, my: f64, pts_ptr: usize, n_in: i
     nearest_handle(mx, my, &points)
 }
 
-/// Live-FFT grid mapping (js/audio-engine.js meter loop): linear
-/// interpolation of analyser bins onto the log freq grid.
-/// bins: f32[n_bins], freqs: f64[n], out: f64[n].
-pub fn fft_map(bins: &[f32], freqs: &[f64], bin_hz: f64, out: &mut [f64]) {
-    let n_bins = bins.len();
-    if n_bins == 0 {
-        out.fill(-120.0);
-        return;
-    }
-    for i in 0..out.len().min(freqs.len()) {
-        let exact = freqs[i] / bin_hz;
-        let b0 = (exact.floor() as i64).clamp(0, n_bins as i64 - 1) as usize;
-        let b1 = (b0 + 1).min(n_bins - 1);
-        let frac = exact - b0 as f64;
-        let val = bins[b0] as f64 * (1.0 - frac) + bins[b1] as f64 * frac;
-        out[i] = if val.is_finite() { val } else { -120.0 };
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn graph_fft_map(
-    bins_ptr: usize,
-    n_bins_in: i32,
-    freq_ptr: usize,
-    n_in: i32,
-    bin_hz: f64,
-    out_ptr: usize,
-) -> i32 {
-    let n_bins = super::n32(n_bins_in);
-    let n = super::n32(n_in);
-    if bins_ptr == 0 || freq_ptr == 0 || out_ptr == 0 || n_bins == 0 || n == 0 {
-        return 0;
-    }
-    let bins: &[f32] = unsafe { core::slice::from_raw_parts(bins_ptr as *const f32, n_bins) };
-    let freqs: &[f64] = unsafe { super::sl_f64_c(freq_ptr, n) };
-    let bins_owned: Vec<f32> = bins.to_vec();
-    let freqs_owned: Vec<f64> = freqs.to_vec();
-    let out = super::sl_f64(out_ptr, n);
-    fft_map(&bins_owned, &freqs_owned, bin_hz, out);
-    1
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -330,30 +288,5 @@ mod tests {
         assert_eq!(nearest_handle(100.0, 100.0, &[[105.0, 100.0], [200.0, 200.0]]), 0);
         assert_eq!(nearest_handle(100.0, 100.0, &[[113.0, 100.0]]), -1); // strict < 13
         assert_eq!(reset_view(), [-30.0, 30.0, 20.0, 20000.0]);
-    }
-
-    #[test]
-    fn fft_map_matches_js_formula() {
-        // binHz = 48000/8192; bins ramp 0..4095 scaled.
-        let bins: Vec<f32> = (0..4096).map(|i| i as f32 * 0.01 - 20.0).collect();
-        let bin_hz = 48000.0 / 8192.0;
-        let freqs: Vec<f64> = (0..1024).map(|i| freq_at(i, 1024)).collect();
-        let mut out = vec![0.0; 1024];
-        fft_map(&bins, &freqs, bin_hz, &mut out);
-        for i in 0..1024 {
-            let exact = freqs[i] / bin_hz;
-            let b0 = (exact.floor() as i64).clamp(0, 4095) as usize;
-            let b1 = (b0 + 1).min(4095);
-            let frac = exact - b0 as f64;
-            let want = bins[b0] as f64 * (1.0 - frac) + bins[b1] as f64 * frac;
-            let want = if want.is_finite() { want } else { -120.0 };
-            assert!((out[i] - want).abs() < 1e-12, "i={i} {} vs {want}", out[i]);
-        }
-        // Non-finite bins -> -120.
-        let mut bad = vec![f32::NAN; 16];
-        bad[3] = f32::INFINITY;
-        let mut o2 = vec![0.0; 4];
-        fft_map(&bad, &[20.0, 100.0, 1000.0, 20000.0], 100.0, &mut o2);
-        assert!(o2.iter().all(|v| *v == -120.0), "{o2:?}");
     }
 }

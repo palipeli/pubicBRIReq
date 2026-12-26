@@ -22,7 +22,7 @@ use web_sys::{
     Response, ResponseInit, ResponseType, ServiceWorkerGlobalScope, Url,
 };
 
-const APP_ASSET_V: &str = "20261226-21";
+const APP_ASSET_V: &str = "20261226-26";
 // "ash-core-v2" is owned by the ASH worker pool (fetch-controlled WASM
 // cache) and must survive service-worker updates.
 const KEEP_ASH_CACHE: &str = "ash-core-v2";

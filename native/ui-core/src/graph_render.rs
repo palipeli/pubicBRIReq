@@ -1,10 +1,12 @@
 //! Graph rasterizer ported 1:1 from `js/graph-rendering.js` (R7):
-//! static bg layer cache, curves-layer cache, live-FFT fill, target
+//! background, target
 //! bounds band, polylines, focus-band preview, handles/badge, hover
 //! crosshair, border, watermark. Registered as `window.renderCanvas`
 //! (overwrites the former JS global). Screen-space point math uses the
 //! app-core graph geometry formulas (pad/plot clamps identical).
-//! The size ResizeObserver + hidden-tab cache drop live here too.
+//! The size ResizeObserver lives here too. Nothing is cached: the graph is
+//! only redrawn when it changes (the playback spectrum has its own canvas,
+//! `spectrum.rs`), and each cached layer is a full Retina canvas of memory.
 
 use std::cell::RefCell;
 
@@ -15,10 +17,10 @@ use web_sys::{
 
 use crate::{dom, peq};
 
-const PAD_TOP: f64 = 28.0;
-const PAD_RIGHT: f64 = 20.0;
-const PAD_BOTTOM: f64 = 36.0;
-const PAD_LEFT: f64 = 54.0;
+pub const PAD_TOP: f64 = 28.0;
+pub const PAD_RIGHT: f64 = 20.0;
+pub const PAD_BOTTOM: f64 = 36.0;
+pub const PAD_LEFT: f64 = 54.0;
 
 #[derive(Clone)]
 struct Palette {
@@ -156,15 +158,34 @@ fn palette(is_light: bool) -> Palette {
 }
 
 thread_local! {
-    static BG_CACHE: RefCell<Option<(String, Element)>> = const { RefCell::new(None) };
-    static CURVES_CACHE: RefCell<Option<(String, JsValue, Element)>> = const { RefCell::new(None) };
     static SIZE_CACHE: RefCell<Option<(JsValue, f64, f64)>> = const { RefCell::new(None) };
     static OBSERVER: RefCell<Option<(JsValue, JsValue)>> = const { RefCell::new(None) };
     static OBSERVER_RAF: RefCell<bool> = const { RefCell::new(false) };
-    static HIDDEN_ARMED: RefCell<bool> = const { RefCell::new(false) };
     static WM_TEXT_W: RefCell<Option<(f64, f64)>> = const { RefCell::new(None) };
     static WM_Y: RefCell<Option<(f64, bool, f64)>> = const { RefCell::new(None) };
     static LOG_GRID: RefCell<Option<(JsValue, Vec<f64>)>> = const { RefCell::new(None) };
+}
+
+/// The graph's size in CSS pixels, once drawn.
+pub fn size() -> (f64, f64) {
+    SIZE_CACHE.with(|c| c.borrow().as_ref().map_or((0.0, 0.0), |(_, w, h)| (*w, *h)))
+}
+
+pub fn freq_range(window: &Window) -> (f64, f64) {
+    (state_num(window, "fMin", 20.0), state_num(window, "fMax", 20000.0))
+}
+
+pub fn is_light(window: &Window) -> bool {
+    window
+        .document()
+        .and_then(|d| d.document_element())
+        .is_some_and(|r| dom::attr(&r, "data-theme") == "light")
+}
+
+/// Fill (top, middle, bottom) and contour of the playback spectrum.
+pub fn spectrum_colours(is_light: bool) -> ([&'static str; 3], &'static str) {
+    let p = palette(is_light);
+    (p.live, p.live_stroke)
 }
 
 fn bridge(window: &Window) -> JsValue {
@@ -229,8 +250,6 @@ fn get_log_grid(window: &Window) -> Vec<f64> {
 }
 
 struct Geom {
-    width: f64,
-    height: f64,
     plot_w: f64,
     plot_h: f64,
     f_min: f64,
@@ -332,38 +351,6 @@ fn measure_size(wrapper: &Element) -> (f64, f64) {
     )
 }
 
-fn arm_hidden_drop(window: &Window) {
-    let armed = HIDDEN_ARMED.with(|a| {
-        let mut a = a.borrow_mut();
-        if *a {
-            true
-        } else {
-            *a = true;
-            false
-        }
-    });
-    if armed {
-        return;
-    }
-    let w = window.clone();
-    dom::on_simple(
-        &dom::document_js(&window.document().unwrap()),
-        "visibilitychange",
-        move || {
-            let hidden = w
-                .document()
-                .map(|d| d.hidden())
-                .unwrap_or(false);
-            if hidden {
-                BG_CACHE.with(|c| *c.borrow_mut() = None);
-                CURVES_CACHE.with(|c| *c.borrow_mut() = None);
-            } else {
-                render(&w);
-            }
-        },
-    );
-}
-
 fn observe_size(window: &Window, wrapper: &Element) {
     let wrapper_js = dom::js_value_of(wrapper);
     let already = OBSERVER.with(|o| {
@@ -447,7 +434,6 @@ fn observe_size(window: &Window, wrapper: &Element) {
     };
     let _ = dom::call_method(&observer, "observe", &[wrapper_js.clone()]);
     OBSERVER.with(|o| *o.borrow_mut() = Some((observer, wrapper_js)));
-    arm_hidden_drop(window);
     cb.forget();
 }
 
@@ -496,11 +482,7 @@ pub fn render(window: &Window) {
     }
     let Some(ctx) = get_ctx(&canvas) else { return };
 
-    let is_light = doc
-        .document_element()
-        .and_then(|r| r.get_attribute("data-theme"))
-        .map(|v| v == "light")
-        .unwrap_or(false);
+    let is_light = is_light(window);
     let p = palette(is_light);
     ctx.save();
     ctx.scale(dpr, dpr);
@@ -510,8 +492,6 @@ pub fn render(window: &Window) {
     let y_min = state_num(window, "yMin", -30.0);
     let y_max = state_num(window, "yMax", 30.0);
     let geom = Geom {
-        width,
-        height,
         plot_w: (width - PAD_LEFT - PAD_RIGHT).max(50.0),
         plot_h: (height - PAD_TOP - PAD_BOTTOM).max(50.0),
         f_min,
@@ -523,57 +503,24 @@ pub fn render(window: &Window) {
         logs: get_log_grid(window),
     };
     let n_grid = geom.logs.len();
-    let grid_js = call_bridge(window, "getFreqGrid", &[]).unwrap_or(JsValue::NULL);
-    let freqs = to_vec_f64(&grid_js);
-
-    let bg_key = format!(
-        "{}|{}|{}|{}|{}|{}|{}|{}",
-        width as i64,
-        height as i64,
-        js_num_str(dpr),
-        if is_light { 1 } else { 0 },
-        js_num_str(f_min),
-        js_num_str(f_max),
-        js_num_str(y_min),
-        js_num_str(y_max)
-    );
-    let no_bg_cache = js_truthy(&dom::reflect_get(&dom::window_js(window), "__noGraphCache"));
-    let use_bg = !no_bg_cache
-        && BG_CACHE.with(|c| {
-            c.borrow()
-                .as_ref()
-                .map(|(k, _)| k == &bg_key)
-                .unwrap_or(false)
-        });
-    if use_bg {
-        let cached = BG_CACHE.with(|c| c.borrow().as_ref().map(|(_, el)| el.clone()));
-        if let Some(bg) = cached {
-            if let Ok(bg_canvas) = bg.dyn_into::<HtmlCanvasElement>() {
-                ctx.draw_image_with_html_canvas_element_and_dw_and_dh(
-                    &bg_canvas, 0.0, 0.0, width, height,
-                );
-            }
+    match ctx.create_radial_gradient(
+        width * 0.22,
+        height * 0.14,
+        10.0,
+        width * 0.5,
+        height * 0.5,
+        width * 0.85,
+    ) {
+        Ok(grad) => {
+            let _ = grad.add_color_stop(0.0, p.bg[0]);
+            let _ = grad.add_color_stop(0.55, p.bg[1]);
+            let _ = grad.add_color_stop(1.0, p.bg[2]);
+            let gv: JsValue = grad.into();
+            ctx.set_fill_style(&gv);
         }
-    } else {
-        match ctx.create_radial_gradient(
-            width * 0.22,
-            height * 0.14,
-            10.0,
-            width * 0.5,
-            height * 0.5,
-            width * 0.85,
-        ) {
-            Ok(grad) => {
-                let _ = grad.add_color_stop(0.0, p.bg[0]);
-                let _ = grad.add_color_stop(0.55, p.bg[1]);
-                let _ = grad.add_color_stop(1.0, p.bg[2]);
-                let gv: JsValue = grad.into();
-                ctx.set_fill_style(&gv);
-            }
-            Err(_) => fill_style(&ctx, p.bg[1]),
-        }
-        ctx.fill_rect(0.0, 0.0, width, height);
+        Err(_) => fill_style(&ctx, p.bg[1]),
     }
+    ctx.fill_rect(0.0, 0.0, width, height);
 
     let zones: [(&str, f64, f64, &str, &str); 4] = [
         ("BASS", 20.0, 200.0, p.zone_bg[0], p.zone_fg[0]),
@@ -581,24 +528,21 @@ pub fn render(window: &Window) {
         ("EAR GAIN", 2000.0, 4000.0, p.zone_bg[2], p.zone_fg[2]),
         ("TREBLE", 4000.0, 20000.0, p.zone_bg[3], p.zone_fg[3]),
     ];
-    if !use_bg {
-        ctx_set(&ctx, "letterSpacing", &JsValue::from_str("0px"));
-        WM_TEXT_W.with(|c| *c.borrow_mut() = None);
-        ctx.set_font("600 9px -apple-system, BlinkMacSystemFont, system-ui, sans-serif");
-        ctx_set(&ctx, "textAlign", &JsValue::from_str("center"));
-        ctx_set(&ctx, "textBaseline", &JsValue::from_str("middle"));
-        for (label, f0, f1, bg, fg) in zones {
-            let zf0 = f_min.max(f0);
-            let zf1 = f_max.min(f1);
-            if zf1 > zf0 {
-                let zx0 = geom.x_of_f(zf0);
-                let zx1 = geom.x_of_f(zf1);
-                fill_style(&ctx, bg);
-                ctx.fill_rect(zx0, 6.0, zx1 - zx0, 16.0);
-                if zx1 - zx0 > 38.0 {
-                    fill_style(&ctx, fg);
-                    ctx.fill_text(label, 0.5 * (zx0 + zx1), 14.0);
-                }
+    ctx_set(&ctx, "letterSpacing", &JsValue::from_str("0px"));
+    ctx.set_font("600 9px -apple-system, BlinkMacSystemFont, system-ui, sans-serif");
+    ctx_set(&ctx, "textAlign", &JsValue::from_str("center"));
+    ctx_set(&ctx, "textBaseline", &JsValue::from_str("middle"));
+    for (label, f0, f1, bg, fg) in zones {
+        let zf0 = f_min.max(f0);
+        let zf1 = f_max.min(f1);
+        if zf1 > zf0 {
+            let zx0 = geom.x_of_f(zf0);
+            let zx1 = geom.x_of_f(zf1);
+            fill_style(&ctx, bg);
+            ctx.fill_rect(zx0, 6.0, zx1 - zx0, 16.0);
+            if zx1 - zx0 > 38.0 {
+                fill_style(&ctx, fg);
+                ctx.fill_text(label, 0.5 * (zx0 + zx1), 14.0);
             }
         }
     }
@@ -614,19 +558,17 @@ pub fn render(window: &Window) {
         10000.0, 20000.0,
     ];
     let major_freqs: [f64; 10] = [20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0, 20000.0];
-    if !use_bg {
-        for gf in grid_freqs {
-            if gf < f_min || gf > f_max {
-                continue;
-            }
-            let x = geom.x_of_f(gf);
-            stroke_style(&ctx, if major_freqs.contains(&gf) { p.grid_major } else { p.grid_minor });
-            ctx.set_line_width(1.0);
-            ctx.begin_path();
-            ctx.move_to(x, PAD_TOP);
-            ctx.line_to(x, PAD_TOP + geom.plot_h);
-            ctx.stroke();
+    for gf in grid_freqs {
+        if gf < f_min || gf > f_max {
+            continue;
         }
+        let x = geom.x_of_f(gf);
+        stroke_style(&ctx, if major_freqs.contains(&gf) { p.grid_major } else { p.grid_minor });
+        ctx.set_line_width(1.0);
+        ctx.begin_path();
+        ctx.move_to(x, PAD_TOP);
+        ctx.line_to(x, PAD_TOP + geom.plot_h);
+        ctx.stroke();
     }
 
     let y_span = y_max - y_min;
@@ -640,71 +582,49 @@ pub fn render(window: &Window) {
         6.0
     };
     let first_db = (y_min / db_step).ceil() * db_step;
-    if !use_bg {
-        let mut db = first_db;
-        while db <= y_max {
-            let y = geom.y_of_db(db);
-            let is_zero = db.abs() < 1e-6;
-            stroke_style(&ctx, if is_zero { p.zero_line } else { p.grid_minor });
-            ctx.set_line_width(if is_zero { 1.25 } else { 1.0 });
-            ctx.begin_path();
-            ctx.move_to(PAD_LEFT, y);
-            ctx.line_to(PAD_LEFT + geom.plot_w, y);
-            ctx.stroke();
-            db += db_step;
-        }
+    let mut db = first_db;
+    while db <= y_max {
+        let y = geom.y_of_db(db);
+        let is_zero = db.abs() < 1e-6;
+        stroke_style(&ctx, if is_zero { p.zero_line } else { p.grid_minor });
+        ctx.set_line_width(if is_zero { 1.25 } else { 1.0 });
+        ctx.begin_path();
+        ctx.move_to(PAD_LEFT, y);
+        ctx.line_to(PAD_LEFT + geom.plot_w, y);
+        ctx.stroke();
+        db += db_step;
     }
 
     ctx.restore();
-    if !use_bg {
-        ctx_set(&ctx, "letterSpacing", &JsValue::from_str("0px"));
-        WM_TEXT_W.with(|c| *c.borrow_mut() = None);
-        fill_style(&ctx, p.axis_text);
-        ctx.set_font("11px -apple-system, BlinkMacSystemFont, system-ui, sans-serif");
-        ctx_set(&ctx, "textAlign", &JsValue::from_str("right"));
-        ctx_set(&ctx, "textBaseline", &JsValue::from_str("middle"));
-        let mut db = first_db;
-        while db <= y_max {
-            let y = geom.y_of_db(db);
-            let label = if db > 0.0 {
-                format!("+{}", js_num_str(db))
-            } else {
-                js_num_str(db)
-            };
-            ctx.fill_text(&label, PAD_LEFT - 8.0, y);
-            db += db_step;
-        }
-        ctx_set(&ctx, "textAlign", &JsValue::from_str("center"));
-        ctx_set(&ctx, "textBaseline", &JsValue::from_str("top"));
-        for gf in major_freqs {
-            if gf < f_min || gf > f_max {
-                continue;
-            }
-            let x = geom.x_of_f(gf);
-            let label = if gf >= 1000.0 {
-                format!("{}k", js_num_str(gf / 1000.0))
-            } else {
-                js_num_str(gf)
-            };
-            ctx.fill_text(&label, x, PAD_TOP + geom.plot_h + 8.0);
-        }
+    ctx_set(&ctx, "letterSpacing", &JsValue::from_str("0px"));
+    fill_style(&ctx, p.axis_text);
+    ctx.set_font("11px -apple-system, BlinkMacSystemFont, system-ui, sans-serif");
+    ctx_set(&ctx, "textAlign", &JsValue::from_str("right"));
+    ctx_set(&ctx, "textBaseline", &JsValue::from_str("middle"));
+    let mut db = first_db;
+    while db <= y_max {
+        let y = geom.y_of_db(db);
+        let label = if db > 0.0 {
+            format!("+{}", js_num_str(db))
+        } else {
+            js_num_str(db)
+        };
+        ctx.fill_text(&label, PAD_LEFT - 8.0, y);
+        db += db_step;
     }
-
-    if !use_bg && !no_bg_cache {
-        let snapshot = doc
-            .create_element("canvas")
-            .ok()
-            .and_then(|e| e.dyn_into::<HtmlCanvasElement>().ok());
-        if let Some(bg_canvas) = snapshot {
-            bg_canvas.set_width(canvas.width());
-            bg_canvas.set_height(canvas.height());
-            if let Some(bctx) = get_ctx(&bg_canvas) {
-                bctx.draw_image_with_html_canvas_element(&canvas, 0.0, 0.0);
-                BG_CACHE.with(|c| {
-                    *c.borrow_mut() = Some((bg_key.clone(), bg_canvas.clone().into()));
-                });
-            }
+    ctx_set(&ctx, "textAlign", &JsValue::from_str("center"));
+    ctx_set(&ctx, "textBaseline", &JsValue::from_str("top"));
+    for gf in major_freqs {
+        if gf < f_min || gf > f_max {
+            continue;
         }
+        let x = geom.x_of_f(gf);
+        let label = if gf >= 1000.0 {
+            format!("{}k", js_num_str(gf / 1000.0))
+        } else {
+            js_num_str(gf)
+        };
+        ctx.fill_text(&label, x, PAD_TOP + geom.plot_h + 8.0);
     }
 
     ctx.save();
@@ -721,72 +641,6 @@ pub fn render(window: &Window) {
             js_truthy(&obj_get(&vc, k))
         }
     };
-
-    // 0. Live FFT fill + contour.
-    let live_fft_on = vc_get("liveFft");
-    let live_active = js_truthy(&state_val(window, "liveFftActive"));
-    if live_fft_on && live_active {
-        let fft_grid = to_vec_f64(&state_val(window, "liveFftGrid"));
-        let y_of_fft = |dbfs: f64| -> f64 {
-            let norm = ((dbfs + 120.0) / 126.0).clamp(0.0, 1.0);
-            PAD_TOP + geom.plot_h - norm * geom.plot_h
-        };
-        ctx.save();
-        ctx.begin_path();
-        let base_bottom = PAD_TOP + geom.plot_h;
-        let mut started = false;
-        let mut first_x = PAD_LEFT;
-        let mut last_x = PAD_LEFT + geom.plot_w;
-        for i in 0..n_grid {
-            let f = freqs.get(i).copied().unwrap_or(f64::NAN);
-            if f < f_min * 0.95 || f > f_max * 1.05 {
-                continue;
-            }
-            let x = geom.x_of_i(i);
-            let y = y_of_fft(fft_grid.get(i).copied().unwrap_or(-120.0));
-            if !started {
-                first_x = x;
-                ctx.move_to(x, base_bottom);
-                ctx.line_to(x, y);
-                started = true;
-            } else {
-                ctx.line_to(x, y);
-            }
-            last_x = x;
-        }
-        let _ = first_x;
-        if started {
-            ctx.line_to(last_x, base_bottom);
-            ctx.close_path();
-            let grad = ctx.create_linear_gradient(0.0, PAD_TOP, 0.0, base_bottom);
-            let _ = grad.add_color_stop(0.0, p.live[0]);
-            let _ = grad.add_color_stop(0.55, p.live[1]);
-            let _ = grad.add_color_stop(1.0, p.live[2]);
-            let gv: JsValue = grad.into();
-            ctx.set_fill_style(&gv);
-            ctx.fill();
-            ctx.begin_path();
-            let mut stroke_started = false;
-            for i in 0..n_grid {
-                let f = freqs.get(i).copied().unwrap_or(f64::NAN);
-                if f < f_min * 0.95 || f > f_max * 1.05 {
-                    continue;
-                }
-                let x = geom.x_of_i(i);
-                let y = y_of_fft(fft_grid.get(i).copied().unwrap_or(-120.0));
-                if !stroke_started {
-                    ctx.move_to(x, y);
-                    stroke_started = true;
-                } else {
-                    ctx.line_to(x, y);
-                }
-            }
-            stroke_style(&ctx, p.live_stroke);
-            ctx.set_line_width(1.1);
-            ctx.stroke();
-        }
-        ctx.restore();
-    }
 
     // Curves data (converted once per frame).
     let target_curve = to_vec_f64(&obj_get(&comp, "targetCurve"));
@@ -894,73 +748,7 @@ pub fn render(window: &Window) {
         }
     };
 
-    let curves_key = format!(
-        "{}|{}",
-        bg_key,
-        [
-            vc_get("speakerTarget"),
-            vc_get("targetBounds"),
-            vc_get("brirPaths"),
-            vc_get("surroundDf"),
-            vc_get("baseIem"),
-            pre_eq_shown,
-            net_eq_shown,
-            vc_get("leftFinal"),
-            vc_get("rightFinal"),
-            iem_loaded,
-        ]
-        .iter()
-        .map(|b| if *b { "true" } else { "false" })
-        .collect::<Vec<_>>()
-        .join("|")
-    );
-    if !live_active {
-        CURVES_CACHE.with(|c| *c.borrow_mut() = None);
-    }
-    let use_curves_cache = !no_bg_cache && live_fft_on && live_active;
-    let cache_hit = use_curves_cache
-        && CURVES_CACHE.with(|c| {
-            c.borrow()
-                .as_ref()
-                .map(|(k, comp_ref, _)| k == &curves_key && comp_ref == &comp)
-                .unwrap_or(false)
-        });
-    if cache_hit {
-        let cached = CURVES_CACHE.with(|c| c.borrow().as_ref().map(|(_, _, el)| el.clone()));
-        if let Some(el) = cached {
-            if let Ok(cc) = el.dyn_into::<HtmlCanvasElement>() {
-                ctx.draw_image_with_html_canvas_element_and_dw_and_dh(&cc, 0.0, 0.0, width, height);
-            }
-        }
-    } else if !use_curves_cache {
-        draw_curves(&ctx);
-    } else {
-        let made = doc
-            .create_element("canvas")
-            .ok()
-            .and_then(|e| e.dyn_into::<HtmlCanvasElement>().ok())
-            .and_then(|cc| {
-                cc.set_width(canvas.width());
-                cc.set_height(canvas.height());
-                let cctx = get_ctx(&cc)?;
-                cctx.save();
-                cctx.scale(dpr, dpr);
-                cctx.begin_path();
-                cctx.rect(PAD_LEFT, PAD_TOP, geom.plot_w, geom.plot_h);
-                cctx.clip();
-                draw_curves(&cctx);
-                cctx.restore();
-                if !no_bg_cache {
-                    CURVES_CACHE.with(|c| {
-                        *c.borrow_mut() = Some((curves_key.clone(), comp.clone(), cc.clone().into()));
-                    });
-                }
-                Some(cc)
-            });
-        if let Some(cc) = made {
-            ctx.draw_image_with_html_canvas_element_and_dw_and_dh(&cc, 0.0, 0.0, width, height);
-        }
-    }
+    draw_curves(&ctx);
 
     // 8. Focus band preview + handles.
     let drag_state = call_bridge(window, "getEqDragState", &[]).unwrap_or(JsValue::NULL);

@@ -394,6 +394,40 @@ def main():
                   coord_res["flight"]["resumeDuring"] == 0 and coord_res["flight"]["running"] is True,
                   str(coord_res["flight"]))
 
+            # --- Output lost while the default output is the live input itself ---
+            wait_for(page, "!liveRoutingState.recoveryPromise && !liveRoutingState.busy", 10)
+            loop_res = page.evaluate("""async () => {
+              const ctx = audioEngine.ctx, md = navigator.mediaDevices, origEnum = md.enumerateDevices;
+              const label = liveRoutingState.inputLabel;
+              let sink = 'dac-123', present = false, fallback = 'BlackHole 2ch (Virtual)';
+              const out = (deviceId, label) => ({ deviceId, kind: 'audiooutput', label, groupId: '' });
+              md.enumerateDevices = async () => [out('default', 'Default - ' + fallback), ...(present ? [out('dac-123', 'USB DAC')] : [])];
+              Object.defineProperty(ctx, 'sinkId', { get: () => sink, configurable: true });
+              Object.defineProperty(ctx, 'setSinkId', { value: async (id) => { sink = id; }, configurable: true });
+              saveLivePrefs({ outputDevice: { deviceId: 'dac-123', label: 'USB DAC', groupId: '' } });
+              liveRoutingState.inputLabel = 'BlackHole 2ch (Virtual)';
+              const step = async () => {
+                await requestAudioRecovery('test');
+                return [sink, liveRoutingState.heldSource === liveRoutingState.sourceNode, document.getElementById('liveRoutingStatusText').textContent];
+              };
+              const lost = await step();
+              present = true;
+              const back = await step();
+              present = false; fallback = 'MacBook Pro Speakers (Built-in)';
+              const speakers = await step();
+              md.enumerateDevices = origEnum;
+              delete ctx.sinkId; delete ctx.setSinkId;
+              saveLivePrefs({ outputDevice: null });
+              liveRoutingState.inputLabel = label;
+              setLiveRoutingStatus(liveStatusText(), true);
+              return { lost, back, speakers };
+            }""")
+            check("lost output: no feedback into a virtual input",
+                  loop_res["lost"] == ["", True, "Waiting for USB DAC…"], str(loop_res["lost"]))
+            check("returned output: live input resumes",
+                  loop_res["back"][:2] == ["dac-123", False] and loop_res["back"][2].startswith("Live:"), str(loop_res["back"]))
+            check("lost output: other fallbacks keep playing", loop_res["speakers"][:2] == ["", False], str(loop_res["speakers"]))
+
             # --- Single-context contract: Stop -> Start reuses the one context ---
             # (ctx recreation was removed in the revert: the <audio> element is
             # permanently bound to the first context via createMediaElementSource.)

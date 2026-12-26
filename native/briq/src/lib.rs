@@ -26,6 +26,7 @@
 //! IR samples are uploaded separately into `ir_ptr` (channel-major f32)
 //! BEFORE `load_program` is called.
 
+mod cascade;
 mod compiler;
 mod convolver;
 
@@ -805,6 +806,8 @@ struct IrOp {
     dry_len: usize,
     dry_pos: usize,
     latency: usize,
+    wet_in: [Vec<f32>; 2],
+    wet_out: [Vec<f32>; 2],
 }
 
 enum Op {
@@ -828,9 +831,18 @@ struct Scratch {
     audio: [f32; MAX_CHANNELS * MAX_FRAMES],
 }
 
+/// Working memory of `process`, kept between calls: zeroing it on the stack
+/// every call cost more than the short ops themselves.
+struct Work {
+    buf: [f32; MAX_CHANNELS * MAX_FRAMES],
+    scratch: Scratch,
+    cascade: cascade::Cascade,
+}
+
 struct Engine {
     sample_rate: f64,
     ops: Vec<Op>,
+    work: Box<Work>,
     /// Consecutive all-zero input frames seen by `process` (saturating).
     /// Drives the engine silence bypass: once the run covers every op's
     /// tail span and all recursive states have decayed, skipping the ops
@@ -1041,53 +1053,108 @@ pub unsafe extern "C" fn process(in_ptr: *const f32, out_ptr: *mut f32, frames: 
     if frames == 0 {
         return;
     }
-    let mut buf = [0.0f32; MAX_CHANNELS * MAX_FRAMES];
     let src = core::slice::from_raw_parts(in_ptr, MAX_CHANNELS * MAX_FRAMES);
-    // Copy only the live frames per channel (ops never read past `frames`
-    // in a channel stride); full-stride copies would tax 128-frame quanta.
+    let dst = core::slice::from_raw_parts_mut(out_ptr, MAX_CHANNELS * MAX_FRAMES);
+    // Only the live frames of each channel are copied (ops never read past
+    // `frames` in a channel stride).
+    let live = |c: usize| c * MAX_FRAMES..c * MAX_FRAMES + frames;
+    let Some(Engine { sample_rate, ops, work, silent_run, tail_frames }) = engine() else {
+        for c in 0..MAX_CHANNELS {
+            dst[live(c)].copy_from_slice(&src[live(c)]);
+        }
+        return;
+    };
+    let Work { buf, scratch, cascade } = &mut **work;
     for c in 0..MAX_CHANNELS {
-        buf[c * MAX_FRAMES..c * MAX_FRAMES + frames]
-            .copy_from_slice(&src[c * MAX_FRAMES..c * MAX_FRAMES + frames]);
+        buf[live(c)].copy_from_slice(&src[live(c)]);
     }
-    if let Some(engine) = engine() {
-        // Engine silence bypass: with an all-zero input block, a silent run
-        // covering every op's tail span, all recursive states decayed below
-        // SILENCE_STATE_EPS and no ramp pending, every op would map the
-        // zero block to itself — skip the loop (state flushed to exact
-        // zero first, so frozen state stays identical to processed zeros).
-        // Any nonzero sample, pending ramp or undecayed state returns to
-        // the normal path immediately. `buf` already holds the zero input,
-        // so the output copy below emits zeros unchanged.
-        let input_silent = (0..MAX_CHANNELS).all(|c| {
-            block_all_zero(&buf[c * MAX_FRAMES..c * MAX_FRAMES + frames])
-        });
-        let bypass = if input_silent {
-            // Gate on the run completed by *previous* blocks: the tail
-            // frames must have been processed through the ops (flushing
-            // delay lines/convolver rings) before any block is skipped.
-            let ready = engine.silent_run >= engine.tail_frames
-                && engine.ops.iter().all(|op| op.ramps_idle() && op.states_silent());
-            engine.silent_run = engine.silent_run.saturating_add(frames as u64);
-            ready
-        } else {
-            engine.silent_run = 0;
-            false
-        };
-        if bypass {
-            for op in &mut engine.ops {
-                op.flush_silent_states();
-            }
-        } else {
-            let mut scratch = Scratch { audio: [0.0; MAX_CHANNELS * MAX_FRAMES] };
-            for op in &mut engine.ops {
-                op.process(&mut buf, MAX_CHANNELS, frames, &mut scratch, engine.sample_rate);
+    // Engine silence bypass: with an all-zero input block, a silent run
+    // covering every op's tail span, all recursive states decayed below
+    // SILENCE_STATE_EPS and no ramp pending, every op would map the
+    // zero block to itself — skip the loop (state flushed to exact
+    // zero first, so frozen state stays identical to processed zeros).
+    // Any nonzero sample, pending ramp or undecayed state returns to
+    // the normal path immediately. `buf` already holds the zero input,
+    // so the output copy below emits zeros unchanged.
+    let input_silent = (0..MAX_CHANNELS).all(|c| block_all_zero(&buf[live(c)]));
+    let bypass = if input_silent {
+        // Gate on the run completed by *previous* blocks: the tail
+        // frames must have been processed through the ops (flushing
+        // delay lines/convolver rings) before any block is skipped.
+        let ready = *silent_run >= *tail_frames
+            && ops.iter().all(|op| op.ramps_idle() && op.states_silent());
+        *silent_run = silent_run.saturating_add(frames as u64);
+        ready
+    } else {
+        *silent_run = 0;
+        false
+    };
+    if bypass {
+        for op in ops.iter_mut() {
+            op.flush_silent_states();
+        }
+    } else {
+        let mut i = 0;
+        while i < ops.len() {
+            let run = peq_run(&ops[i..]);
+            if run > 0 {
+                process_peqs(&mut ops[i..i + run], buf, frames, cascade);
+                i += run;
+            } else {
+                ops[i].process(buf, MAX_CHANNELS, frames, scratch, *sample_rate);
+                i += 1;
             }
         }
     }
-    let dst = core::slice::from_raw_parts_mut(out_ptr, MAX_CHANNELS * MAX_FRAMES);
     for c in 0..MAX_CHANNELS {
-        dst[c * MAX_FRAMES..c * MAX_FRAMES + frames]
-            .copy_from_slice(&buf[c * MAX_FRAMES..c * MAX_FRAMES + frames]);
+        dst[live(c)].copy_from_slice(&buf[live(c)]);
+    }
+}
+
+/// How many ops from the start are PEQs with no coefficient ramp pending: they
+/// run as one cascade. A master gain ends the run after its op.
+fn peq_run(ops: &[Op]) -> usize {
+    let mut n = 0;
+    for op in ops {
+        let Op::Peq { op, .. } = op else { break };
+        if op.master.remaining != 0 || op.bands.iter().any(|b| b.ramp.remaining != 0) {
+            break;
+        }
+        n += 1;
+        if op.master.current != 1.0 {
+            break;
+        }
+    }
+    n
+}
+
+fn process_peqs(ops: &mut [Op], buf: &mut [f32], frames: usize, cascade: &mut cascade::Cascade) {
+    cascade.begin();
+    let mut master = None;
+    for (index, op) in ops.iter().enumerate() {
+        let Op::Peq { ch, op } = op else { continue };
+        let (first, count) = routed_channels(*ch, MAX_CHANNELS);
+        for (band, b) in op.bands.iter().enumerate() {
+            if b.ramp.processing_required() {
+                cascade.push(&b.ramp.target, first, count, index, band * MAX_CHANNELS, &op.states);
+            }
+        }
+        if op.master.current != 1.0 {
+            master = Some((op.master.current, first, count));
+        }
+    }
+    let (l, r) = buf.split_at_mut(MAX_FRAMES);
+    cascade.run(&mut l[..frames], &mut r[..frames], |index, slot, state| {
+        if let Op::Peq { op, .. } = &mut ops[index] {
+            op.states[slot] = state;
+        }
+    });
+    if let Some((gain, first, count)) = master {
+        for c in first..first + count {
+            for v in &mut buf[c * MAX_FRAMES..c * MAX_FRAMES + frames] {
+                *v = (*v as f64 * gain) as f32;
+            }
+        }
     }
 }
 
@@ -1182,7 +1249,13 @@ fn parse_program(bytes: &[u8]) -> Option<Engine> {
     }
     unsafe { IR_STAGING = Vec::new() };
     let tail_frames = ops.iter().map(Op::tail_frames).max().unwrap_or(0);
-    Some(Engine { sample_rate, ops, silent_run: 0, tail_frames })
+    let bands = ops.iter().filter(|op| matches!(op, Op::Peq { .. })).count() * PEQ_BANDS;
+    let work = Box::new(Work {
+        buf: [0.0; MAX_CHANNELS * MAX_FRAMES],
+        scratch: Scratch { audio: [0.0; MAX_CHANNELS * MAX_FRAMES] },
+        cascade: cascade::Cascade::new(bands, MAX_FRAMES),
+    });
+    Some(Engine { sample_rate, ops, work, silent_run: 0, tail_frames })
 }
 
 impl<'a> Reader<'a> {
@@ -1323,6 +1396,8 @@ fn build_op(kind: u32, ch: i32, p: Vec<f64>, fs: f64, ctx: &mut ConvolverCtx) ->
                     dry_len: ctx.latency + 1,
                     dry_pos: 0,
                     latency: ctx.latency,
+                    wet_in: [vec![0.0; MAX_FRAMES], vec![0.0; MAX_FRAMES]],
+                    wet_out: [vec![0.0; MAX_FRAMES], vec![0.0; MAX_FRAMES]],
                 },
             })
         }
@@ -2177,47 +2252,79 @@ impl IrOp {
             }
             return;
         }
-        let mut wet = [0.0f32; 2];
+        let delay = self.pre_ramp.current;
+        if self.pre_ramp.remaining == 0 && delay.fract() == 0.0 && delay as usize + frames <= self.pre_len {
+            self.pre_delay_copy(left, right, frames, delay as usize);
+        } else {
+            self.pre_delay_block(left, right, frames);
+        }
+        let [in_l, in_r] = &self.wet_in;
+        let [wet_l, wet_r] = &mut self.wet_out;
+        self.convolver.process_block(
+            [&in_l[..frames], &in_r[..frames]],
+            [&mut wet_l[..frames], &mut wet_r[..frames]],
+        );
+        // Dry path delayed by the reported latency (dry_len = latency + 1). Its
+        // line is always written, so the dry level can ramp up at any time.
+        let mut read = if self.dry_pos + 1 == self.dry_len { 0 } else { self.dry_pos + 1 };
+        let (dry_l, dry_r) = self.dry_delay.split_at_mut(self.dry_len);
         for f in 0..frames {
-            // Pre-delayed wet input (linear interpolated read). Write the
-            // current frame first so a 0 ms pre-delay is an exact passthrough.
+            // Read before write: with latency 0 both are the same cell, and the
+            // dry path is then one frame late (kept as is).
+            let (dl, dr) = (dry_l[read], dry_r[read]);
+            dry_l[self.dry_pos] = left[f];
+            dry_r[self.dry_pos] = right[f];
+            self.dry_pos = read;
+            read = if read + 1 == self.dry_len { 0 } else { read + 1 };
+            let wg = self.wet.advance();
+            let dg = self.dry.advance();
+            left[f] = (wet_l[f] as f64 * wg + dl as f64 * dg) as f32;
+            right[f] = (wet_r[f] as f64 * wg + dr as f64 * dg) as f32;
+        }
+        self.pre_ramp.advance(frames);
+    }
+
+    /// `pre_delay_block` for a settled delay of whole samples: plain copies.
+    fn pre_delay_copy(&mut self, left: &[f32], right: &[f32], frames: usize, delay: usize) {
+        let (len, pos) = (self.pre_len, self.pre_pos);
+        let from = if pos >= delay { pos - delay } else { pos + len - delay };
+        for (c, input) in [left, right].into_iter().enumerate() {
+            let line = &mut self.pre_delay[c * len..(c + 1) * len];
+            let head = frames.min(len - pos);
+            line[pos..pos + head].copy_from_slice(&input[..head]);
+            line[..frames - head].copy_from_slice(&input[head..frames]);
+            let out = &mut self.wet_in[c][..frames];
+            let head = frames.min(len - from);
+            out[..head].copy_from_slice(&line[from..from + head]);
+            out[head..].copy_from_slice(&line[..frames - head]);
+        }
+        self.pre_pos = if pos + frames >= len { pos + frames - len } else { pos + frames };
+    }
+
+    /// The wet input through its delay line (linear interpolated read). Writes
+    /// each frame first, so a 0 ms pre-delay is an exact passthrough.
+    fn pre_delay_block(&mut self, left: &[f32], right: &[f32], frames: usize) {
+        for f in 0..frames {
             self.pre_delay[self.pre_pos] = left[f];
             self.pre_delay[self.pre_len + self.pre_pos] = right[f];
             let pd = self.pre_ramp.value(f);
-            let pd_int = pd as usize;
-            let pd_frac = pd - pd_int as f64;
-            let read = |buf: &Vec<f32>, c: usize, back: usize| -> f64 {
-                let idx = (self.pre_pos + self.pre_len - back) % self.pre_len;
-                buf[c * self.pre_len + idx] as f64
+            let whole = pd as usize;
+            let frac = pd - whole as f64;
+            let at = |back: usize| {
+                let i = self.pre_pos + self.pre_len - back;
+                if i >= self.pre_len { i - self.pre_len } else { i }
             };
-            let mut inp = [0.0f32; 2];
             for c in 0..2 {
-                let v = if pd_frac == 0.0 {
-                    read(&self.pre_delay, c, pd_int)
+                let line = &self.pre_delay[c * self.pre_len..(c + 1) * self.pre_len];
+                let v = if frac == 0.0 {
+                    line[at(whole)] as f64
                 } else {
-                    read(&self.pre_delay, c, pd_int) * (1.0 - pd_frac)
-                        + read(&self.pre_delay, c, pd_int + 1) * pd_frac
+                    line[at(whole)] as f64 * (1.0 - frac) + line[at(whole + 1)] as f64 * frac
                 };
-                inp[c] = v as f32;
+                self.wet_in[c][f] = v as f32;
             }
             self.pre_pos = if self.pre_pos + 1 == self.pre_len { 0 } else { self.pre_pos + 1 };
-
-            self.convolver.process_frame(&inp, &mut wet);
-
-            // Dry path delayed by the reported latency.
-            let dry_idx = (self.dry_pos + self.dry_len - self.latency) % self.dry_len;
-            let dl = self.dry_delay[dry_idx];
-            let dr = self.dry_delay[self.dry_len + dry_idx];
-            self.dry_delay[self.dry_pos] = left[f];
-            self.dry_delay[self.dry_len + self.dry_pos] = right[f];
-            self.dry_pos = if self.dry_pos + 1 == self.dry_len { 0 } else { self.dry_pos + 1 };
-
-            let wg = self.wet.advance();
-            let dg = self.dry.advance();
-            left[f] = (wet[0] as f64 * wg + dl as f64 * dg) as f32;
-            right[f] = (wet[1] as f64 * wg + dr as f64 * dg) as f32;
         }
-        self.pre_ramp.advance(frames);
     }
 }
 

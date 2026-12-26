@@ -17,7 +17,6 @@
       sourceNode: null,
       gainNode: null,
       analyser: null,
-      analyserBuf: null,
       meterRafId: null,
       active: false,
       busy: false,
@@ -43,6 +42,7 @@
       outputPresentPrev: true,
       outputAppearedTs: 0,
       devicesChangedTs: 0,
+      heldSource: null,
       lastInputActiveTs: 0,
       gestureResumeArmed: false,
       inputLabel: "",
@@ -149,9 +149,7 @@
     // ride on the meter loop, sharing its redraws instead of a CSS animation
     // (which redraws every display frame); a timer runs only without live
     // input, when no meter loop ticks (recording alone, engine restart).
-    const LIVE_BLINK_MS = 160;
     let liveBlinkDot = null;
-    let liveBlinkTs = 0;
     let liveBlinkOn = true;
     let liveBlinkTimer = null;
     function syncLiveIcon() {
@@ -168,16 +166,14 @@
       if (!liveBlinkDot) { liveBlinkOn = true; dot.style.opacity = ""; }
       const needTimer = !!liveBlinkDot && !live;
       if (needTimer && !liveBlinkTimer) {
-        liveBlinkTimer = setInterval(() => tickLiveIcon(performance.now()), LIVE_BLINK_MS);
+        liveBlinkTimer = setInterval(tickLiveIcon, 200);
       } else if (!needTimer && liveBlinkTimer) {
         clearInterval(liveBlinkTimer);
         liveBlinkTimer = null;
       }
     }
-    function tickLiveIcon(ts) {
-      // Half a period of slack: timers may fire slightly early.
-      if (!liveBlinkDot || ts - liveBlinkTs < (liveBlinkTimer ? LIVE_BLINK_MS / 2 : LIVE_BLINK_MS)) return;
-      liveBlinkTs = ts;
+    function tickLiveIcon() {
+      if (!liveBlinkDot) return;
       liveBlinkOn = !liveBlinkOn;
       liveBlinkDot.style.opacity = liveBlinkOn ? "1" : "0";
     }
@@ -444,6 +440,31 @@
       return { ok, state: s.state, dt: s.dt, cdt: s.cdt };
     }
 
+    // The system default output is the live input's own virtual device (the
+    // usual BlackHole setup): playing there would loop.
+    function defaultOutputFeedsBack(devices) {
+      const input = liveRoutingState.inputLabel;
+      const output = devices.find((d) => d.kind === "audiooutput" && d.deviceId === "default")?.label || "";
+      return /blackhole|\(virtual\)/i.test(input) && output.endsWith(input); // "Default - <name>"
+    }
+
+    function liveStatusText() {
+      return liveRoutingState.heldSource
+        ? `Waiting for ${getSavedOutputIdentity()?.label || "the output device"}…`
+        : `Live: ${liveRoutingState.inputLabel || "audio input"}`;
+    }
+
+    // Take the live input off the chain while the output is lost and the
+    // fallback would feed it back.
+    function holdLiveInput(on) {
+      const { sourceNode, gainNode } = liveRoutingState;
+      if (!sourceNode || (liveRoutingState.heldSource === sourceNode) === on) return;
+      if (on) sourceNode.disconnect();
+      else sourceNode.connect(gainNode);
+      liveRoutingState.heldSource = on ? sourceNode : null;
+      wedgeLog("live-input-hold", { on });
+    }
+
     async function resolveTargetSinkId() {
       const saved = getSavedOutputIdentity();
       if (saved) {
@@ -453,7 +474,7 @@
           if (devs) {
             const match = matchLiveDevice(devs, "audiooutput", saved);
             if (match && match.deviceId !== "default") return { targetId: match.deviceId, savedAbsent: false, saved };
-            return { targetId: "", savedAbsent: true, saved };
+            return { targetId: "", savedAbsent: true, feedsBack: defaultOutputFeedsBack(devs), saved };
           }
           wedgeLog("resolve-target-enumerate-timeout", {});
         } catch (_) {}
@@ -554,13 +575,16 @@
           if (!ctx || ctx.state === "closed") break;
           const info = await resolveTargetSinkId();
           wedgeLog("attempt-start", { attempt, targetId: info.targetId, savedAbsent: info.savedAbsent, curSink: audioEngine.ctx?.sinkId || "", state: audioEngine.ctx?.state || null, forceRebind });
+          if (info.feedsBack) holdLiveInput(true);
           let resumeTimedOut = false;
-          if (ctx.state !== "running") {
+          const curSink = audioEngine.ctx?.sinkId || "";
+          const tgt = info.targetId;
+          // A lost output cannot resume: leave it first, then resume below.
+          const leaving = curSink && curSink !== tgt;
+          if (ctx.state !== "running" && !leaving) {
             const rr = await doResume();
             resumeTimedOut = !!rr?.timedOut;
           }
-          const curSink = audioEngine.ctx?.sinkId || "";
-          const tgt = info.targetId;
           if (tgt && curSink !== tgt) await waitForOutputSettle(info);
           let sinkTimedOut = false;
           const healAfterFail = async (r) => {
@@ -594,6 +618,11 @@
             const r = await restartOutputStream();
             if (r.timedOut) resumeTimedOut = true;
           }
+          if (leaving && !sinkTimedOut && !resumeTimedOut && ctx.state !== "running") {
+            const rr = await doResume();
+            resumeTimedOut = !!rr?.timedOut;
+          }
+          if (!info.feedsBack && (audioEngine.ctx?.sinkId || "") === tgt) holdLiveInput(false);
           const v = await probeFlow(`attempt-${attempt}`, 300);
           verified = !!v.ok;
           if (!verified && (sinkTimedOut || resumeTimedOut)) {
@@ -628,7 +657,7 @@
         showToast("Audio output could not be restored automatically — replug the device or press Reset audio output.", "warn");
       }
       if (verified && liveRoutingState.active) {
-        setLiveRoutingStatus(`Live: ${liveRoutingState.inputLabel || "audio input"}`, true);
+        setLiveRoutingStatus(liveStatusText(), true);
       }
       return verified;
     }
@@ -732,6 +761,10 @@
             outputLabel: deviceId ? label : ""
           });
           wedgeLog("manual-sink-ok", { deviceId });
+          if (liveRoutingState.heldSource) {
+            holdLiveInput(false);
+            setLiveRoutingStatus(liveStatusText(), true);
+          }
         } else {
           // Keep the previously remembered device (never wipe the pref on a
           // failed switch). A failed Chromium switch leaves the ctx suspended
@@ -809,7 +842,6 @@
         liveRoutingState.sourceNode = sourceNode;
         liveRoutingState.gainNode = gainNode;
         liveRoutingState.analyser = analyser;
-        liveRoutingState.analyserBuf = new Float32Array(analyser.fftSize);
         liveRoutingState.active = true;
         syncLiveIcon();
 
@@ -858,7 +890,7 @@
         startLiveInputMeterLoop();
         if (typeof wakeAudioMeterLoop === "function") wakeAudioMeterLoop();
         updateLiveLatencyReadout();
-        setLiveRoutingStatus(`Live: ${liveRoutingState.inputLabel || "audio input"}`, true);
+        setLiveRoutingStatus(liveStatusText(), true);
         showToast(`Live input: ${liveRoutingState.inputLabel || "audio input"} — route app audio to the matching virtual device output.`, "success");
       } catch (err) {
         const name = err?.name || "";
@@ -881,7 +913,7 @@
           const suspended = audioEngine.ctx?.state === "suspended";
           setLiveRoutingStatus(suspended
             ? `Live: ${liveRoutingState.inputLabel || "audio input"} (suspended — click anywhere to resume)`
-            : `Live: ${liveRoutingState.inputLabel || "audio input"}`, true);
+            : liveStatusText(), true);
         } else if (liveRoutingState.wantActive) {
           setLiveRoutingStatus(`Waiting for ${waitingForLabel()}…`, false);
           // Transient failures (device busy, aborted) keep intent: keep
@@ -903,9 +935,9 @@
     function startLiveInputMeterLoop() {
       if (liveInputMeterHooked) return;
       liveInputMeterHooked = true;
-      window.__liveInputMeterTick = (ts) => {
+      window.__liveInputMeterTick = (ts, repaint) => {
         if (!liveRoutingState.active) return;
-        tickLiveIcon(ts);
+        if (repaint) tickLiveIcon();
         if (!liveRoutingState.analyser) return;
         // Input analyser only feeds the Live-tab readout: disconnect it
         // while another tab is shown so it costs no render-thread work.
@@ -921,14 +953,9 @@
         if (!liveRoutingState.analyserConnected) return;
         liveRoutingState.lastMeterTs = ts;
         liveRoutingState.meterFrames++;
-        liveRoutingState.analyser.getFloatTimeDomainData(liveRoutingState.analyserBuf);
-        let peak = 0;
-        for (let i = 0; i < liveRoutingState.analyserBuf.length; i++) {
-          const a = Math.abs(liveRoutingState.analyserBuf[i]);
-          if (a > peak) peak = a;
-        }
-        if (liveInputDbEl && ts - (liveRoutingState.lastMeterTextTs || 0) >= 100) {
-          liveRoutingState.lastMeterTextTs = ts;
+        if (!repaint) return;
+        const peak = typeof analyserPeak === "function" ? analyserPeak(liveRoutingState.analyser) : 0; // ui-core meters.rs
+        if (liveInputDbEl) {
           const db = peak > 1e-6 ? 20.0 * Math.log10(peak) : -96;
           const txt = `in ${db <= -90 ? "-∞" : db.toFixed(1) + " dBFS"}`;
           if (txt !== liveInputLastDbText) { liveInputLastDbText = txt; liveInputDbEl.textContent = txt; }
@@ -961,6 +988,7 @@
       syncLiveIcon();
       liveRoutingState.stream = null;
       liveRoutingState.sourceNode = null;
+      liveRoutingState.heldSource = null;
       liveRoutingState.gainNode = null;
       liveRoutingState.analyser = null;
       const dbEl = liveEl("liveInputDb");
@@ -1096,7 +1124,7 @@
       const prefs = loadLivePrefs();
       const rustFps = (typeof appEffectiveMeterFps === "function")
         ? appEffectiveMeterFps(prefs.meterFps, prefs.powerSaver, liveRoutingState.battery ? liveRoutingState.battery.charging : null) : null;
-      return rustFps !== null ? rustFps : 30;
+      return rustFps !== null ? rustFps : 10;
     }
 
     function applyLiveMeterFps() {
@@ -1189,6 +1217,7 @@
         }
         if (audioEngine.ctx?.state !== "running") await doResume();
         if (wasLive) await startLiveInput({ fromRecreation: true });
+        if (info.feedsBack) holdLiveInput(true);
         const v = await probeFlow("post-recreate", 400);
         if (audioEngine.mediaSourceIsDummy) {
           showToast("Audio engine was reset after a wedge; file playback needs a page refresh. Live input was restored.", "warn");
@@ -1249,7 +1278,9 @@
       const suspendChk = liveEl("liveSuspendIdleCheck");
       const irLatSel = liveEl("liveIrLatencySelect");
       if (irLatSel && [0, 128, 256, 512, 1024].includes(parseInt(prefs.irLatency, 10))) irLatSel.value = String(parseInt(prefs.irLatency, 10));
-      if (rateSel && [60, 30, 10].includes(parseInt(prefs.meterFps, 10))) rateSel.value = String(prefs.meterFps);
+      if (rateSel && [60, 30, 20, 15, 10, 5].includes(parseInt(prefs.meterFps, 10))) rateSel.value = String(prefs.meterFps);
+      const graphRateSel = liveEl("graphRateSelect"); // the same setting, next to the spectrum
+      if (graphRateSel && rateSel) graphRateSel.value = rateSel.value;
       if (saverChk) saverChk.checked = !!prefs.powerSaver;
       if (awakeChk) awakeChk.checked = !!prefs.keepAwake;
       if (suspendChk) suspendChk.checked = prefs.suspendIdle !== false;
@@ -1257,11 +1288,14 @@
 
       // Battery wiring: ui-core live_island.rs.
 
-      rateSel?.addEventListener("change", () => {
-        saveLivePrefs({ meterFps: parseInt(rateSel.value, 10) || 30 });
-        applyLiveMeterFps();
-        refreshLiveDetails();
-      });
+      for (const sel of [rateSel, graphRateSel]) {
+        sel?.addEventListener("change", () => {
+          for (const other of [rateSel, graphRateSel]) if (other) other.value = sel.value;
+          saveLivePrefs({ meterFps: parseInt(sel.value, 10) || 10 });
+          applyLiveMeterFps();
+          refreshLiveDetails();
+        });
+      }
       saverChk?.addEventListener("change", () => {
         saveLivePrefs({ powerSaver: !!saverChk.checked });
         applyLiveMeterFps();
@@ -1340,6 +1374,8 @@
       liveRoutingState.sabAvailable = liveSabAvailable();
       liveRoutingState.mstpAvailable = liveMstpAvailable();
       applyLiveMeterFps();
+      // The saved rate is read by app-core, which a later script loads.
+      window.addEventListener("load", () => initAppCore().then(applyLiveMeterFps));
       if (typeof refreshLiveControlLabels === "function") refreshLiveControlLabels();
       if (typeof refreshLiveDetails === "function") refreshLiveDetails();
       // DOM readouts only exist on the Live tab; off-tab, only the cheap

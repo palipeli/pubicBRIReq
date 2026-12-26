@@ -108,6 +108,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--reps", type=int, default=5)
     ap.add_argument("--out", default=None)
+    ap.add_argument("--preset", help="serve this file as the factory preset (same preset in both trees)")
     args = ap.parse_args()
 
     wavs = sorted(f for f in os.listdir(os.path.join(ROOT, "test_suite"))
@@ -124,6 +125,8 @@ def main():
             browser = p.chromium.launch(headless=True, args=["--autoplay-policy=no-user-gesture-required"])
             page = browser.new_page()
             page.on("pageerror", lambda e: errors.append(str(e)))
+            if args.preset:
+                page.route("**/*.effetune_preset*", lambda r: r.fulfill(path=args.preset, content_type="application/json"))
             page.goto(URL, wait_until="domcontentloaded")
             page.wait_for_timeout(4000)
             page.evaluate("document.querySelector('.intro-x')?.click()")
@@ -132,6 +135,9 @@ def main():
             page.evaluate(LOAD_JS, brir_name)
             page.wait_for_timeout(1500)
             res = page.evaluate(BENCH_JS, args.reps)
+            # Parameters of the first enabled PEQ, to check what was rendered.
+            res["peq"] = page.evaluate("""() => { const s = state.preset.pipeline.find(s => s.name === "15Band PEQ");
+                return JSON.stringify(s.parameters).slice(0, 400); }""")
             browser.close()
     finally:
         server.terminate()

@@ -20,6 +20,7 @@ CASES = {
     "output clock frozen": (1000, 2000),
     "20% speed": (3500, 4500),
     "second wedge 3 s later": (1000, 2000),
+    "output device lost": (200, 1000),
     "healthy: 100 ms device buffer": None,
     "healthy: 500 ms device buffer": None,
     "healthy: 300 ms dropout": None,
@@ -48,7 +49,7 @@ RUN = r"""async (name) => {
     for (;;) {
       await sleep(25);
       const log = since(t);
-      const hit = log.find((e) => e.kind === 'detector-trigger');
+      const hit = log.find((e) => e.kind === 'detector-trigger' || e.kind === 'ctx-error');
       const end = hit && log.find((e) => e.kind === 'recovery-end' && e.verified && e.t >= hit.t);
       if (end || Date.now() - t > 14000) {
         return { detect: hit ? Date.parse(hit.t) - t : null, recover: end ? Date.parse(end.t) - t : null };
@@ -67,6 +68,21 @@ RUN = r"""async (name) => {
     await measure(() => fault(ctx, frozen));
     await sleep(3000);
     return measure(() => fault(audioEngine.ctx, frozen));
+  }
+  if (name === 'output device lost') {
+    // As logged with a real device: render error, and no resume until the
+    // context has left that output.
+    saveLivePrefs({ outputDevice: { deviceId: 'gone', label: 'Gone', groupId: '' } });
+    let sink = 'gone';
+    const set = (k, d) => Object.defineProperty(ctx, k, { configurable: true, ...d });
+    set('sinkId', { get: () => sink });
+    set('setSinkId', { value: async (id) => { sink = id; } });
+    set('resume', { value: () => (sink === 'gone' ? new Promise(() => {}) : proto.resume.call(ctx)) });
+    liveRoutingState.sinkTransitionInFlight = true;
+    await ctx.suspend();
+    liveRoutingState.sinkTransitionInFlight = false;
+    const result = await measure(() => ctx.dispatchEvent(new Event('error')));
+    return { ...result, rebuilt: audioEngine.ctx !== ctx };
   }
   const t = Date.now();
   const steps = (b) => (x) => Math.floor(x / b) * b;
@@ -106,6 +122,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", default=ROOT)
     ap.add_argument("--trials", type=int, default=2, help="0: only the cost of a detector call")
+    ap.add_argument("--only", choices=CASES, help="run one case")
     args = ap.parse_args()
     server = subprocess.Popen([sys.executable, "-m", "http.server", str(PORT), "--bind", "127.0.0.1"],
                               cwd=args.root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -127,7 +144,7 @@ def main():
                 return page
 
             results = {name: [] for name in CASES}
-            jobs = [name for _ in range(args.trials) for name in CASES]
+            jobs = [name for _ in range(args.trials) for name in CASES if args.only in (None, name)]
             while jobs:  # a few pages at a time, so they do not starve each other
                 batch, jobs = jobs[:5], jobs[5:]
                 pages = [(name, live_page()) for name in batch]
@@ -144,12 +161,16 @@ def main():
         server.terminate()
     for name, limits in CASES.items() if args.trials else ():
         runs = results[name]
+        if not runs:
+            continue
         if limits is None:
             ok = all(r["triggers"] == 0 for r in runs)
             text = f"false triggers {[r['triggers'] for r in runs]}"
         else:
             ok = all(r[k] is not None and r[k] <= limit for r in runs for k, limit in zip(("detect", "recover"), limits))
             text = f"detected {[r['detect'] for r in runs]} ms, recovered {[r['recover'] for r in runs]} ms"
+            if any(r.get("rebuilt") for r in runs):
+                ok, text = False, text + ", engine rebuilt"
         failed |= not ok
         print(("PASS " if ok else "FAIL ") + f"{name}: {text}")
     if errors:

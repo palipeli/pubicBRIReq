@@ -9,6 +9,7 @@ mod graph_render;
 mod intro;
 mod layout;
 mod live_island;
+mod meters;
 mod peq;
 mod peq_handlers;
 mod peq_island;
@@ -16,6 +17,7 @@ mod preset_library;
 mod recorder;
 mod room_drawer;
 mod room_preview;
+mod spectrum;
 mod theme;
 mod track_list;
 
@@ -52,6 +54,8 @@ fn main() {
         preset_library::init_island(&window);
         live_island::init(&window);
         graph_render::init(&window);
+        spectrum::init(&window);
+        meters::init(&window);
         layout::init(&window);
         room_drawer::init(&window);
         room_preview::init(&window);

@@ -287,8 +287,6 @@
       yMax: 30,
       fMin: 20,
       fMax: 20000,
-      liveFftGrid: new Float64Array(GRID_SIZE).fill(-120),
-      liveFftActive: false,
       visibleCurves: {
         leftFinal: true,
         rightFinal: true,

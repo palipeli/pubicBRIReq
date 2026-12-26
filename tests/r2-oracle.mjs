@@ -1324,11 +1324,14 @@ const peqStage = (bands, extra = {}) => {
     const fpsJs = jfn3("effectiveLiveMeterFps");
     const cases = [
       [{ meterFps: 60 }, null, 60],
-      [{ meterFps: "30", powerSaver: true }, false, 10],
+      [{ meterFps: "30", powerSaver: true }, false, 5],
       [{ meterFps: 60, powerSaver: true }, true, 60],
-      [{ meterFps: "junk" }, null, 30],
-      [{ meterFps: 10, powerSaver: true }, false, 10],
-      [{ powerSaver: true }, false, 10],
+      [{ meterFps: "junk" }, null, 10],
+      [{}, null, 10],
+      [{ meterFps: 20 }, null, 20],
+      [{ meterFps: 5, powerSaver: true }, false, 5],
+      [{ meterFps: 10, powerSaver: true }, false, 5],
+      [{ powerSaver: true }, false, 5],
       [{ meterFps: "30abc" }, null, 30],
     ];
     let ok = true;
@@ -1421,7 +1424,7 @@ const peqStage = (bands, extra = {}) => {
       ([a, n]) => xa3.live_settle_wait_ms(a, n) === jsSettle(a, n)));
 
     const jsGap = (fps, hidden, silentLong) => {
-      const meterGap = fps ? 1000 / fps : 33;
+      const meterGap = fps ? 1000 / fps : 100;
       return (hidden || silentLong) ? Math.max(meterGap, 100) : meterGap;
     };
     check("live meter gap tiers", [[30, false, false], [0, false, false], [60, true, false], [10, false, true], [60, false, true]].every(

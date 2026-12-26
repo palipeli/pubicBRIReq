@@ -1,4 +1,4 @@
 sw-core WASM service worker (app-shell disk cache; root sw.js is the generated classic glue)
 source: native/sw-core/ (Rust, wasm32-unknown-unknown, wasm-bindgen no-modules)
 rustc: rustc 1.100.1 (20ddd0171 2026-11-25)
-built: 2026-12-26T04:37:21Z
+built: 2026-12-26T06:37:57Z

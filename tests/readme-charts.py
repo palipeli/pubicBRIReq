@@ -3,7 +3,7 @@
 
 Inputs (written by the two bench scripts):
   tests/readme-ash-bench.json   -> media/readme/perf-vs-ash-toolset.png
-  tests/readme-dsp-bench.json   -> media/readme/perf-dsp-briq-vs-effetune.png
+  tests/readme-dsp-bench.json   -> media/readme/perf-briq-dsp.png
 """
 import json, os, statistics
 import matplotlib
@@ -12,12 +12,10 @@ import matplotlib.pyplot as plt
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BG = "#0b1220"
-GRID = "#253045"
 TEXT = "#e2e8f0"
 MUTED = "#cbd5e1"
-ORANGE = "#f59e0b"
+SLATE = "#64748b"
 CYAN = "#22d3ee"
-PURPLE = "#a78bfa"
 
 plt.rcParams.update({
     "font.family": "DejaVu Sans",
@@ -32,44 +30,37 @@ plt.rcParams.update({
 })
 
 
-def style_axes(ax):
-    ax.spines["top"].set_visible(False)
-    ax.spines["right"].set_visible(False)
-    ax.grid(axis="y", color=GRID, linewidth=0.8, alpha=0.9)
-    ax.set_axisbelow(True)
-    ax.tick_params(length=0, labelsize=10)
-
-
-def grouped_chart(labels, a_vals, b_vals, a_label, b_label, title, ylabel,
-                  out_path, fmt, ratio_fn, footnote=None):
-    fig, ax = plt.subplots(figsize=(10, 4.2), dpi=150)
+def grouped_chart(labels, a_vals, b_vals, a_label, b_label, title, subtitle,
+                  out_path, fmt, ratio_fn, footnote):
+    """Horizontal pairs: the reference above, MyBRIR below, the ratio at the right."""
     n = len(labels)
-    xs = list(range(n))
-    w = 0.38
-    ax.bar([x - w / 2 for x in xs], a_vals, width=w, color=ORANGE, label=a_label)
-    ax.bar([x + w / 2 for x in xs], b_vals, width=w, color=CYAN, label=b_label)
-    ymax = max(max(a_vals), max(b_vals))
-    for x, a, b in zip(xs, a_vals, b_vals):
-        ax.text(x - w / 2, a + ymax * 0.015, fmt(a), ha="center", va="bottom",
-                color=MUTED, fontsize=9.5)
-        ax.text(x + w / 2, b + ymax * 0.015, fmt(b), ha="center", va="bottom",
-                color=MUTED, fontsize=9.5)
-        ax.text(x, max(a, b) + ymax * 0.10, ratio_fn(a, b), ha="center", va="bottom",
-                color=PURPLE, fontsize=12, fontweight="bold")
-    ax.set_xticks(xs)
-    ax.set_xticklabels(labels, fontsize=10)
-    ax.set_ylabel(ylabel, fontsize=11)
-    ax.set_ylim(0, ymax * 1.23)
-    style_axes(ax)
-    ax.set_title(title, color=TEXT, fontsize=12.5, pad=12, loc="left")
-    leg = ax.legend(loc="upper left", frameon=False, fontsize=10,
-                    bbox_to_anchor=(0.0, 0.98), handlelength=1.4)
-    for t in leg.get_texts():
-        t.set_color(MUTED)
-    if footnote:
-        fig.text(0.075, 0.018, footnote, color="#94a3b8", fontsize=8.2, linespacing=1.4)
-    fig.subplots_adjust(left=0.075, right=0.985, top=0.86, bottom=0.21 if footnote else 0.14)
-    fig.savefig(out_path, dpi=150)
+    fig, ax = plt.subplots(figsize=(10, 1.55 + 0.82 * n), dpi=170)
+    h = 0.34
+    xmax = max(max(a_vals), max(b_vals))
+    for y, (a, b) in enumerate(zip(a_vals, b_vals)):
+        for v, off, color in ((a, -h / 2 - 0.02, SLATE), (b, h / 2 + 0.02, CYAN)):
+            ax.barh(y + off, v, height=h, color=color, zorder=3)
+            ax.text(v + xmax * 0.012, y + off, fmt(v), va="center", fontsize=10,
+                    color=TEXT if color == CYAN else MUTED)
+        ax.text(xmax * 1.45, y, ratio_fn(a, b), ha="right", va="center", color=CYAN,
+                fontsize=17, fontweight="bold")
+    ax.set_yticks(range(n), labels, fontsize=11, color=TEXT)
+    ax.set_ylim(n - 0.45, -0.55)
+    ax.set_xlim(0, xmax * 1.45)
+    ax.set_xticks([])
+    ax.tick_params(length=0)
+    for side in ("top", "right", "bottom"):
+        ax.spines[side].set_visible(False)
+    height = fig.get_figheight()
+    at = lambda inches: 1 - inches / height
+    fig.text(0.03, at(0.36), title, color=TEXT, fontsize=16, fontweight="bold")
+    fig.text(0.03, at(0.63), subtitle, color=MUTED, fontsize=10.5)
+    for x, color, label in ((0.03, SLATE, a_label), (0.36, CYAN, b_label)):
+        fig.text(x, at(0.94), "\u25a0", color=color, fontsize=13)
+        fig.text(x + 0.02, at(0.93), label, color=TEXT, fontsize=10.5)
+    fig.text(0.03, 0.12 / height, footnote, color="#94a3b8", fontsize=8.8)
+    fig.subplots_adjust(left=0.17, right=0.975, top=at(1.08), bottom=0.4 / height)
+    fig.savefig(out_path)
     plt.close(fig)
 
 
@@ -83,16 +74,16 @@ def render_ash():
     env = data.get("env", {})
     gpu = env.get("webgpu")
     footnote = (f"Apple M1, {env.get('browser', 'headless Chromium')}; medians of {env.get('reps', 5)} "
-                "warm runs, each rebuilding the HRIR grid and room. Lower is better.")
+                "warm runs, each rebuilding the HRIR grid and room.")
     grouped_chart(
         labels, up, br,
         "ASH-Toolset (upstream, Python)",
         "MyBRIR (Rust/WASM + WebGPU, browser)" if gpu else "MyBRIR (Rust/WASM, browser)",
-        "BRIR synthesis speed: ASH-Toolset vs MyBRIR  (SADIE-KEMAR, same settings, same machine)",
-        "BRIR synthesis time (seconds, lower is better)",
+        "BRIR synthesis: MyBRIR vs ASH-Toolset",
+        "Time per BRIR, lower is better. Same listener (SADIE-KEMAR), rooms, settings and machine.",
         out,
-        lambda v: f"{v:.2f}s",
-        lambda a, b: f"{a / b:.1f}× faster",
+        lambda v: f"{v:.2f} s" if v >= 1 else f"{v * 1000:.0f} ms",
+        lambda a, b: f"{a / b:.0f}× faster",
         footnote=footnote,
     )
     ratios = [a / b for a, b in zip(up, br)]
@@ -106,11 +97,11 @@ def render_dsp():
     briq = data["briq"]
     eff = data["effetune"]
     groups = [
-        ("Full chain", "full"),
+        ("Full chain\n(IR + EQ)", "full"),
         ("IR only\nlatency 1024", "ir"),
         ("IR only\nlatency 0", "ir_l0"),
-        ("PEQ only\n(4 × 15 band)", "peq"),
-        ("Node create\n(per build)", "create"),
+        ("PEQ only\n(5 × 15 band)", "peq"),
+        ("Engine start\n(per build)", "create"),
     ]
     labels = [g[0] for g in groups]
     a_vals, b_vals = [], []
@@ -125,9 +116,8 @@ def render_dsp():
     b_bytes = briq["artifacts"]["vendor/briq/briq-simd.wasm"]["bytes"]
     b_compile = briq["artifacts"]["vendor/briq/briq-simd.wasm"]["compileMs"]
     e_art = eff["artifacts"]["vendor/@effetune/dsp/dist/assets/effetune-dsp.simd.wasm"]
-    footnote = (f"WASM binary: briq {b_bytes / 1e6:.1f} MB (compile {b_compile:.1f} ms) vs "
-                f"EffeTune {e_art['bytes'] / 1e6:.1f} MB (compile {e_art['compileMs']:.1f} ms).\n"
-                "Lower is better; factory preset + reference BRIR, 5 s stereo render, 5-rep medians.")
+    footnote = (f"Apple M1, headless Chromium; medians of {data['reps'] * data.get('rounds', 1)} runs. WASM binary "
+                f"{b_bytes / 1e6:.1f} MB vs {e_art['bytes'] / 1e6:.1f} MB, compile {b_compile:.1f} ms vs {e_art['compileMs']:.1f} ms.")
 
     def ratio(a, b):
         r = a / b
@@ -137,12 +127,12 @@ def render_dsp():
             return f"{r:.2f}×"
         return "parity"
 
-    out = os.path.join(ROOT, "media", "readme", "perf-dsp-briq-vs-effetune.png")
+    out = os.path.join(ROOT, "media", "readme", "perf-briq-dsp.png")
     grouped_chart(
         labels, a_vals, b_vals,
-        "EffeTune (upstream SIMD WASM)", "briq (Rust/WASM)",
-        "DSP efficiency: EffeTune vs briq  (same preset, same BRIR, same machine)",
-        "Time (milliseconds, lower is better)",
+        "EffeTune (SIMD WASM)", "BRIQ DSP (Rust/WASM)",
+        "BRIQ DSP vs EffeTune",
+        "Milliseconds to render 5 s of stereo, lower is better. Same preset, BRIR and machine.",
         out,
         lambda v: f"{v:.0f} ms" if v >= 10 else f"{v:.1f} ms",
         ratio,

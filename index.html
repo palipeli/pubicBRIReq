@@ -4,24 +4,24 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>MyBRIR</title>
-  <meta name="description" content="Browser analyzer for compensated headphone frequency response, EffeTune presets and 4ch true-stereo BRIRs — with an ASH-Toolset binaural synthesizer and MUSHRA studio." />
+  <meta name="description" content="Free, open-source headphone audio workbench in one browser page, with a high-performance Rust/WebAssembly DSP engine. Calibrate headphones to speaker targets, synthesize binaural rooms from 199 acoustic spaces in about 60 ms, run any app&#39;s audio through EQ and BRIR live, record the input, and compare setups in loudness-matched blind tests." />
   <meta property="og:type" content="website" />
   <meta property="og:site_name" content="MyBRIR" />
-  <meta property="og:title" content="MyBRIR" />
+  <meta property="og:title" content="MyBRIR: high-performance Rust DSP for headphones" />
   <meta property="og:url" content="https://dsp.kamikami.eu/" />
-  <meta property="og:description" content="Compensated headphone response · EffeTune presets · 4ch BRIR analyzer, ASH synthesizer &amp; MUSHRA studio — all in the browser." />
-  <meta property="og:image" content="https://dsp.kamikami.eu/media/social-card.png?v=20261222-5" />
+  <meta property="og:description" content="Free, open-source headphone audio workbench in one browser page, with a high-performance Rust/WebAssembly DSP engine. Calibrate headphones to speaker targets, synthesize binaural rooms from 199 acoustic spaces in about 60 ms, run any app&#39;s audio through EQ and BRIR live, record the input, and compare setups in loudness-matched blind tests." />
+  <meta property="og:image" content="https://dsp.kamikami.eu/media/social-card.png?v=20261226-26" />
   <meta property="og:image:width" content="1200" />
   <meta property="og:image:height" content="630" />
-  <meta property="og:image:alt" content="MyBRIR — headphone FR, EffeTune preset, ASH BRIR synth and MUSHRA studio" />
+  <meta property="og:image:alt" content="MyBRIR logo and name above the left and right speaker responses drawn over their target. High-performance Rust DSP engine." />
   <meta name="twitter:card" content="summary_large_image" />
-  <meta name="twitter:title" content="MyBRIR" />
-  <meta name="twitter:description" content="Compensated headphone response · EffeTune presets · 4ch BRIR analyzer, ASH synthesizer &amp; MUSHRA studio — all in the browser." />
-  <meta name="twitter:image" content="https://dsp.kamikami.eu/media/social-card.png?v=20261222-5" />
-  <meta name="twitter:image:alt" content="MyBRIR — headphone FR, EffeTune preset, ASH BRIR synth and MUSHRA studio" />
+  <meta name="twitter:title" content="MyBRIR: high-performance Rust DSP for headphones" />
+  <meta name="twitter:description" content="Free, open-source headphone audio workbench in one browser page, with a high-performance Rust/WebAssembly DSP engine. Calibrate headphones to speaker targets, synthesize binaural rooms from 199 acoustic spaces in about 60 ms, run any app&#39;s audio through EQ and BRIR live, record the input, and compare setups in loudness-matched blind tests." />
+  <meta name="twitter:image" content="https://dsp.kamikami.eu/media/social-card.png?v=20261226-26" />
+  <meta name="twitter:image:alt" content="MyBRIR logo and name above the left and right speaker responses drawn over their target. High-performance Rust DSP engine." />
   <link rel="icon" type="image/png" sizes="512x512" href="media/favicon.png" />
   <link rel="apple-touch-icon" href="media/favicon.png" />
-  <link rel="stylesheet" href="css/tailwind.css?v=20261226-21" />
+  <link rel="stylesheet" href="css/tailwind.css?v=20261226-26" />
   
   
   <style>
@@ -50,8 +50,6 @@
       --surface-border: rgba(0, 0, 0, 0.22);
       --surface-shadow: 0 8px 32px rgba(0, 0, 0, 0.12);
       --surface-radius: 16px;
-      --surface-saturate: 1.3;
-      --surface-brightness: 1.05;
       --accent-pink: #ff45fc;
       --accent-pink-hover: #e031e0;
       --btn-bg: rgba(255, 255, 255, 0.72);
@@ -81,7 +79,6 @@
       --surface-bg: rgba(22, 22, 22, 0.82);
       --surface-border: rgba(255, 255, 255, 0.28);
       --surface-shadow: 0 8px 32px rgba(0, 0, 0, 0.40);
-      --surface-brightness: 0.92;
       --btn-bg: rgba(22, 22, 22, 0.75);
       --btn-border: rgba(255, 255, 255, 0.38);
       --btn-hover-bg: rgba(10, 10, 10, 0.85);
@@ -105,7 +102,6 @@
       --surface-bg: rgba(242, 240, 239, 0.82);
       --surface-border: rgba(0, 0, 0, 0.22);
       --surface-shadow: 0 8px 32px rgba(0, 0, 0, 0.12);
-      --surface-brightness: 1.05;
       --btn-bg: rgba(255, 255, 255, 0.72);
       --btn-border: rgba(0, 0, 0, 0.38);
       --btn-hover-bg: rgba(240, 240, 240, 0.85);
@@ -203,16 +199,14 @@
     /* =========================================================================
        PRIMARY ECO GLASS PANEL (LIGHTWEIGHT SINGLE-LAYER BACKDROP BLUR)
        ========================================================================= */
-    /* Performance: no backdrop-filter blur or masked rim overlay (both force
-       expensive repaints of every panel on scroll/hover). The layered
+    /* Performance: no backdrop-filter or masked rim overlay (both force
+       expensive repaints of every panel, also on each meter frame). The layered
        gradients + inset highlights carry the glass look at a fraction of
        the paint cost. */
     .lg-panel {
       position: relative;
       border-radius: var(--surface-radius);
       background: var(--surface-bg);
-      backdrop-filter: saturate(var(--surface-saturate)) brightness(var(--surface-brightness));
-      -webkit-backdrop-filter: saturate(var(--surface-saturate)) brightness(var(--surface-brightness));
       border: 1px solid var(--surface-border);
       box-shadow: var(--surface-shadow);
       transition: background var(--theme-transition-duration) ease, border-color var(--theme-transition-duration) ease, box-shadow var(--theme-transition-duration) ease;
@@ -1389,7 +1383,9 @@
     .graph-stage { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; }
     .bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 12px; flex-shrink: 0; }
     #canvasWrapper { flex: 1 1 0; min-height: 0; margin: 0 12px; }
-    #frCanvas { position: absolute; inset: 0; }
+    #frCanvas, #spectrumCanvas { position: absolute; inset: 0; }
+    #spectrumCanvas { width: 100%; height: 100%; }
+    .legend-toggle.opacity-45 + #spectrumOptions { display: none; }
     /* .lg-subcard sets position: relative, which would put the readout below the canvas */
     #hoverTooltip { position: absolute; top: auto; bottom: 44px; left: 60px; min-width: 0; padding: 6px 9px; font-size: 10px; line-height: 1.35; background: color-mix(in srgb, var(--bg-dark) 68%, transparent); }
     #hoverTooltip > div:first-child { padding-bottom: 2px; margin-bottom: 2px; }
@@ -1440,7 +1436,7 @@
       .strip { grid-area: 3 / 1; }
       #sideDrawer, #bottomDrawer { grid-area: 2 / 1; z-index: 30; width: auto; height: auto; border: 0; }
       .drawer { background: var(--bg-dark); }
-      .strip > div:has(#audioMuteBtn), .strip > div:has(#meterBarL) { display: none; }
+      .strip > div:has(#audioMuteBtn), .strip > div:has(#playerMeters) { display: none; }
       /* Until ui-core applies the saved state, no drawer covers the stage */
       #app:not([data-ready]) .drawer { display: none; }
 
@@ -2591,6 +2587,7 @@
         <!-- High-DPI Canvas Container -->
         <div id="canvasWrapper" class="lg-canvas-frame overflow-hidden select-none">
           <canvas id="frCanvas" class="block w-full h-full cursor-crosshair touch-none"></canvas>
+          <canvas id="spectrumCanvas" class="pointer-events-none" width="0" height="0"></canvas>
         
           <!-- Empty-Chain Floating Glass Pill -->
           <div id="emptyCanvasHint" class="pointer-events-none absolute top-9 right-7 z-10 lg-pill flex items-center gap-2 px-3.5 py-1.5 bg-slate-900/65 text-[11px] font-mono text-slate-200 shadow-2xl">
@@ -2653,6 +2650,22 @@
           <button data-curve="liveFft" class="legend-toggle active lg-btn flex items-center gap-1.5 px-2 py-1 bg-sky-400/15 border-sky-300/35 text-sky-100" title="Playback FFT">
             <span class="w-3.5 h-2.5 rounded-sm bg-sky-300/25 border border-sky-300/50 inline-block"></span><span>Playback</span>
           </button>
+          <span id="spectrumOptions" class="inline-flex items-center gap-1.5">
+            <select id="graphRateSelect" aria-label="Display rate" class="lg-input px-2 py-1 text-[11px] font-mono" title="How often the playback spectrum and the meters redraw (lower = less CPU)">
+                <option value="60">60 fps</option>
+                <option value="30">30 fps</option>
+                <option value="20">20 fps</option>
+                <option value="15">15 fps</option>
+                <option value="10" selected>10 fps</option>
+                <option value="5">5 fps</option>
+            </select>
+            <select id="spectrumDetailSelect" aria-label="Spectrum detail" class="lg-input px-2 py-1 text-[11px] font-mono" title="Detail of the playback spectrum: bands per octave">
+              <option value="3">1/3 oct</option>
+              <option value="6" selected>1/6 oct</option>
+              <option value="12">1/12 oct</option>
+              <option value="24">1/24 oct</option>
+            </select>
+          </span>
           <span class="flex-1"></span>
           <div class="inline-flex items-center gap-1.5 min-w-0">
             <button data-curve="speakerTarget" class="legend-toggle active lg-btn flex items-center gap-1.5 px-2 py-1 bg-emerald-400/15 border-emerald-300/40 text-emerald-100" title="Toggle selected target curve">
@@ -2780,12 +2793,15 @@
             <div class="flex justify-between gap-3 py-1.5 border-b border-white/10"><span class="text-slate-400">Meter loop</span><span id="liveDetailFps" class="font-mono text-slate-100 text-right">—</span></div>
           </div>
           <div class="lg-subcard p-3 flex flex-wrap items-center gap-x-4 gap-y-2">
-            <label class="flex items-center gap-1.5 text-[11px] text-slate-300" title="Meter/analyser UI refresh rate (lower = less CPU)">
-              Meter rate
+            <label class="flex items-center gap-1.5 text-[11px] text-slate-300" title="How often the meters and the playback spectrum redraw (lower = less CPU)">
+              Display rate
               <select id="liveMeterRateSelect" class="lg-input px-2 py-1 text-[11px] font-mono">
                 <option value="60">60 fps</option>
-                <option value="30" selected>30 fps</option>
-                <option value="10">10 fps</option>
+                <option value="30">30 fps</option>
+                <option value="20">20 fps</option>
+                <option value="15">15 fps</option>
+                <option value="10" selected>10 fps</option>
+                <option value="5">5 fps</option>
               </select>
             </label>
             <label class="flex items-center gap-1.5 text-[11px] text-slate-300" title="IR convolution partition latency for the WASM engine (lower = less monitoring latency, more CPU). Overrides the preset IR latency while set here.">
@@ -2799,7 +2815,7 @@
                 <option value="1024">1024</option>
               </select>
             </label>
-            <label class="flex items-center gap-1.5 text-[11px] text-slate-300 cursor-pointer" title="On battery (when the Battery API reports discharging): cap meter rate at 10 fps and slow detail updates">
+            <label class="flex items-center gap-1.5 text-[11px] text-slate-300 cursor-pointer" title="On battery (when the Battery API reports discharging): cap meter rate at 5 fps and slow detail updates">
               <input id="livePowerSaverCheck" type="checkbox" class="w-3.5 h-3.5 rounded accent-sky-400 cursor-pointer" /> Power saver on battery
             </label>
             <label class="flex items-center gap-1.5 text-[11px] text-slate-300 cursor-pointer" title="Request a screen wake lock while live input is active">
@@ -3190,20 +3206,18 @@
         <span id="audioOutputVolLabel" class="text-[11px] font-mono tabular-nums text-slate-200 w-14 text-right">0.0 dB</span>
       </div>
       <div class="not-blind flex items-center gap-2 shrink-0">
-        <div class="w-36 space-y-1.5">
+        <div class="relative w-36 space-y-1.5">
+          <!-- Bars and dB readouts (ui-core meters.rs) -->
+          <canvas id="playerMeters" class="absolute inset-0 w-full h-full pointer-events-none text-[10px] font-mono text-slate-300/80" style="margin: 0"></canvas>
           <div class="flex items-center gap-1.5">
             <span class="text-[10px] font-mono font-bold text-cyan-300 w-3">L</span>
-            <div class="flex-1 h-2 rounded-full bg-white/10 border border-white/10 overflow-hidden shadow-inner">
-              <div id="meterBarL" class="h-full w-full rounded-full bg-gradient-to-r from-emerald-400 via-cyan-300 to-amber-300 shadow-[0_0_10px_rgba(34,211,238,0.5)]" style="transform: scaleX(0); transform-origin: left center; will-change: transform;"></div>
-            </div>
-            <span id="meterDbL" class="text-[10px] font-mono tabular-nums text-slate-300/80 w-10 text-right">-∞</span>
+            <div data-meter-track class="flex-1 h-2 rounded-full bg-white/10 border border-white/10 overflow-hidden shadow-inner"></div>
+            <span class="w-10"></span>
           </div>
           <div class="flex items-center gap-1.5">
             <span class="text-[10px] font-mono font-bold text-orange-300 w-3">R</span>
-            <div class="flex-1 h-2 rounded-full bg-white/10 border border-white/10 overflow-hidden shadow-inner">
-              <div id="meterBarR" class="h-full w-full rounded-full bg-gradient-to-r from-emerald-400 via-orange-300 to-rose-400 shadow-[0_0_10px_rgba(251,146,60,0.5)]" style="transform: scaleX(0); transform-origin: left center; will-change: transform;"></div>
-            </div>
-            <span id="meterDbR" class="text-[10px] font-mono tabular-nums text-slate-300/80 w-10 text-right">-∞</span>
+            <div data-meter-track class="flex-1 h-2 rounded-full bg-white/10 border border-white/10 overflow-hidden shadow-inner"></div>
+            <span class="w-10"></span>
           </div>
         </div>
         <button id="audioClipLed" class="lg-pill px-2.5 py-1 text-[10px] font-mono font-bold text-slate-400 shrink-0 transition" title="Click to reset peak clip indicator">
@@ -3514,33 +3528,33 @@
       live-routing, briq, MUSHRA studio, ASH toolset/synthesis/worker-pool,
       theme, layout, undo-redo, preset-library, intro-screen, upmix71
   -->
-  <script src="js/targets-and-state.js?v=20261226-21"></script>
-  <script src="js/brir-fft-and-parsers.js?v=20261226-21"></script>
-  <script src="js/calculation-engine.js?v=20261226-21"></script>
-  <script src="js/pipeline-rendering.js?v=20261226-21"></script>
-  <script src="js/ui-wiring.js?v=20261226-21"></script>
-  <script src="js/main-corrections.js?v=20261226-21"></script>
-  <script src="js/graph-interaction.js?v=20261226-21"></script>
-  <script src="js/export-handlers.js?v=20261226-21"></script>
-  <script src="js/audio-engine.js?v=20261226-21"></script>
-  <script src="js/audio-controls.js?v=20261226-21"></script>
-  <script src="js/live-routing.js?v=20261226-21"></script>
-  <script src="js/briq-worklet.js?v=20261226-21"></script>
-  <script src="js/mushra-loudness-and-generation.js?v=20261226-21"></script>
-  <script src="js/mushra-audition.js?v=20261226-21"></script>
-  <script src="js/ash-toolset.js?v=20261226-21"></script>
-  <script src="js/ash-synthesis.js?v=20261226-21"></script>
-  <script src="vendor/ash-host/ash_host.js?v=20261226-21"></script>
-  <script src="js/ash-worker-pool.js?v=20261226-21"></script>
-  <script src="js/undo-redo.js?v=20261226-21"></script>
-  <script src="js/upmix71.js?v=20261226-21"></script>
-  <script src="js/upmix71-synth.js?v=20261226-21"></script>
+  <script src="js/targets-and-state.js?v=20261226-26"></script>
+  <script src="js/brir-fft-and-parsers.js?v=20261226-26"></script>
+  <script src="js/calculation-engine.js?v=20261226-26"></script>
+  <script src="js/pipeline-rendering.js?v=20261226-26"></script>
+  <script src="js/ui-wiring.js?v=20261226-26"></script>
+  <script src="js/main-corrections.js?v=20261226-26"></script>
+  <script src="js/graph-interaction.js?v=20261226-26"></script>
+  <script src="js/export-handlers.js?v=20261226-26"></script>
+  <script src="js/audio-engine.js?v=20261226-26"></script>
+  <script src="js/audio-controls.js?v=20261226-26"></script>
+  <script src="js/live-routing.js?v=20261226-26"></script>
+  <script src="js/briq-worklet.js?v=20261226-26"></script>
+  <script src="js/mushra-loudness-and-generation.js?v=20261226-26"></script>
+  <script src="js/mushra-audition.js?v=20261226-26"></script>
+  <script src="js/ash-toolset.js?v=20261226-26"></script>
+  <script src="js/ash-synthesis.js?v=20261226-26"></script>
+  <script src="vendor/ash-host/ash_host.js?v=20261226-26"></script>
+  <script src="js/ash-worker-pool.js?v=20261226-26"></script>
+  <script src="js/undo-redo.js?v=20261226-26"></script>
+  <script src="js/upmix71.js?v=20261226-26"></script>
+  <script src="js/upmix71-synth.js?v=20261226-26"></script>
   <script type="module">
     // Boot shim (ui-core: layout, islands, graph). The trunk glue only
     // exports init; served pages must call it. The WASM URL is versioned
     // too, so the service worker never pairs new glue with old WASM.
-    import init from "./vendor/ui-core/ui-core.js?v=20261226-21";
-    init({ module_or_path: "vendor/ui-core/ui-core_bg.wasm?v=20261226-21" });
+    import init from "./vendor/ui-core/ui-core.js?v=20261226-26";
+    init({ module_or_path: "vendor/ui-core/ui-core_bg.wasm?v=20261226-26" });
   </script>
   <script>
     // Disk app-shell cache (sw.js): repeat loads serve versioned scripts /
