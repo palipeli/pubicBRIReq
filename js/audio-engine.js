@@ -543,6 +543,7 @@
         // Live-input readout shares this timer chain (js/live-routing.js):
         // one wake-up per meter frame instead of a second parallel chain.
         if (typeof window.__liveInputMeterTick === "function") window.__liveInputMeterTick(ts);
+        if (isPlaying) detectAndRecoverWedge(ts);
 
         // 2. Playback spectrum, drawn from its own animation frames (graph
         // only: no extra wake-ups on the Live and MUSHRA tabs).

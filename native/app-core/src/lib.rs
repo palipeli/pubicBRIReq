@@ -36,6 +36,7 @@ pub mod mushra;
 pub mod parsers;
 #[cfg(not(feature = "idb"))]
 pub mod undo;
+pub mod wedge;
 
 #[no_mangle]
 pub extern "C" fn abi_version() -> u32 {
@@ -186,8 +187,8 @@ pub extern "C" fn bell_bias(f: f64, f0: f64, gain_db: f64, q: f64) -> f64 {
 
 // ---------------------------------------------------------------------------
 // Live-routing decisions (js/live-routing.js). JS owns timers, DOM and
-// device calls; these pure predicates mirror maybeAutoSuspendContext and
-// the classification half of detectAndRecoverWedge.
+// device calls; this pure predicate mirrors maybeAutoSuspendContext. The wedge
+// detector is in wedge.rs.
 // ---------------------------------------------------------------------------
 
 /// maybeAutoSuspendContext gate: returns 1 when the context should be
@@ -207,82 +208,6 @@ pub extern "C" fn should_auto_suspend(
         return 0;
     }
     1
-}
-
-// Wedge detector actions.
-pub const WEDGE_RESET: i32 = 0; // reset detector state, no recovery
-pub const WEDGE_SEED: i32 = 1; // first running sample: seed timestamps, wait
-pub const WEDGE_WAIT: i32 = 2; // stuck sample counted, recovery not yet due
-pub const WEDGE_TRIGGER: i32 = 3; // stuck confirmed: run recovery ladder
-
-/// Classification half of detectAndRecoverWedge (state stays in JS).
-/// Inputs:
-/// - gate_open: shouldFlow && ctx present && not closed && not autoSuspended
-/// - state_code: 0 running, 1 suspended/interrupted, 2 other/closed
-/// - advanced: ctx.currentTime - lastTime (valid when has_last && running)
-/// - has_last: lastTime was set
-/// - wall_delta_ms: wall clock since previous sample (0 if none)
-/// - out_ts_delta: outputTimestamp.contextTime delta, or NaN when the
-///   1 s-spaced check does not apply / timestamp unavailable
-/// - stuck_count: current consecutive-stuck count (JS-owned)
-/// - recovery_busy: recovery in flight / ladder running
-/// - since_recovery_ms: wall since last recovery trigger (large if never)
-/// Output action as above. JS applies the same state writes as before:
-/// suspended/interrupted records lastTime=now + clears lastContextTime;
-/// running with no last seeds timestamps and waits; every sampled tick
-/// updates wedgeLastSampleTs and increments/resets the stuck counter
-/// according to `stuck` semantics encoded in the return: TRIGGER means
-/// count reached >= 2 with no recovery busy and >= 8 s elapsed (JS then
-/// logs + marks sinkNeedsRebind + requests recovery, exactly as before).
-#[no_mangle]
-#[allow(clippy::too_many_arguments)]
-pub extern "C" fn wedge_decide(
-    gate_open: i32,
-    state_code: i32,
-    has_last: i32,
-    advanced: f64,
-    wall_delta_ms: f64,
-    out_ts_delta: f64,
-    stuck_count: i32,
-    recovery_busy: i32,
-    since_recovery_ms: f64,
-) -> i32 {
-    if gate_open == 0 {
-        return WEDGE_RESET;
-    }
-    let stuck: bool;
-    match state_code {
-        1 => {
-            stuck = true;
-        }
-        0 => {
-            if has_last == 0 {
-                return WEDGE_SEED;
-            }
-            if advanced < 0.05 {
-                stuck = true;
-            } else if wall_delta_ms >= 400.0 && out_ts_delta.is_finite() && out_ts_delta < 0.02 {
-                stuck = true;
-            } else {
-                stuck = false;
-            }
-        }
-        _ => return WEDGE_RESET,
-    }
-    if !stuck {
-        return WEDGE_RESET;
-    }
-    // JS increments the counter, then requires >= 2 samples.
-    if stuck_count + 1 < 2 {
-        return WEDGE_WAIT;
-    }
-    if recovery_busy != 0 {
-        return WEDGE_WAIT;
-    }
-    if since_recovery_ms < 8000.0 {
-        return WEDGE_WAIT;
-    }
-    WEDGE_TRIGGER
 }
 
 // ---------------------------------------------------------------------------
@@ -362,16 +287,6 @@ mod tests {
         assert!((v - 3.0).abs() < 1e-12, "{v}");
         let b = bell_bias(1000.0, 1000.0, 5.0, 1.25);
         assert!((b - 5.0).abs() < 1e-12, "{b}");
-    }
-
-    #[test]
-    fn wedge_gates() {
-        assert_eq!(wedge_decide(0, 0, 1, 1.0, 1000.0, 1.0, 5, 0, 99999.0), WEDGE_RESET);
-        assert_eq!(wedge_decide(1, 0, 0, 0.0, 0.0, f64::NAN, 0, 0, 0.0), WEDGE_SEED);
-        assert_eq!(wedge_decide(1, 0, 1, 0.01, 1000.0, 1.0, 1, 0, 99999.0), WEDGE_TRIGGER);
-        assert_eq!(wedge_decide(1, 0, 1, 0.01, 1000.0, 1.0, 0, 0, 99999.0), WEDGE_WAIT);
-        assert_eq!(wedge_decide(1, 0, 1, 0.01, 1000.0, 1.0, 3, 0, 100.0), WEDGE_WAIT);
-        assert_eq!(wedge_decide(1, 1, 0, 0.0, 0.0, f64::NAN, 3, 0, 99999.0), WEDGE_TRIGGER);
     }
 
     #[test]

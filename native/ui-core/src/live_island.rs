@@ -916,7 +916,7 @@ async fn refresh_device_lists(window: &Window) {
 }
 
 // ---------------------------------------------------------------------------
-// 1 Hz tick (wedge detector + auto-suspend stay JS; details/labels here).
+// 1 Hz tick (auto-suspend and clock reading stay JS; details/labels here).
 // ---------------------------------------------------------------------------
 
 fn tick(window: &Window) {
@@ -1014,6 +1014,9 @@ pub fn init(window: &Window) -> bool {
                         obj_get(&ael, "paused").as_bool().unwrap_or(true)
                     };
                     let ls = live_state(&w2);
+                    if let Some(ls) = &ls {
+                        obj_set(ls, "devicesChangedTs", &js_sys::Date::now().into());
+                    }
                     let want = ls
                         .as_ref()
                         .map(|l| js_truthy(&obj_get(l, "wantActive")))

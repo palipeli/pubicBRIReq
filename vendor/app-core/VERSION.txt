@@ -2,4 +2,4 @@ app-core WASM core (undo hash, live-routing decisions, MUSHRA bias math, share-l
 source: native/app-core/ (Rust, wasm32-unknown-unknown)
 variants: app-core.wasm (scalar, raw extern C), idb/app_core_bg.wasm (wasm-bindgen/rexie glue in idb/)
 rustc: rustc 1.100.1 (20ddd0171 2026-11-25)
-built: 2026-12-25T21:00:04Z
+built: 2026-12-26T04:37:02Z

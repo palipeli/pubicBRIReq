@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // app-core oracle: vendor/app-core exports vs JS transcriptions of the
-// original js/ logic (bias math, auto-suspend predicate, wedge decision
-// classification) + property/golden checks for hash128 and base64url
+// original js/ logic (bias math, auto-suspend predicate, wedge
+// detector) + property/golden checks for hash128 and base64url
 // (vs Node Buffer base64url + JS b64urlEncode/Decode semantics).
 // Run: node tests/app-core.mjs
 import { readFileSync } from "node:fs";
@@ -50,42 +50,20 @@ function jsShouldSuspend(ctxRunning, prefOn, liveActive, paused, idleMs) {
   }
   check("should_auto_suspend truth table (80 cases)", ok);
 }
-// ---------- wedge decision ----------
-// JS transcription of the classification in detectAndRecoverWedge,
-// returning the same action codes (RESET/WAIT/TRIGGER) with JS-owned
-// stuck_count passed in (pre-increment value).
-function jsWedge(gateOpen, stateCode, hasLast, advanced, wallDelta, outTsDelta, stuckCount, busy, sinceRecovery) {
-  if (!gateOpen) return 0;
-  let stuck = false;
-  if (stateCode === 1) stuck = true;
-  else if (stateCode === 0) {
-    if (!hasLast) return 1; // SEED
-    if (advanced < 0.05) stuck = true;
-    else if (wallDelta >= 400 && isFinite(outTsDelta) && outTsDelta < 0.02) stuck = true;
-  } else return 0;
-  if (!stuck) return 0;
-  if (stuckCount + 1 < 2) return 2; // WAIT (stuck counted)
-  if (busy) return 2;
-  if (sinceRecovery < 8000) return 2;
-  return 3; // TRIGGER
-}
+// ---------- wedge detector ----------
 {
-  let ok = true, bad = "";
-  const combos = [];
-  for (const gate of [0, 1]) for (const sc of [0, 1, 2]) for (const hl of [0, 1])
-    for (const adv of [0, 0.01, 0.049, 0.05, 0.5, 2])
-      for (const wd of [0, 399, 400, 1000])
-        for (const otd of [NaN, 0.01, 0.019, 0.02, 0.5])
-          for (const cnt of [0, 1, 2, 5])
-            for (const busy of [0, 1])
-              for (const since of [0, 7999, 8000, 99999])
-                combos.push([gate, sc, hl, adv, wd, otd, cnt, busy, since]);
-  for (const c of combos) {
-    const got = ex.wedge_decide(...c);
-    const want = jsWedge(...c);
-    if (got !== want) { ok = false; bad = `${c} got ${got} want ${want}`; break; }
-  }
-  check(`wedge_decide truth table (${combos.length} cases)`, ok, bad);
+  // Time to the first trigger (3) after 2 s of healthy audio, 250 ms samples.
+  const trigger = (clock) => {
+    ex.wedge_reset();
+    for (let t = 0; t < 12000; t += 250) {
+      const [context, output] = t < 2000 ? [t / 1000 + 1, t / 1000 + 1] : clock(t);
+      if (ex.wedge_sample(t, 1, 0, context, output, 0.01) === 3) return t - 2000;
+    }
+    return null;
+  };
+  const got = [() => [3, 3], (t) => [t / 1000 + 1, 3], (t) => [3 + (t - 2000) * 2e-4, NaN], (t) => [t / 1000 + 1, 0]].map(trigger);
+  check("wedge detector: frozen, output frozen, 20% speed, healthy",
+    got[0] <= 750 && got[1] <= 750 && got[2] <= 2500 && got[3] === null, String(got));
 }
 // ---------- hash128 ----------
 function rustHash(str) {

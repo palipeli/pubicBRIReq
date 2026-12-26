@@ -141,6 +141,9 @@ impl Recorder {
             .save
             .class_list()
             .toggle_with_force("hidden", on || self.stored(NAME_KEY).is_none());
+        // The rail's Live dot; not while starting or saving.
+        let recording = on && !self.busy.get();
+        let _ = call_method(&dom::window_js(&self.window), "setLiveRecording", &[recording.into()]);
     }
 
     /// A copy of the live input's track, or the selected input opened for this.

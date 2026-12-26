@@ -77,6 +77,23 @@ def main():
                         check(f"{path} {fmt}: no dropped samples", worst < 1e-3, f"{worst:.1e}")
                     page.wait_for_timeout(300)
                     check(f"{path} {fmt}: worker gone", not workers())
+                dot = lambda: page.evaluate("document.getElementById('uiTabBtn-live').dataset.signal || ''")
+                blinks = lambda: page.evaluate("""async () => {
+                    const dot = document.querySelector('#uiTabBtn-live .live-dot'), seen = new Set();
+                    for (let i = 0; i < 30; i++) { seen.add(dot.style.opacity); await new Promise(r => setTimeout(r, 40)); }
+                    return seen.has('0') && seen.has('1');
+                }""")
+                check(f"{path}: dot blinks for processing", dot() == "processing" and blinks(), dot())
+                page.click("#recToggleBtn")
+                page.wait_for_timeout(700)
+                check(f"{path}: dot blinks for recording while processing", dot() == "recording" and blinks(), dot())
+                page.click("#liveInputToggleBtn")
+                page.wait_for_timeout(300)
+                check(f"{path}: dot blinks for recording alone", dot() == "recording" and blinks(), dot())
+                with page.expect_download():
+                    page.click("#recToggleBtn")
+                page.wait_for_timeout(300)
+                check(f"{path}: dot idle afterwards", dot() == "" and not blinks(), dot())
                 check(f"{path}: no page errors", not errors, "; ".join(errors))
                 page.context.close()
             browser.close()

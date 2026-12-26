@@ -980,10 +980,13 @@ function appShouldAutoSuspend(ctxRunning, prefOn, liveActive, paused, idleMs) {
   if (!ex || typeof ex.should_auto_suspend !== "function") return null;
   return ex.should_auto_suspend(ctxRunning ? 1 : 0, prefOn ? 1 : 0, liveActive ? 1 : 0, paused ? 1 : 0, idleMs) !== 0;
 }
-function appWedgeDecide(gateOpen, stateCode, hasLast, advanced, wallDeltaMs, outTsDelta, stuckCount, recoveryBusy, sinceRecoveryMs) {
-  const ex = appCoreEx();
-  if (!ex || typeof ex.wedge_decide !== "function") return null;
-  return ex.wedge_decide(gateOpen ? 1 : 0, stateCode, hasLast ? 1 : 0, advanced, wallDeltaMs, outTsDelta, stuckCount, recoveryBusy ? 1 : 0, sinceRecoveryMs);
+// Wedge detector (app-core wedge.rs): 0 flows, 1 no verdict, 2 stuck, 3 recover now.
+function appWedgeSample(nowMs, gate, stateCode, contextTime, outputTime, bufferSeconds) {
+  return appCoreEx()?.wedge_sample(nowMs, gate, stateCode, contextTime, outputTime, bufferSeconds) ?? null;
+}
+function appWedgeRecovered(nowMs) { appCoreEx()?.wedge_recovered(nowMs); }
+function appWedgeRetryWaitMs(attempt, sinceChangeMs, canRecreate) {
+  return appCoreEx()?.wedge_retry_wait_ms(attempt, sinceChangeMs, canRecreate ? 1 : 0) ?? null;
 }
 // R3 live-routing decisions (app-core live module). Same bootstrap
 // convention as above: null means core unavailable -> caller defaults

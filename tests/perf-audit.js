@@ -98,7 +98,6 @@
  *     sinkNeedsRebind: liveRoutingState.sinkNeedsRebind,
  *     autoSuspended: liveRoutingState.autoSuspended,
  *     wedgeStage: liveRoutingState.wedgeStage,
- *     wedgeStuckCount: liveRoutingState.wedgeStuckCount,
  *     engine: audioEngine.engineInfo,
  *     wedgeLogTail: (window.dumpWedgeLog ? dumpWedgeLog().slice(-25) : "unavailable"),
  *   };

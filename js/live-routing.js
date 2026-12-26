@@ -35,16 +35,14 @@
       recoveryPending: false,
       wedgeLog: [],
       wedgeStage: 0,
-      wedgeStuckCount: 0,
-      wedgeSilentCount: 0,
-      wedgeLastTime: null,
-      wedgeLastContextTime: null,
       wedgeLastSampleTs: 0,
-      wedgeLastRecoveryTs: 0,
       wedgeRecoveryInFlight: false,
+      wedged: false,
+      recording: false,
       lastRecreateTs: 0,
       outputPresentPrev: true,
       outputAppearedTs: 0,
+      devicesChangedTs: 0,
       lastInputActiveTs: 0,
       gestureResumeArmed: false,
       inputLabel: "",
@@ -85,14 +83,14 @@
     // operation and ctx state transition, persisted to localStorage so a
     // wedged session can be pasted/dumped via dumpWedgeLog() in the console.
     function persistWedgeLog() {
-      try { localStorage.setItem("pubic.wedge.v1", JSON.stringify(liveRoutingState.wedgeLog.slice(-200))); } catch (_) {}
+      try { localStorage.setItem("pubic.wedge.v1", JSON.stringify(liveRoutingState.wedgeLog)); } catch (_) {}
     }
 
     function wedgeLog(kind, data) {
       const entry = { t: new Date().toISOString(), kind, ...(data || {}) };
       const log = liveRoutingState.wedgeLog;
       log.push(entry);
-      if (log.length > 300) log.splice(0, log.length - 300);
+      if (log.length > 200) log.shift();
       // Persist ALL kinds (throttled 1/s): filtering kinds here previously
       // discarded exactly the evidence needed from a wedged session.
       const now = Date.now();
@@ -146,27 +144,54 @@
 
     function liveEl(id) { return document.getElementById(id); }
 
-    // Rail Live icon: the dot blinks red while live audio is processed.
-    // syncLiveIcon runs on start, stop and context state changes; the flips
-    // ride on the meter loop, sharing its redraws instead of adding a timer
-    // or a CSS animation (which redraws every display frame).
+    // Rail Live icon: the dot blinks yellow during an audio wedge, else red
+    // while recording, else green while live audio is processed. The flips
+    // ride on the meter loop, sharing its redraws instead of a CSS animation
+    // (which redraws every display frame); a timer runs only without live
+    // input, when no meter loop ticks (recording alone, engine restart).
+    const LIVE_BLINK_MS = 160;
     let liveBlinkDot = null;
     let liveBlinkTs = 0;
     let liveBlinkOn = true;
+    let liveBlinkTimer = null;
     function syncLiveIcon() {
       const btn = liveEl("uiTabBtn-live");
       const dot = btn?.querySelector(".live-dot");
       if (!dot) return;
-      const on = isLiveInputActive() && audioEngine.ctx?.state === "running";
-      btn.classList.toggle("is-processing", on);
-      liveBlinkDot = on && !matchMedia("(prefers-reduced-motion: reduce)").matches ? dot : null;
+      const live = isLiveInputActive();
+      const signal = liveRoutingState.wedged ? "wedge"
+        : liveRoutingState.recording ? "recording"
+        : live && audioEngine.ctx?.state === "running" ? "processing" : "";
+      if (signal) btn.dataset.signal = signal;
+      else delete btn.dataset.signal;
+      liveBlinkDot = signal && !matchMedia("(prefers-reduced-motion: reduce)").matches ? dot : null;
       if (!liveBlinkDot) { liveBlinkOn = true; dot.style.opacity = ""; }
+      const needTimer = !!liveBlinkDot && !live;
+      if (needTimer && !liveBlinkTimer) {
+        liveBlinkTimer = setInterval(() => tickLiveIcon(performance.now()), LIVE_BLINK_MS);
+      } else if (!needTimer && liveBlinkTimer) {
+        clearInterval(liveBlinkTimer);
+        liveBlinkTimer = null;
+      }
     }
     function tickLiveIcon(ts) {
-      if (!liveBlinkDot || ts - liveBlinkTs < 160) return;
+      // Half a period of slack: timers may fire slightly early.
+      if (!liveBlinkDot || ts - liveBlinkTs < (liveBlinkTimer ? LIVE_BLINK_MS / 2 : LIVE_BLINK_MS)) return;
       liveBlinkTs = ts;
       liveBlinkOn = !liveBlinkOn;
       liveBlinkDot.style.opacity = liveBlinkOn ? "1" : "0";
+    }
+
+    function setLiveWedged(on) {
+      if (liveRoutingState.wedged === on) return;
+      liveRoutingState.wedged = on;
+      syncLiveIcon();
+    }
+
+    // Called by the recorder (ui-core recorder.rs).
+    function setLiveRecording(on) {
+      liveRoutingState.recording = on;
+      syncLiveIcon();
     }
 
     function setLiveRoutingStatus(text, live) {
@@ -359,6 +384,19 @@
       }
     }
 
+    // Chromium drops its output stream on suspend and opens a new one on
+    // resume: the only way to restart the default output, where there is no
+    // other sink to switch to.
+    async function restartOutputStream() {
+      const ctx = audioEngine.ctx;
+      wedgeLog("stream-restart", { state: ctx.state });
+      liveRoutingState.sinkTransitionInFlight = true;
+      try {
+        await Promise.race([ctx.suspend(), liveSleep(500)]);
+      } catch (_) {}
+      return doResume();
+    }
+
     // Ground-truth flow probe: state running AND currentTime advancing AND
     // (when available) getOutputTimestamp().contextTime advancing. Moving
     // analysers prove nothing about the sink (they are pre-destination).
@@ -463,6 +501,9 @@
         liveRoutingState.recoveryPending = true;
         return liveRoutingState.recoveryPromise;
       }
+      // Starting live input runs the ladder too, but nothing is wedged then.
+      if (liveRoutingState.sinkNeedsRebind && !reason.startsWith("start")
+        && (liveRoutingState.active || (!audioEl.paused && !audioEl.ended))) setLiveWedged(true);
       const p = enqueueSinkOp(`ladder:${reason}`, () => runRecoveryLadder(reason));
       liveRoutingState.recoveryPromise = p;
       p.finally(() => {
@@ -508,7 +549,6 @@
       wedgeLog("recovery-start", { reason, forceRebind, state: ctx0.state, sinkId: ctx0.sinkId || "" });
       let verified = false;
       try {
-        const backoffs = [700, 1400];
         for (let attempt = 1; attempt <= 3 && !verified; attempt++) {
           const ctx = audioEngine.ctx;
           if (!ctx || ctx.state === "closed") break;
@@ -549,6 +589,10 @@
               sinkTimedOut = !!r2.timedOut;
               await healAfterFail(r2);
             }
+          } else if (!tgt && ctx.state === "running" && (attempt > 1 || /^(detector|manual|wedge)/.test(reason))) {
+            liveRoutingState.wedgeStage = 2;
+            const r = await restartOutputStream();
+            if (r.timedOut) resumeTimedOut = true;
           }
           const v = await probeFlow(`attempt-${attempt}`, 300);
           verified = !!v.ok;
@@ -557,7 +601,13 @@
             wedgeLog("ladder-timeout-escalate", { attempt, sinkTimedOut, resumeTimedOut });
             break;
           }
-          if (!verified && attempt < 3) await liveSleep(backoffs[attempt - 1]);
+          if (!verified && attempt < 3) {
+            const canRecreate = liveRoutingState.active && Date.now() - (liveRoutingState.lastRecreateTs || 0) >= 10000
+              && (audioEl.paused || !!audioEngine.mediaSourceIsDummy);
+            const wait = appWedgeRetryWaitMs(attempt, Date.now() - liveRoutingState.devicesChangedTs, canRecreate) ?? 700;
+            if (wait < 0) break;
+            await liveSleep(wait);
+          }
         }
         if (!verified) {
           const shouldFlow = liveRoutingState.active || !audioEl.paused;
@@ -570,6 +620,7 @@
         liveRoutingState.inRecoveryLadder = false;
         liveRoutingState.wedgeStage = verified ? 0 : liveRoutingState.wedgeStage;
         if (!verified) liveRoutingState.sinkNeedsRebind = true;
+        setLiveWedged(!verified && (liveRoutingState.active || (!audioEl.paused && !audioEl.ended)));
         wedgeLog("recovery-end", { reason, verified, durMs: Date.now() - started, state: audioEngine.ctx?.state || null, sinkId: audioEngine.ctx?.sinkId || "" });
         updateLiveLatencyReadout();
       }
@@ -1161,82 +1212,31 @@
       return requestAudioRecovery("wedge-manual");
     }
 
-    // Called every 1 s from the details interval (and directly by tests).
-    // Wedge = audio should be flowing but is not, in any of three guises:
-    //   a) ctx suspended/interrupted (incl. the state a FAILED Chromium
-    //      setSinkId leaves behind) while live/file should be playing;
-    //   b) ctx "running" but currentTime frozen (renderer stopped);
-    //   c) currentTime advancing but getOutputTimestamp().contextTime
-    //      frozen (destination not pulling frames).
-    // Two consecutive stuck samples trigger the coordinator ladder.
-    // Wedge classification lives in app-core (wedge_decide); JS owns the
-    // detector state writes, logging and the recovery ladder.
-    function detectAndRecoverWedge() {
+    // Wedge = audio should be flowing but is not: the ctx is suspended (also
+    // left behind by a FAILED Chromium setSinkId), or its clock or its output
+    // clock stands still or crawls. app-core wedge.rs decides; this reads the
+    // clocks. Called from the meter loop, which runs anyway while audio plays,
+    // and once a second by ui-core in case that loop stopped.
+    function detectAndRecoverWedge(ts = performance.now()) {
+      if (Math.abs(ts - liveRoutingState.wedgeLastSampleTs) < 240) return;
+      liveRoutingState.wedgeLastSampleTs = ts;
       const ctx = audioEngine.ctx;
+      const busy = liveRoutingState.recoveryPromise || liveRoutingState.inRecoveryLadder || liveRoutingState.sinkTransitionInFlight;
       const shouldFlow = liveRoutingState.active || (!audioEl.paused && !audioEl.ended);
-      const reset = () => {
-        liveRoutingState.wedgeStuckCount = 0;
-        liveRoutingState.wedgeLastTime = null;
-        liveRoutingState.wedgeLastContextTime = null;
-        liveRoutingState.wedgeLastSampleTs = 0;
-      };
-      const gateOpen = shouldFlow && !!ctx && ctx.state !== "closed" && !liveRoutingState.autoSuspended;
-      if (!gateOpen) {
-        reset();
-        return;
-      }
-      const wallNow = performance.now();
-      const wallDelta = liveRoutingState.wedgeLastSampleTs ? wallNow - liveRoutingState.wedgeLastSampleTs : 0;
-      const stateCode = ctx.state === "running" ? 0 : (ctx.state === "suspended" || ctx.state === "interrupted") ? 1 : 2;
-      const hasLast = liveRoutingState.wedgeLastTime != null;
-      const advanced = stateCode === 0 && hasLast ? ctx.currentTime - liveRoutingState.wedgeLastTime : 0;
-      // The ~1 s output-timestamp check reads (and stores) contextTime
-      // exactly as before; only the classification moved to app-core.
-      let outTsDelta = NaN;
-      if (stateCode === 0 && hasLast && advanced >= 0.05 && wallDelta >= 400) {
-        try {
-          const ct = ctx.getOutputTimestamp().contextTime;
-          const lastCt = liveRoutingState.wedgeLastContextTime;
-          liveRoutingState.wedgeLastContextTime = ct;
-          if (lastCt != null) outTsDelta = ct - lastCt;
-        } catch (_) {}
-      }
-      const busy = !!(liveRoutingState.wedgeRecoveryInFlight || liveRoutingState.recoveryPromise || liveRoutingState.inRecoveryLadder);
-      const sinceRecovery = Date.now() - (liveRoutingState.wedgeLastRecoveryTs || 0);
-      let action = null;
-      if (typeof appWedgeDecide === "function") {
-        action = appWedgeDecide(true, stateCode, hasLast, advanced, wallDelta, outTsDelta, liveRoutingState.wedgeStuckCount || 0, busy, sinceRecovery);
-      }
-      if (action === null || action === undefined) return; // app-core down: reset-on-next-sample is unsafe without a classifier, skip this tick
-      if (action === 0) { // RESET (not stuck / unusable state)
-        reset();
-        return;
-      }
-      if (action === 1) { // SEED (first running sample)
-        liveRoutingState.wedgeLastTime = ctx.currentTime;
-        liveRoutingState.wedgeLastSampleTs = wallNow;
-        try { liveRoutingState.wedgeLastContextTime = ctx.getOutputTimestamp().contextTime; } catch (_) { liveRoutingState.wedgeLastContextTime = null; }
-        return;
-      }
-      // WAIT (stuck counted) or TRIGGER: apply the sampled-state writes.
-      if (stateCode === 1) {
-        liveRoutingState.wedgeLastTime = ctx.currentTime;
-        liveRoutingState.wedgeLastContextTime = null;
+      const gate = busy ? 2 : shouldFlow && ctx && !liveRoutingState.autoSuspended ? 1 : 0;
+      let verdict;
+      if (gate === 1) {
+        const stateCode = ctx.state === "running" ? 0 : ctx.state === "closed" ? 2 : 1;
+        verdict = appWedgeSample(ts, gate, stateCode, ctx.currentTime, ctx.getOutputTimestamp?.().contextTime ?? NaN, ctx.baseLatency ?? 0);
       } else {
-        liveRoutingState.wedgeLastTime = ctx.currentTime;
+        verdict = appWedgeSample(ts, gate, 0, 0, 0, 0);
       }
-      liveRoutingState.wedgeLastSampleTs = wallNow;
-      liveRoutingState.wedgeStuckCount = (liveRoutingState.wedgeStuckCount || 0) + 1;
-      if (action !== 3) return;
-      // TRIGGER: recovery ladder (busy/8 s gates already applied by the
-      // classifier; re-checked here as before).
-      if (liveRoutingState.wedgeRecoveryInFlight || liveRoutingState.recoveryPromise || liveRoutingState.inRecoveryLadder) return;
-      const ts = Date.now();
-      if (ts - (liveRoutingState.wedgeLastRecoveryTs || 0) < 8000) return;
-      liveRoutingState.wedgeLastRecoveryTs = ts;
-      wedgeLog("detector-trigger", { state: ctx.state, sinkId: ctx.sinkId || "", count: liveRoutingState.wedgeStuckCount });
+      if (verdict === 0) setLiveWedged(false);
+      else if (verdict >= 2) setLiveWedged(true);
+      if (verdict !== 3) return;
+      wedgeLog("detector-trigger", { state: ctx.state, sinkId: ctx.sinkId || "" });
       liveRoutingState.sinkNeedsRebind = true;
-      requestAudioRecovery("detector");
+      requestAudioRecovery("detector").finally(() => appWedgeRecovered(performance.now()));
     }
 
     // Live details/labels: ui-core live_island.rs (window-registered).

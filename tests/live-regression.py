@@ -227,55 +227,30 @@ def main():
                   str(sink_res["afterReplug"]))
 
             # --- Wedge detector: frozen vs advancing clock (stubbed) ---
-            wedge_res = page.evaluate("""async () => {
-              const ctx = audioEngine.ctx;
-              const realCurrentTimeDesc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(ctx), 'currentTime');
-              let fakeTime = ctx.currentTime;
-              Object.defineProperty(ctx, 'currentTime', { get: () => fakeTime, configurable: true });
-              const prevActive = liveRoutingState.active;
-              const prevWant = liveRoutingState.wantActive;
-
-              // Frozen clock while "should flow" -> stuck counter rises (no
-              // recovery trigger called: we stop at count 1 to avoid side effects).
-              liveRoutingState.active = true;
-              liveRoutingState.wantActive = true;
-              liveRoutingState.wedgeStuckCount = 0;
-              liveRoutingState.wedgeLastTime = null;
-              liveRoutingState.wedgeStage = 0;
-              liveRoutingState.wedgeRecoveryInFlight = false;
-              liveRoutingState.wedgeLastRecoveryTs = Date.now(); // throttle real recovery
-              detectAndRecoverWedge(); // primes lastTime
-              detectAndRecoverWedge(); // stuck 1
-              const stuck1 = liveRoutingState.wedgeStuckCount;
-              // Advance clock: counter resets.
-              fakeTime += 1.0;
-              detectAndRecoverWedge();
-              const stuckAfterAdvance = liveRoutingState.wedgeStuckCount;
-
-              // Advancing clock never flags.
-              liveRoutingState.wedgeStuckCount = 0;
-              liveRoutingState.wedgeLastTime = null;
-              detectAndRecoverWedge(); // prime
-              fakeTime += 1.0;
-              detectAndRecoverWedge();
-              fakeTime += 1.0;
-              detectAndRecoverWedge();
-              const stuckAdvancing = liveRoutingState.wedgeStuckCount;
-
-              // Restore
-              if (realCurrentTimeDesc) Object.defineProperty(ctx, 'currentTime', realCurrentTimeDesc);
-              else delete ctx.currentTime;
-              liveRoutingState.active = prevActive;
-              liveRoutingState.wantActive = prevWant;
-              liveRoutingState.wedgeStuckCount = 0;
-              liveRoutingState.wedgeLastTime = null;
-              liveRoutingState.wedgeStage = 0;
-              liveRoutingState.wedgeRecoveryInFlight = false;
-              liveRoutingState.wedgeLastRecoveryTs = 0;
-              return { stuck1, stuckAfterAdvance, stuckAdvancing };
+            # Fault injection end to end: tests/wedge-bench.py.
+            wedge_res = page.evaluate("""() => {
+              const real = audioEngine.ctx, recover = requestAudioRecovery;
+              let now = performance.now() + 1e6, time = 1, triggers = 0;
+              const signal = () => document.getElementById('uiTabBtn-live').dataset.signal || '';
+              const run = (n, step) => { for (let i = 0; i < n; i++) { time += step; detectAndRecoverWedge(now += 250); } };
+              audioEngine.ctx = { state: 'running', sinkId: '', baseLatency: 0.01, get currentTime() { return time; },
+                getOutputTimestamp: () => ({ contextTime: time }) };
+              requestAudioRecovery = () => { triggers++; return new Promise(() => {}); };
+              appCoreEx().wedge_reset();
+              run(20, 0.25);
+              const healthy = { triggers, signal: signal() };
+              run(2, 0);
+              const frozen = { triggers, signal: signal() };
+              run(1, 0.25);
+              const flowing = signal();
+              audioEngine.ctx = real; requestAudioRecovery = recover;
+              appCoreEx().wedge_reset();
+              liveRoutingState.wedgeLastSampleTs = 0;
+              return { healthy, frozen, flowing };
             }""")
-            check("wedge detector counts frozen clock", wedge_res["stuck1"] == 1, str(wedge_res))
-            check("wedge detector resets on advancing clock", wedge_res["stuckAfterAdvance"] == 0 and wedge_res["stuckAdvancing"] == 0, str(wedge_res))
+            check("wedge detector ignores an advancing clock", wedge_res["healthy"] == {"triggers": 0, "signal": "processing"}, str(wedge_res))
+            check("wedge detector triggers on a frozen clock", wedge_res["frozen"] == {"triggers": 1, "signal": "wedge"}, str(wedge_res))
+            check("wedge signal clears when the clock advances", wedge_res["flowing"] == "processing", str(wedge_res))
 
             # --- Recovery coordinator: failed switch heal+retry, burst coalescing,
             # suspended-stuck detector escalation, manual failure keeps pref,
@@ -339,14 +314,14 @@ def main():
               const suspendedState = ctx.state;
               liveRoutingState.autoSuspended = false;
               liveRoutingState.active = true; liveRoutingState.wantActive = true;
-              liveRoutingState.wedgeStuckCount = 0; liveRoutingState.wedgeLastTime = null;
-              liveRoutingState.wedgeLastRecoveryTs = 0; liveRoutingState.wedgeStage = 0;
-              detectAndRecoverWedge();
-              const cnt1 = liveRoutingState.wedgeStuckCount;
-              detectAndRecoverWedge();
+              appCoreEx().wedge_reset();
+              for (let i = 0; i < 40 && !liveRoutingState.recoveryPromise; i++) await sleep(100);
+              const signal = () => document.getElementById('uiTabBtn-live').dataset.signal || '';
+              const wedgeSignal = signal();
               let recovered = false;
               for (let i = 0; i < 60 && !recovered; i++) { await sleep(100); recovered = ctx.state === 'running'; }
-              const det = { suspendedState, cnt1, recovered };
+              for (let i = 0; i < 60 && signal() === 'wedge'; i++) await sleep(100);
+              const det = { suspendedState, recovered, wedgeSignal, signalAfter: signal() };
 
               // D) Manual sink failure keeps the remembered device preference.
               saveLivePrefs(prefDac);
@@ -395,7 +370,6 @@ def main():
               navigator.mediaDevices.enumerateDevices = origEnum;
               saveLivePrefs({ outputDevice: null, outputLabel: '' });
               liveRoutingState.sinkNeedsRebind = false;
-              liveRoutingState.wedgeStuckCount = 0;
               liveRoutingState.autoSuspended = false;
               return { afterFail, afterSecond, burst, det, manual, flight };
             }""")
@@ -408,8 +382,10 @@ def main():
             check("devicechange burst coalesces to one cycle",
                   coord_res["burst"]["calls"] == ["", "dac-123"] and coord_res["burst"]["sink"] == "dac-123",
                   str(coord_res["burst"]))
+            check("live dot signals the wedge, then processing",
+                  coord_res["det"]["wedgeSignal"] == "wedge" and coord_res["det"]["signalAfter"] == "processing", str(coord_res["det"]))
             check("detector escalates suspended-stuck to running",
-                  coord_res["det"]["suspendedState"] == "suspended" and coord_res["det"]["cnt1"] == 1 and coord_res["det"]["recovered"] is True,
+                  coord_res["det"]["suspendedState"] == "suspended" and coord_res["det"]["recovered"] is True,
                   str(coord_res["det"]))
             check("manual sink failure keeps remembered device",
                   coord_res["manual"]["ok"] is False and coord_res["manual"]["keptDeviceId"] == "dac-123",
