@@ -1,22 +1,39 @@
     let ashGenerating = 0; // syntheses in progress
 
-    // Drop the reuse caches and dataset IRs after two minutes without a
-    // generation. Speaker sets are not edited afterwards: seconds do for them.
-    let ashReuseTimer = null;
+    // Makes Chrome collect what was let go, up to 200 MB of WASM memories, which it
+    // does not hurry to do: a large buffer whose pages are never touched. The first
+    // only starts a collection, the next ones end it.
+    function collectAshSoon() {
+      for (const ms of [200, 1500, 3000]) {
+        setTimeout(() => { try { new ArrayBuffer(96 * 1024 * 1024); } catch (_) {} }, ms);
+      }
+    }
+
+    // Ten seconds after a generation go the impulse responses of the datasets, 40 MB
+    // for a dense listener (the engine has its own grid of them, and another grid
+    // reloads them: ensureSofaIrLoaded), the idle workers and WebGPU, 60 MB. What
+    // edits reuse goes after two minutes without a generation. Speaker sets are not
+    // edited afterwards: seconds do for them.
+    let ashReuseTimer = null, ashSofaTimer = null;
+    function releaseAshLoads() {
+      if (ashGenerating) return; // its end schedules the next release
+      try { ashHost.releaseHelpers(); } catch (_) {}
+      releaseSofaIr(ashState.loadedListenerSofa);
+      releaseSofaIr(ashState.loadedRoomIr?.sofa);
+      collectAshSoon();
+    }
     function scheduleAshReuseRelease(delay = 120000) {
       clearTimeout(ashReuseTimer);
+      clearTimeout(ashSofaTimer);
+      ashSofaTimer = setTimeout(releaseAshLoads, Math.min(delay, 10000));
       ashReuseTimer = setTimeout(() => {
         if (ashGenerating) { scheduleAshReuseRelease(delay); return; }
+        ashReuseTimer = null;
         try { ashHost.releaseCaches(); } catch (_) {}
         releaseAshDatasetCaches();
-        // Reloaded from the parsed IDB cache (or the persisted user blob).
-        releaseSofaIr(ashState.loadedListenerSofa);
-        releaseSofaIr(ashState.loadedRoomIr?.sofa);
         releaseRoomSectors(ashState.loadedRoomIr);
         renewAshMainCore();
-        // What was let go, up to 200 MB of WASM memories, does not make Chrome
-        // collect it. A large buffer does; its pages are never touched.
-        setTimeout(() => { try { new ArrayBuffer(96 * 1024 * 1024); } catch (_) {} }, 200);
+        releaseAshLoads();
       }, delay);
     }
 
@@ -352,10 +369,10 @@
     syncAshLfAuto();
     fetchAshCatalog(false).catch(() => {});
 
-    // The room and listener datasets load on the first use of the Room or
-    // Surround panel (Generate and surround load them too), not at boot: a
-    // session with a finished BRIR never needs them, and the WASM memory they
-    // are parsed in and copied to cannot shrink again.
+    // The room and listener datasets load with the first setting changed in the
+    // Room panel (Generate and surround load them too), not at boot nor when the
+    // panels are only looked at: a session with a finished BRIR never needs them,
+    // and a personal HRTF takes over 100 MB while it is read.
     let ashDatasetsWanted = null;
     function wantAshDatasets() {
       if (!ashDatasetsWanted) {
@@ -374,8 +391,8 @@
     }
     // The session restore sets the selects too; that alone loads nothing.
     const ashOnlyRestoring = () => undoSuppressPoll && !ashDatasetsWanted;
-    document.querySelectorAll('[data-drawer-panel="room"], #upmix71Panel').forEach((el) => {
-      for (const kind of ["pointerdown", "focusin"]) el.addEventListener(kind, () => { wantAshDatasets(); }, { once: true, passive: true });
+    document.querySelectorAll('[data-drawer-panel="room"]').forEach((el) => {
+      el.addEventListener("change", (e) => { if (!undoSuppressPoll && e.target.type !== "file") wantAshDatasets(); });
     });
     // MUSHRA only needs the listener when it is an uploaded file.
     document.querySelectorAll("#uiTabBtn-mushra, #mushraStudioSection").forEach((el) => {
@@ -428,8 +445,7 @@
       const file = e.target.files?.[0];
       if (!file) return;
       try {
-        const buf = await file.arrayBuffer();
-        const sofa = await parseSofaArrayBuffer(buf, file.name);
+        const sofa = await parseSofaArrayBuffer(file, file.name);
         useUserSofa(sofa, file.name);
         if (typeof persistUploadedBlob === "function") persistUploadedBlob("userSofa", file);
         showToast(`Loaded local listener SOFA: ${file.name}`, "success");
@@ -443,13 +459,12 @@
       const file = e.target.files?.[0];
       if (!file) return;
       try {
-        const buf = await file.arrayBuffer();
         if (file.name.toLowerCase().endsWith(".sofa")) {
-          const sofa = await parseSofaArrayBuffer(buf, file.name);
+          const sofa = await parseSofaArrayBuffer(file, file.name);
           ashState.loadedRoomIr = { name: file.name, fs: sofa.fs, rt60: 0.4, sofa };
           document.getElementById("ashRoomStatusPill").textContent = `Custom SOFA (${sofa.nMeasurements} pts)`;
         } else {
-          const wav = await parseWavBuffer(buf);
+          const wav = await parseWavBuffer(await file.arrayBuffer());
           ashState.loadedRoomIr = { name: file.name, fs: wav.sampleRate, rt60: wav.numFrames / wav.sampleRate, channels: wav.fourCh };
           document.getElementById("ashRoomStatusPill").textContent = `Custom WAV (${wav.numFrames} smp)`;
         }

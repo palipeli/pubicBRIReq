@@ -1775,6 +1775,17 @@ pub extern "C" fn sofa_decode_f32(data_ptr: usize, data_len: i32, which: u32, ou
     sofa::sofa_decode_f32(data, which, out) as i32
 }
 
+/// `rows` measurements of Data.IR from `start` on, as f32 (sofa::sofa_ir_rows).
+#[no_mangle]
+pub extern "C" fn sofa_ir_rows(data_ptr: usize, data_len: i32, start: u32, rows: u32, out_ptr: usize, n_out: i32) -> i32 {
+    if data_ptr == 0 || out_ptr == 0 {
+        return 0;
+    }
+    let data = unsafe { core::slice::from_raw_parts(data_ptr as *const u8, n32(data_len)) };
+    let out = unsafe { sl_f32(out_ptr, n32(n_out)) };
+    sofa::sofa_ir_rows(data, start as u64, rows as u64, out) as i32
+}
+
 /// SOFA dataset decode as f64 (see sofa_decode_f32).
 #[no_mangle]
 pub extern "C" fn sofa_decode_f64(data_ptr: usize, data_len: i32, which: u32, out_ptr: usize, n_out: i32) -> i32 {

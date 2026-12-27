@@ -117,12 +117,19 @@ pub fn drop_edits() {
     state::with(|h| h.drop_edits());
 }
 
+/// End idle workers and WebGPU, about 60 MB. What edits of the last generation
+/// reuse stays; the next generation starts them again.
+#[wasm_bindgen(js_name = releaseHelpers)]
+pub fn release_helpers() {
+    gpu::stop();
+    pool::terminate_idle();
+}
+
 /// Free what is only kept to make the next generation fast, WebGPU and idle
 /// workers included.
 #[wasm_bindgen(js_name = releaseCaches)]
 pub fn release_caches() {
-    gpu::stop();
-    pool::terminate_idle();
+    release_helpers();
     state::with(|h| h.release());
 }
 

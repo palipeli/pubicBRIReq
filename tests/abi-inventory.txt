@@ -106,7 +106,7 @@ func wedge_recovered
 func wedge_reset
 func wedge_retry_wait_ms
 func wedge_sample
-# binary: vendor/ash-core/ash-core-simd.wasm (119 exports)
+# binary: vendor/ash-core/ash-core-simd.wasm (120 exports)
 func abi_version
 func align_pairs
 func align_sub_brir
@@ -218,6 +218,7 @@ func smooth_gaussian_octave
 func sofa_decode_f32
 func sofa_decode_f64
 func sofa_info
+func sofa_ir_rows
 func sos_filter_inplace
 func sos_filter_pair_inplace
 func sos_filtfilt_inplace
@@ -226,7 +227,7 @@ func wav_decode
 func wav_encode_4ch
 func wav_format_code
 func wav_info
-# binary: vendor/ash-host/ash_host_bg.wasm (33 exports)
+# binary: vendor/ash-host/ash_host_bg.wasm (34 exports)
 global __abort_handler
 func __externref_table_alloc
 func __externref_table_dealloc
@@ -248,6 +249,7 @@ func lufs
 memory memory
 func prewarm
 func releaseCaches
+func releaseHelpers
 func setCore
 func sharedMemoryModule
 func stageSources

@@ -98,6 +98,15 @@ let ashHost = (function(exports) {
     exports.releaseCaches = releaseCaches;
 
     /**
+     * End idle workers and WebGPU, about 60 MB. What edits of the last generation
+     * reuse stays; the next generation starts them again.
+     */
+    function releaseHelpers() {
+        wasm.releaseHelpers();
+    }
+    exports.releaseHelpers = releaseHelpers;
+
+    /**
      * The main-thread ash-core instance, and its compiled module for the workers.
      * @param {any} exports
      * @param {any} module

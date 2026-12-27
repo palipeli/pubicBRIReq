@@ -250,7 +250,7 @@
         const rec = typeof persistIdbGet === "function" ? await persistIdbGet("files", "userSofa") : null;
         const file = rec?.files?.[0];
         if (file && sofa.name && file.name === sofa.name) {
-          const reparsed = await parseSofaArrayBuffer(await file.blob.arrayBuffer(), file.name);
+          const reparsed = await parseSofaArrayBuffer(file.blob, file.name);
           sofa.irFlat = reparsed.irFlat;
           if (!sofa.sourcePositions && reparsed.sourcePositions) sofa.sourcePositions = reparsed.sourcePositions;
           return sofa;
@@ -551,8 +551,9 @@
     // parser (~30 MiB transient MEMFS heap + script load). No fallback:
     // ash-core is mandatory, failures throw. Normalization below is the
     // upstream sofa_normalise_source_positions port (unchanged).
-    async function parseSofaArrayBuffer(arrayBuffer, fileName = "file.sofa") {
-      const raw = await parseSofaMainWasm(arrayBuffer, fileName);
+    async function parseSofaArrayBuffer(source, fileName = "file.sofa") {
+      const raw = await parseSofaMainWasm(source, fileName);
+      collectAshSoon(); // the decoder's memory
       let sourcePositions = raw.sourcePositions;
       // Upstream sofa_normalise_source_positions: spherical, degrees,
       // azimuth 0..360, elevation clipped to -90..90.
@@ -956,7 +957,7 @@
       userSofaLoad = userSofaLoad || (async () => {
         const file = (await persistIdbGet("files", "userSofa"))?.files?.[0];
         if (!file) return;
-        const sofa = await parseSofaArrayBuffer(await file.blob.arrayBuffer(), file.name);
+        const sofa = await parseSofaArrayBuffer(file.blob, file.name);
         useUserSofa(sofa, file.name);
       })().catch((err) => {
         showToast(`Saved listener SOFA could not be read: ${err.message || err}`, "error");

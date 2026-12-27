@@ -93,14 +93,14 @@
           // SIMD-only build (scalar variants dropped).
           const simd = detectWasmSimd();
           if (!simd) throw new Error("briq requires WebAssembly SIMD (simd128) — please use a current browser");
-          const wasmUrl = new URL("vendor/briq/briq-simd.wasm?v=20261227-9", document.baseURI).href;
+          const wasmUrl = new URL("vendor/briq/briq-simd.wasm?v=20261227-10", document.baseURI).href;
           const resp = await fetch(wasmUrl);
           if (!resp.ok) throw new Error(`briq wasm fetch failed: ${resp.status}`);
           return {
             wasmBytes: await resp.arrayBuffer(),
             simd,
             relaxedSimd: detectWasmRelaxedSimd(),
-            processorUrl: new URL("js/briq-processor.js?v=20261227-9", document.baseURI).href
+            processorUrl: new URL("js/briq-processor.js?v=20261227-10", document.baseURI).href
           };
         })().catch((err) => {
           briqModuleError = err;

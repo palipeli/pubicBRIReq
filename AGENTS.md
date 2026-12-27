@@ -41,7 +41,7 @@ Non-negotiable while migrating:
 |---|---|
 | Live idle CPU ≤ 5% of one core | Browser Task Manager, 3×60 s median, live input running, conditions card recorded. Headless numbers are relative A/B only. |
 | Analyzer idle heap ≤ 80 MB | `usedJSHeapSize` idle-visible via `tests/perf-idle.py` (cross-check `performance.memory` in Live details). |
-| Total WASM ≤ 2.5 MB | Sum of shipped `.wasm` bytes under `vendor/` (raw, on disk). Now 10,197,141 B, of which 1,821,393 B is the recorder and 1.83 MB the spatial player, loaded only while used — over budget (ash-core 1.91 MB dominates; briq-surround 774 KB, ui-core 1.25 MB, app-core 559 KB); size reduction (serde_json footprint, ash-core hdf5) is the main remaining budget work. Report per-binary sizes every phase. Audit script: `tests/r7-budget.py`. |
+| Total WASM ≤ 2.5 MB | Sum of shipped `.wasm` bytes under `vendor/` (raw, on disk). Now 10,205,375 B, of which 1,821,393 B is the recorder and 1.83 MB the spatial player, loaded only while used — over budget (ash-core 1.91 MB dominates; briq-surround 774 KB, ui-core 1.25 MB, app-core 559 KB); size reduction (serde_json footprint, ash-core hdf5) is the main remaining budget work. Report per-binary sizes every phase. Audit script: `tests/r7-budget.py`. |
 | Boot ≤ 1.5 s warm | Warm-cache load → interactive per `tests/perf-idle.py` load scenario (navigation timing). |
 | Zero allocations / zero `postMessage` in steady-state live processing (isolated origin) | briq alloc-counter test (`native/briq` `alloc_guard_tests`) + processor code path audit; SAB/rayon paths only when `crossOriginIsolated` (R5). |
 
@@ -146,7 +146,7 @@ rows. Graph interaction (`js/graph-interaction.js`) is still JS.
 | Realtime WASM engine (briq program compiler + worklet bridge) | `js/briq-worklet.js`, processor `js/briq-processor.js`; Rust core `native/briq/` (compiler in `src/compiler.rs`), built to `vendor/briq/` by `native/mybrir/build.sh` (role-briq; `native/briq/build.sh` fallback) |
 | ASH catalog/SOFA/EQ-FIR fetching, sinc resampling | `js/ash-toolset.js` |
 | ASH catalog | built in (app-core), identical to the pinned upstream commit's files; only the Sync button downloads and parses them (app-core `src/csv.rs`) |
-| When room/listener datasets load (first use of the Room or Surround panel, Generate, surround on; never at boot) | `wantAshDatasets` in `js/ash-synthesis.js`; an uploaded SOFA by `loadPersistedUserSofa` in `js/ash-toolset.js`. WASM memory never shrinks: decode large files through `ashDecodeCore` (`js/ash-worker-pool.js`), not the main core |
+| When room/listener datasets load (first setting changed in the Room panel, Generate, surround on; never at boot, nor when a panel is only opened or clicked) | `wantAshDatasets` in `js/ash-synthesis.js`; an uploaded SOFA by `loadPersistedUserSofa` in `js/ash-toolset.js`. WASM memory never shrinks: decode large files through `ashDecodeCore` (`js/ash-worker-pool.js`), not the main core |
 | ASH synthesis pipeline (must follow upstream order) | Rust: `native/ash-host/src/synth.rs` (job, grid, room, EQ, render) + `grid.rs`/`room.rs`; `js/ash-synthesis.js` keeps inputs, progress, state and export |
 | Worker pool, job sharing, shared memory | `native/ash-host/src/{pool,shared,worker,state}.rs` → `vendor/ash-host/` via `native/ash-host/build.sh` (wasm-bindgen no-modules, global `ashHost`); set up in `js/ash-worker-pool.js` |
 | App-shell disk cache (service worker: cache-first for `?v=`-versioned scripts/WASM, SWR for unversioned vendor assets; `APP_ASSET_V` must stay in sync with the `index.html` cache-buster, bump both together) | `sw.js` (repo root) is **generated** by `native/sw-core/build.sh` from `native/sw-core/src/lib.rs` (embedded-wasm `initSync` glue — do not hand-edit; registration inline in `index.html` unchanged) |
@@ -374,7 +374,8 @@ on the GPU.
 A generation takes the tab from about 150 to 450-480 MB: the main engine grows
 to 70 MB and up to seven workers have engines of their own. Everything is given
 back by `scheduleAshReuseRelease` two minutes after the last one, or 5 s after a
-speaker set. Three rules, each once a leak of 40 to 190 MB:
+speaker set; the datasets' impulse responses, idle workers and WebGPU already after
+10 s (`releaseAshLoads`). Three rules, each once a leak of 40 to 190 MB:
 
 - Nothing may keep an ash-core instance but `ashMainCoreState.ex`: a promise that
   resolved to it held the first engine for ever.
@@ -419,3 +420,28 @@ resamples it, and it is not BlackHole, so the limiter comes on unless switched o
   (ash-host took 3.8 MB to patch one header of ash-core).
 - The fonts are cut to their text characters (no private-use icons, 0.2 instead of
   1 MB each). An icon from them needs a new subset.
+
+### Personal HRTF, measured 2026-12-27 (2.4.0 against 2.4.1)
+
+The owner's session: a 34 MB SOFA (10,226 directions, 40 MB decoded), AS-036, live
+input. The figures above never loaded a listener, so they missed all of this.
+
+| MB (`footprint`) | 2.4.0 | 2.4.1 |
+|---|---|---|
+| HRTF uploaded | 382-388 | 230-235 |
+| 16-20 s after a generation | 286-317 | 199-211 |
+| Reloaded, live input, 30 s | 112-122 | 109 |
+| Then a click in the Room panel | 411-424 | 108 |
+
+- The panels loaded the datasets on `pointerdown`/`focusin`, so looking was enough.
+- `sofa_info`/`sofa_decode_*` copied the file at each call; they now read it in place
+  (`Source`), `sofa_ir_rows` decodes in parts, and JS feeds the file in 4 MB pieces.
+  Decoded values are identical; the decoder needs 128 instead of 220 MB.
+- The analysis of a long BRIR leaves the main engine at 11 MB:
+  `renewAshMainCoreSoon` replaces it.
+- One untouched buffer only starts a collection; `collectAshSoon` allocates three.
+- Gate: `tests/hrtf-memory.py FILE.sofa` (2.4.0 fails it). BRIRs are bit-identical
+  with WebGPU off; with it on, an earlier start of the GPU gives its result
+  (-129 dB from the CPU's) already for the first one.
+- `tests/upmix-localization.py` does not run since before 2.4.0 (`computeRadix2FFT`
+  is gone).

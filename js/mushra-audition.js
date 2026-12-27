@@ -430,7 +430,7 @@
       const status = document.getElementById("mushraFixedSofaStatus");
       const lbl = document.getElementById("mushraFixedSofaLabel");
       try {
-        const sofa = await parseSofaArrayBuffer(await file.arrayBuffer(), file.name);
+        const sofa = await parseSofaArrayBuffer(file, file.name);
         sofa.loadedListenerKey = `user|${file.name}`;
         sofa.loadedKind = "sofa";
         mushraState.fixedUserSofa = { fileName: file.name, sofa };

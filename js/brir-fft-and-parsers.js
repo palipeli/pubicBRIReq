@@ -118,6 +118,7 @@
 
     function analyzeBrirSpectraAndTelemetry(_retried) {
       brirAnalysisPending = false;
+      renewAshMainCoreSoon();
       if (!state.brirLoaded || !state.brirRawChannels) {
         state.brirGridSpectra = null;
         state.brirTelemetry = null;

@@ -633,13 +633,12 @@
         const roomRec = await persistIdbGet("files", "customRoom");
         const roomFile = roomRec?.files?.[0];
         if (roomFile) {
-          const buf = await roomFile.blob.arrayBuffer();
           if (roomFile.name.toLowerCase().endsWith(".sofa")) {
-            const sofa = await parseSofaArrayBuffer(buf, roomFile.name);
+            const sofa = await parseSofaArrayBuffer(roomFile.blob, roomFile.name);
             ashState.loadedRoomIr = { name: roomFile.name, fs: sofa.fs, rt60: 0.4, sofa };
             document.getElementById("ashRoomStatusPill").textContent = `Custom SOFA (${sofa.nMeasurements} pts)`;
           } else {
-            const wav = await parseWavBuffer(buf);
+            const wav = await parseWavBuffer(await roomFile.blob.arrayBuffer());
             ashState.loadedRoomIr = { name: roomFile.name, fs: wav.sampleRate, rt60: wav.numFrames / wav.sampleRate, channels: wav.fourCh };
             document.getElementById("ashRoomStatusPill").textContent = `Custom WAV (${wav.numFrames} smp)`;
           }

@@ -2,7 +2,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue.svg" alt="License: AGPL-3.0"></a>
-  <img src="https://img.shields.io/badge/version-2.4.0-blue.svg" alt="Version 2.4.0">
+  <img src="https://img.shields.io/badge/version-2.4.1-blue.svg" alt="Version 2.4.1">
   <img src="https://img.shields.io/badge/build-cargo%20%2B%20trunk-dea584.svg" alt="Build: cargo + trunk (Rust/WASM cores ship prebuilt in vendor/)">
   <img src="https://img.shields.io/badge/core-Rust%20%E2%86%92%20WASM-dea584.svg" alt="Rust/WASM engine core">
   <img src="https://img.shields.io/badge/DSP-BRIQ%20Rust%2FWASM-dea584.svg" alt="BRIQ Rust/WASM DSP">
@@ -38,7 +38,12 @@ A single browser page with no runtime dependencies that calibrates your headphon
 
 Open the **Spatial** tab and import an `.ec3`, `.m4a` or `.mp4` file with E-AC-3 JOC audio. More in [Spatial player](#spatial-player).
 
-## What's new in 2.4.0
+## What's new in 2.4.1
+
+- **A personal HRTF no longer fills the memory:** with a 34 MB SOFA file, a click in the Room panel after a reload took the tab to over 400 MB. Now looking at the panel loads nothing (108 MB); the file is read when you change a Room setting or generate.
+- **Reading a SOFA file takes about half the memory,** and after a generation the tab is back near 210 MB in 16 seconds; it used to stay near 300 MB for two minutes. Quick edits stay quick (Apple M1, headless Chromium).
+
+From 2.4.0:
 
 - **Lighter live input:** with a BRIR and EQ, the tab settles at about 87 MB instead of 116 MB, and needs 8.5% of one core instead of 12.3% with the graph open, 5.4% instead of 6.4% in the background (Apple M1, headless Chromium).
 - **Less delay:** the BRIR convolver runs in step with the audio buffer and adds no latency of its own. From microphone to output: 34–41 ms instead of 46 ms on Interactive, 50 ms instead of 68 ms on Balanced, 68 ms instead of 92 ms on Playback.

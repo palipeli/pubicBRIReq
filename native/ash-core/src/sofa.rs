@@ -5,11 +5,11 @@
 //!
 //! Two-phase like the NPY decoder: `sofa_info` reports shapes/counts/attrs,
 //! then `sofa_decode_f32`/`sofa_decode_f64` extract one dataset per call.
-//! Each call re-opens the file from the caller's byte slice (copied into a
-//! Vec for hdf5-pure ownership); metadata reads stay cheap because the
-//! chunk cache is bounded (1 MiB default) and only headers are touched.
+//! `sofa_ir_rows` extracts the impulse responses a part at a time. Each call
+//! re-opens the file in the caller's bytes, without copying them: a listener
+//! has 35 MB and more, and WASM memory never shrinks. Only headers are read.
 
-use hdf5_pure::File;
+use hdf5_pure::{File, FormatError, Source};
 
 pub const SOFA_OK: i32 = 0;
 pub const SOFA_ERR_PARSE: i32 = 1;
@@ -20,8 +20,30 @@ pub const SOFA_DS_IR: u32 = 0;
 pub const SOFA_DS_POS: u32 = 1;
 pub const SOFA_DS_DELAY: u32 = 2;
 
+/// The caller's bytes, for the length of one call.
+struct Bytes(*const u8, usize);
+
+// SAFETY: read only, and no `File` outlives the call that opened it.
+unsafe impl Send for Bytes {}
+unsafe impl Sync for Bytes {}
+
+impl Source for Bytes {
+    fn len(&self) -> u64 {
+        self.1 as u64
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), FormatError> {
+        // SAFETY: made from a slice that is still borrowed (see above).
+        let data = unsafe { core::slice::from_raw_parts(self.0, self.1) };
+        let part = usize::try_from(offset).ok().and_then(|at| data.get(at..at.checked_add(buf.len())?));
+        buf.copy_from_slice(part.ok_or(FormatError::UnexpectedEof { expected: buf.len(), available: 0 })?);
+        Ok(())
+    }
+}
+
+/// The result must not be kept longer than `data`.
 fn open(data: &[u8]) -> Result<File, i32> {
-    File::from_bytes(data.to_vec()).map_err(|_| SOFA_ERR_PARSE)
+    File::from_source(Bytes(data.as_ptr(), data.len())).map_err(|_| SOFA_ERR_PARSE)
 }
 
 /// SOFA datasets are literal root-level names with dots ("Data.IR" is one
@@ -55,7 +77,9 @@ fn attr_str(file: &File, path: &str, name: &str) -> String {
 /// Info probe. meta f64[16] =
 /// [M, R, N, sampleRate, posElems, delayElems, delayNDims,
 ///  delayShape0, delayShape1, delayShape2, delayShape3,
-///  strsUsed, hasPos, hasDelay, 0, 0]
+///  strsUsed, hasPos, hasDelay, irRows, 0]
+/// irRows: how many measurements to ask `sofa_ir_rows` for at a time, 0 if the
+/// responses must be read whole.
 /// strs receives `Type` NUL `Units` NUL (truncated to capacity).
 pub fn sofa_info(data: &[u8], meta: &mut [f64], strs: &mut [u8]) -> i32 {
     let file = match open(data) {
@@ -117,7 +141,28 @@ pub fn sofa_info(data: &[u8], meta: &mut [f64], strs: &mut [u8]) -> i32 {
     meta[11] = used as f64;
     meta[12] = has_pos;
     meta[13] = has_delay;
+    meta[14] = if ir_shape.len() == 3 { ir_rows(&file, m, r * n) as f64 } else { 0.0 };
     SOFA_OK
+}
+
+/// About 1 MB of responses, in whole chunks of the file: a compressed chunk is
+/// unpacked once per read.
+fn ir_rows(file: &File, measurements: u64, row: u64) -> u64 {
+    let chunk = find_ds(file, "Data.IR").and_then(|ds| ds.chunk_shape()).ok().flatten();
+    let chunk = chunk.and_then(|c| c.first().copied()).unwrap_or(1).max(1);
+    let wanted = ((1 << 18) / row.max(1)).max(1);
+    (wanted.div_ceil(chunk) * chunk).min(measurements.max(1))
+}
+
+/// The responses of `rows` measurements from `start` on, as f32.
+pub fn sofa_ir_rows(data: &[u8], start: u64, rows: u64, out: &mut [f32]) -> bool {
+    let Ok(file) = open(data) else { return false };
+    let Ok(v) = find_ds(&file, "Data.IR").and_then(|ds| ds.read_f32_rows(start, rows)) else { return false };
+    if v.len() != out.len() {
+        return false;
+    }
+    out.copy_from_slice(&v);
+    true
 }
 
 fn dataset_path(which: u32) -> Result<&'static str, i32> {
@@ -195,6 +240,15 @@ mod tests {
         let mut ir = [0.0f32; 16];
         assert!(sofa_decode_f32(&bytes, SOFA_DS_IR, &mut ir));
         assert!((ir[0] - 0.1f32).abs() < 1e-7 && (ir[15] + 2.5f32).abs() < 1e-7);
+
+        // The same in parts, and nothing past the end.
+        assert_eq!(meta[14], 2.0);
+        for start in 0..2 {
+            let mut row = [0.0f32; 8];
+            assert!(sofa_ir_rows(&bytes, start, 1, &mut row));
+            assert_eq!(row, ir[start as usize * 8..][..8]);
+        }
+        assert!(!sofa_ir_rows(&bytes, 2, 1, &mut [0.0; 8]));
 
         let mut pos = [0.0f64; 6];
         assert!(sofa_decode_f64(&bytes, SOFA_DS_POS, &mut pos));

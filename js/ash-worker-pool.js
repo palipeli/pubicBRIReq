@@ -180,8 +180,16 @@ function renewAshMainCore() {
   if (!ashMainCoreState.ex) ashMainCoreState.ex = ex;
   else ashMainCoreState.analyzerScratch = null; // of the old instance
 }
-// A new instance has 4 MB, and the analyzer needs a few more.
-const ASH_CORE_KEEP_BYTES = 12 * 1024 * 1024;
+// The analysis of a new BRIR takes 10 MB of it once; edits need less than 6.
+let ashSettleTimer = null;
+function renewAshMainCoreSoon() {
+  clearTimeout(ashSettleTimer);
+  ashSettleTimer = setTimeout(() => {
+    // After a generation the engine holds what edits reuse: that release does it.
+    if (!ashGenerating && !ashReuseTimer) renewAshMainCore();
+  }, 8000);
+}
+const ASH_CORE_KEEP_BYTES = 6 * 1024 * 1024;
 // Large files are decoded in an instance of their own, dropped afterwards, for
 // the same reason.
 async function ashDecodeCore(byteLength) {
@@ -1560,20 +1568,26 @@ async function parseNpyArrayBuffer(arrayBuffer) {
 // hdf5-pure; replaces the h5wasm CDN parser in js/ash-toolset.js).
 // Returns raw datasets + SourcePosition Type/Units; normalization stays
 // in ash-toolset.js (sofaNormaliseSourcePositionsAsh).
-async function parseSofaMainWasm(arrayBuffer, fileName = "file.sofa") {
-  const ex = await ashDecodeCore(arrayBuffer.byteLength);
+// `source`: a Blob, read in pieces so that the file is in memory once, or an
+// ArrayBuffer.
+async function parseSofaMainWasm(source, fileName = "file.sofa") {
+  const file = source instanceof Blob ? source : new Blob([source]);
+  const size = file.size, piece = 4 * 1024 * 1024;
+  const ex = await ashDecodeCore(size);
   if (!ex || typeof ex.sofa_info !== "function" || typeof ex.sofa_decode_f32 !== "function") {
     throw new Error("ash-core unavailable for SOFA decode");
   }
-  const bytes = new Uint8Array(arrayBuffer);
   let inPtr = 0, metaPtr = 0, strsPtr = 0, outPtr = 0, outBytes = 0;
   const free = (ptr, n) => { try { if (ptr) ex.free_bytes(ptr, n); } catch (_) {} };
   try {
-    inPtr = ex.alloc_bytes(Math.max(16, bytes.byteLength));
-    new Uint8Array(ex.memory.buffer, inPtr, bytes.byteLength).set(bytes);
+    inPtr = ex.alloc_bytes(Math.max(16, size));
+    for (let at = 0; at < size; at += piece) {
+      const part = new Uint8Array(await file.slice(at, at + piece).arrayBuffer());
+      new Uint8Array(ex.memory.buffer, inPtr + at, part.length).set(part);
+    }
     metaPtr = ex.alloc_bytes(16 * 8);
     strsPtr = ex.alloc_bytes(128);
-    const rc = ex.sofa_info(inPtr, bytes.byteLength, metaPtr, strsPtr, 128);
+    const rc = ex.sofa_info(inPtr, size, metaPtr, strsPtr, 128);
     if (rc === 2) throw new Error("Missing Data.IR dataset in SOFA file.");
     if (rc !== 0) throw new Error("Failed to parse SOFA file (HDF5).");
     const meta = new Float64Array(ex.memory.buffer, metaPtr, 16);
@@ -1581,6 +1595,7 @@ async function parseSofaMainWasm(arrayBuffer, fileName = "file.sofa") {
     const fs = meta[3] || 48000;
     const posElems = meta[4] | 0, delayElems = meta[5] | 0;
     const delayNDims = meta[6] | 0;
+    const rows = meta[14] | 0; // responses to read at a time, 0: all at once
     const delayShape = Array.from({ length: delayNDims }, (_, i) => meta[7 + i] | 0);
     const hasPos = meta[12] !== 0, hasDelay = meta[13] !== 0;
     const strsUsed = Math.min(128, meta[11] | 0);
@@ -1590,19 +1605,23 @@ async function parseSofaMainWasm(arrayBuffer, fileName = "file.sofa") {
     const posUnits = (strs[1] || "").toLowerCase();
 
     const irElems = M * R * N;
-    outBytes = Math.max(16, irElems * 4);
+    outBytes = Math.max(16, (rows ? rows * R * N : irElems) * 4);
     outPtr = ex.alloc_bytes(outBytes);
-    if (!ex.sofa_decode_f32(inPtr, bytes.byteLength, 0, outPtr, irElems)) {
-      throw new Error("Failed to read Data.IR dataset from SOFA file.");
+    const irFlat = new Float32Array(irElems);
+    for (let row = 0; row < M; row += rows || M) {
+      const count = Math.min(rows || M, M - row), n = count * R * N;
+      if (!(rows ? ex.sofa_ir_rows(inPtr, size, row, count, outPtr, n) : ex.sofa_decode_f32(inPtr, size, 0, outPtr, n))) {
+        throw new Error("Failed to read Data.IR dataset from SOFA file.");
+      }
+      irFlat.set(new Float32Array(ex.memory.buffer, outPtr, n), row * R * N);
     }
-    const irFlat = Float32Array.from(new Float32Array(ex.memory.buffer, outPtr, irElems));
 
     let sourcePositions = null;
     if (hasPos && posElems > 0) {
       free(outPtr, outBytes); outPtr = 0;
       outBytes = Math.max(16, posElems * 8);
       outPtr = ex.alloc_bytes(outBytes);
-      if (!ex.sofa_decode_f64(inPtr, bytes.byteLength, 1, outPtr, posElems)) {
+      if (!ex.sofa_decode_f64(inPtr, size, 1, outPtr, posElems)) {
         throw new Error("Failed to read SourcePosition dataset from SOFA file.");
       }
       sourcePositions = Float64Array.from(new Float64Array(ex.memory.buffer, outPtr, posElems));
@@ -1612,7 +1631,7 @@ async function parseSofaMainWasm(arrayBuffer, fileName = "file.sofa") {
       free(outPtr, outBytes); outPtr = 0;
       outBytes = Math.max(16, delayElems * 8);
       outPtr = ex.alloc_bytes(outBytes);
-      if (!ex.sofa_decode_f64(inPtr, bytes.byteLength, 2, outPtr, delayElems)) {
+      if (!ex.sofa_decode_f64(inPtr, size, 2, outPtr, delayElems)) {
         throw new Error("Failed to read Data.Delay dataset from SOFA file.");
       }
       delays = Float64Array.from(new Float64Array(ex.memory.buffer, outPtr, delayElems));
@@ -1623,7 +1642,7 @@ async function parseSofaMainWasm(arrayBuffer, fileName = "file.sofa") {
       posType: posType || "spherical", posUnits: posUnits || "degree"
     };
   } finally {
-    free(inPtr, Math.max(16, bytes.byteLength));
+    free(inPtr, Math.max(16, size));
     free(metaPtr, 128);
     free(strsPtr, 128);
     free(outPtr, outBytes);
