@@ -145,17 +145,25 @@
 
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
       const ctxPrefs = readLiveCtxPrefs();
-      // Configurable render quantum: a tab in the background spends most of
-      // its CPU waking the audio thread, once per quantum. These sizes fill the
-      // buffer Chrome uses for "interactive" anyway (256 frames up to 48 kHz,
-      // 512 above), so they halve the wake-ups without adding latency.
+      // The audio thread wakes once per quantum and once per device buffer, which
+      // costs more than the DSP. The BRIR convolver runs in step with the quantum
+      // and adds no latency of its own, so both can be 512 frames and the sound
+      // still comes sooner than with 256 and a convolver block of 1024: 40 instead
+      // of 45 ms from microphone to output (tests/live-latency.py). A shorter
+      // "IR latency" (Live tab, or the preset's) keeps them short.
       const quantumSupported = (() => {
         try { return !!(window.BaseAudioContext && "renderQuantumSize" in window.BaseAudioContext.prototype); }
         catch (_) { return false; }
       })();
       const hintOpts = { latencyHint: ctxPrefs.latencyHint };
       if (quantumSupported) {
-        hintOpts.renderSizeHint = ctxPrefs.latencyHint === "interactive" && ctxPrefs.sampleRate <= 48000 ? 256 : 512;
+        const { sampleRate, latencyHint } = ctxPrefs;
+        const short = Math.max(256, Math.min(512, wantedIrLatency()));
+        const [quantum, device] = { balanced: [1024, 512], playback: [1024, 1024] }[latencyHint] ?? [short, short];
+        const scale = sampleRate > 48000 ? 2 : 1;
+        hintOpts.renderSizeHint = quantum * scale;
+        // In seconds: Chrome's own sizes for the names do not match the quantum.
+        if (latencyHint !== "default") hintOpts.latencyHint = device * scale / sampleRate;
       }
       let ctx;
       try {
@@ -536,7 +544,7 @@
         } else {
           const silentLong = isPlaying && ts - lastAudibleTs > 2000;
           const rustGap = (typeof appMeterGapMs === "function")
-            ? appMeterGapMs(window.__liveMeterFps || 0, document.hidden, silentLong) : null;
+            ? appMeterGapMs(window.__liveMeterFps || 0, document.hidden || !document.hasFocus(), silentLong) : null;
           const gap = rustGap !== null ? rustGap : meterGap;
           audioEngine.meterRafId = setTimeout(tick, gap);
         }

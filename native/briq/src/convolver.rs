@@ -6,12 +6,14 @@
 //! - a geometric stage ladder (block sizes doubling up to 4096) whose OLA
 //!   outputs are written into an output ring at `block_start + offset + latency`,
 //!   so the drain pointer always reads already-computed positions;
+//! - in step with the host (`Timing::InStep`): every call brings whole first
+//!   blocks, so the stages run before the ring is read and add no latency;
 //! - IR topology paths (input -> output, IR channel) chosen by the caller.
 //!
 //! All storage is allocated at load time; `process_frame` never allocates.
 
-use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
 use rustfft::num_complex::Complex;
+use rustfft::{Fft, FftPlanner};
 use std::sync::Arc;
 use wide::f32x4;
 
@@ -33,6 +35,32 @@ pub const MAX_BLOCK: usize = 4096;
 pub const RING_IN: usize = 16384;
 pub const RING_OUT: usize = 32768;
 
+/// When output is due.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Timing {
+    /// This many frames after its input, for calls of any length.
+    Latency(usize),
+    /// With its input. Calls must be whole multiples of this many frames.
+    InStep(usize),
+}
+
+impl Timing {
+    /// What the wet signal is late by.
+    pub fn latency(self) -> usize {
+        match self {
+            Timing::Latency(frames) => frames,
+            Timing::InStep(_) => 0,
+        }
+    }
+
+    /// How much later than its first frame the output of a block may start.
+    fn slack(self) -> usize {
+        match self {
+            Timing::Latency(frames) | Timing::InStep(frames) => frames,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Path {
     pub input: usize,
@@ -40,78 +68,88 @@ pub struct Path {
     pub ir_channel: usize,
 }
 
+/// One block size of the ladder. Both channels go through one complex FFT, left
+/// as the real and right as the imaginary part. With Z its spectrum and
+/// R[k] = conj(Z[-k]), the inputs are (Z + R) / 2 and (Z - R) / 2i, so all four
+/// paths together are A Z + B R, whose inverse transform is left + i right.
 struct Stage {
     block: usize,
     offset: usize,
     partitions: usize,
-    bins: usize,
+    /// FFT size, twice the block.
     n: usize,
-    fwd: Arc<dyn RealToComplex<f32>>,
-    inv: Arc<dyn ComplexToReal<f32>>,
-    /// [ir_channels][partitions][bins]
+    fwd: Arc<dyn Fft<f32>>,
+    inv: Arc<dyn Fft<f32>>,
+    /// [partitions][A, B][n], scaled for the inverse transform
     ir_spec: Vec<Complex<f32>>,
-    /// [inputs][partitions + 1][bins] ring of input spectra
+    /// [depth][Z, R][n] ring of input spectra
     in_spec: Vec<Complex<f32>>,
     depth: usize,
-    /// [bins]
+    /// [n]
     acc: Vec<Complex<f32>>,
-    /// Products of one output: at most every path times every partition.
+    /// Offsets into `in_spec` and `ir_spec`, see `multiply_sum`
     terms: Vec<(usize, usize)>,
-    /// [inputs][n] time-domain FFT input
-    time_in: Vec<f32>,
-    /// [n] inverse output
-    time_out: Vec<f32>,
-    scratch_fwd: Vec<Complex<f32>>,
-    scratch_inv: Vec<Complex<f32>>,
+    scratch: Vec<Complex<f32>>,
     counter: usize,
     block_index: u64,
 }
 
+const ZERO: Complex<f32> = Complex::new(0.0, 0.0);
+
+/// `out[k] = conj(z[-k])`
+fn mirror(z: &[Complex<f32>], out: &mut [Complex<f32>]) {
+    out[0] = z[0].conj();
+    for (o, v) in out[1..].iter_mut().zip(z[1..].iter().rev()) {
+        *o = v.conj();
+    }
+}
+
 impl Stage {
-    #[allow(clippy::too_many_arguments)]
-    fn new(
-        block: usize,
-        offset: usize,
-        partitions: usize,
-        ir_channels: usize,
-        inputs: usize,
-        paths: usize,
-        planner: &mut RealFftPlanner<f32>,
-    ) -> Stage {
+    fn new(block: usize, offset: usize, partitions: usize, planner: &mut FftPlanner<f32>) -> Stage {
         let n = 2 * block;
-        let bins = block + 1;
-        let fwd = planner.plan_fft_forward(n);
-        let inv = planner.plan_fft_inverse(n);
-        let scratch_fwd = vec![Complex::new(0.0, 0.0); fwd.get_scratch_len()];
-        let scratch_inv = vec![Complex::new(0.0, 0.0); inv.get_scratch_len()];
+        let (fwd, inv) = (planner.plan_fft_forward(n), planner.plan_fft_inverse(n));
         let depth = partitions + 1;
         Stage {
             block,
             offset,
             partitions,
-            bins,
             n,
+            ir_spec: vec![ZERO; partitions * 2 * n],
+            in_spec: vec![ZERO; depth * 2 * n],
+            depth,
+            acc: vec![ZERO; n],
+            terms: Vec::with_capacity(2 * partitions),
+            scratch: vec![ZERO; fwd.get_inplace_scratch_len().max(inv.get_inplace_scratch_len())],
             fwd,
             inv,
-            ir_spec: vec![Complex::new(0.0, 0.0); ir_channels * partitions * bins],
-            in_spec: vec![Complex::new(0.0, 0.0); inputs * depth * bins],
-            depth,
-            acc: vec![Complex::new(0.0, 0.0); bins],
-            terms: Vec::with_capacity(paths * partitions),
-            time_in: vec![0.0; inputs * n],
-            time_out: vec![0.0; n],
-            scratch_fwd,
-            scratch_inv,
             counter: 0,
             block_index: 0,
         }
     }
 
     fn reset(&mut self) {
-        self.in_spec.fill(Complex::new(0.0, 0.0));
-        self.acc.fill(Complex::new(0.0, 0.0));
+        self.in_spec.fill(ZERO);
         self.counter = 0;
         self.block_index = 0;
+    }
+
+    /// Adds one path's taps (at most a block) to a partition.
+    fn add_ir(&mut self, partition: usize, path: &Path, taps: &[f32]) {
+        let scale = 0.5 / self.n as f32;
+        let mut h = vec![ZERO; self.n];
+        for (h, &tap) in h.iter_mut().zip(taps) {
+            h.re = tap * scale;
+        }
+        self.fwd.process_with_scratch(&mut h, &mut self.scratch);
+        // The right output is the imaginary part; the right input is
+        // (Z - R) / 2i.
+        let out = if path.output == 0 { Complex::new(1.0, 0.0) } else { Complex::new(0.0, 1.0) };
+        let (a, b) = if path.input == 0 { (out, out) } else { (out * Complex::new(0.0, -1.0), out * Complex::new(0.0, 1.0)) };
+        let (sa, sb) = self.ir_spec[partition * 2 * self.n..][..2 * self.n].split_at_mut(self.n);
+        for ((sa, sb), h) in sa.iter_mut().zip(sb).zip(&h) {
+            *sa += a * h;
+            *sb += b * h;
+        }
     }
 
     /// Silence fast path: every retained input spectrum is known zero (the
@@ -120,93 +158,68 @@ impl Stage {
     /// would produce exactly zero. Zero-fill the current slot (the FFT of a
     /// zero window) instead of transforming, and advance the block counter
     /// so slot rotation and ring-write positions stay aligned.
-    fn skip_run(&mut self, inputs: usize) {
+    fn skip_run(&mut self) {
         let slot = (self.block_index as usize) % self.depth;
-        for i in 0..inputs {
-            let off = (i * self.depth + slot) * self.bins;
-            self.in_spec[off..off + self.bins].fill(Complex::new(0.0, 0.0));
-        }
+        self.in_spec[slot * 2 * self.n..][..2 * self.n].fill(ZERO);
         self.block_index += 1;
     }
 
     /// Processes one block of `block` new input samples.
     /// `hist` holds the last RING_IN input samples per input channel (ring, mask RING_IN-1),
     /// `end` is the number of samples received so far, `out` is the output ring.
-    #[allow(clippy::too_many_arguments)]
-    fn run(
-        &mut self,
-        hist: &[Vec<f32>],
-        end: u64,
-        out: &mut [Vec<f32>],
-        latency: usize,
-        paths: &[Path],
-        inputs: usize,
-        outputs: usize,
-    ) {
-        let b = self.block;
-        let n = self.n;
-        let bins = self.bins;
-        // Gather the last n input samples and transform.
-        for i in 0..inputs {
-            let src = &hist[i];
-            let dst = &mut self.time_in[i * n..(i + 1) * n];
-            let from = (end.wrapping_sub(n as u64) as usize) & (RING_IN - 1);
-            let head = n.min(RING_IN - from);
-            dst[..head].copy_from_slice(&src[from..from + head]);
-            dst[head..].copy_from_slice(&src[..n - head]);
-            let slot = (self.block_index as usize) % self.depth;
-            let _ = self.fwd.process_with_scratch(
-                dst,
-                &mut self.in_spec[(i * self.depth + slot) * bins..][..bins],
-                &mut self.scratch_fwd,
-            );
+    fn run(&mut self, hist: &[Vec<f32>; 2], end: u64, out: &mut [Vec<f32>; 2], latency: usize) {
+        let (b, n) = (self.block, self.n);
+        let slot = (self.block_index as usize) % self.depth;
+        let (z, r) = self.in_spec[slot * 2 * n..][..2 * n].split_at_mut(n);
+        // The last n input samples.
+        let from = (end.wrapping_sub(n as u64) as usize) & (RING_IN - 1);
+        let (first, wrapped) = z.split_at_mut(n.min(RING_IN - from));
+        for (z, at) in [(first, from), (wrapped, 0)] {
+            let len = z.len();
+            for ((z, &re), &im) in z.iter_mut().zip(&hist[0][at..at + len]).zip(&hist[1][at..at + len]) {
+                *z = Complex::new(re, im);
+            }
         }
+        self.fwd.process_with_scratch(z, &mut self.scratch);
+        mirror(z, r);
+
+        self.terms.clear();
+        for p in 0..self.partitions {
+            let slot = ((self.block_index + self.depth as u64 - p as u64) % self.depth as u64) as usize;
+            self.terms.push((slot * 2 * n, p * 2 * n));
+            self.terms.push((slot * 2 * n + n, p * 2 * n + n));
+        }
+        multiply_sum(&mut self.acc, &self.in_spec, &self.ir_spec, &self.terms);
+        self.inv.process_with_scratch(&mut self.acc, &mut self.scratch);
+
         let start = ((self.block_index as usize) * b + self.offset + latency) & (RING_OUT - 1);
-        let scale = 1.0 / n as f32;
-        for (o, out) in out.iter_mut().enumerate().take(outputs) {
-            self.terms.clear();
-            for path in paths.iter().filter(|p| p.output == o) {
-                for p in 0..self.partitions {
-                    let slot = ((self.block_index + self.depth as u64 - p as u64)
-                        % self.depth as u64) as usize;
-                    self.terms.push((
-                        (path.input * self.depth + slot) * bins,
-                        (path.ir_channel * self.partitions + p) * bins,
-                    ));
-                }
-            }
-            multiply_sum(&mut self.acc, &self.in_spec, &self.ir_spec, &self.terms);
-            self.acc[0].im = 0.0;
-            self.acc[bins - 1].im = 0.0;
-            let _ = self.inv.process_with_scratch(&mut self.acc, &mut self.time_out, &mut self.scratch_inv);
-            let head = b.min(RING_OUT - start);
-            let (first, wrapped) = self.time_out[b..].split_at(head);
-            for (d, v) in out[start..start + head].iter_mut().zip(first) {
-                *d += v * scale;
-            }
-            for (d, v) in out.iter_mut().zip(wrapped) {
-                *d += v * scale;
+        let (first, wrapped) = self.acc[b..].split_at(b.min(RING_OUT - start));
+        let [left, right] = out;
+        for (y, at) in [(first, start), (wrapped, 0)] {
+            let len = y.len();
+            for ((y, l), r) in y.iter().zip(&mut left[at..at + len]).zip(&mut right[at..at + len]) {
+                *l += y.re;
+                *r += y.im;
             }
         }
         self.block_index += 1;
     }
 }
 
+/// Two channels in and out.
 pub struct Convolver {
-    inputs: usize,
-    outputs: usize,
     ir_channels: usize,
     ir_frames: usize,
-    latency: usize,
+    timing: Timing,
     paths: Vec<Path>,
     stages: Vec<Stage>,
-    /// [inputs][RING_IN] input history ring
-    hist: Vec<Vec<f32>>,
-    /// [outputs][RING_OUT] output accumulation ring
-    ring: Vec<Vec<f32>>,
+    /// [RING_IN] input history rings
+    hist: [Vec<f32>; 2],
+    /// [RING_OUT] output accumulation rings
+    ring: [Vec<f32>; 2],
     /// [ir_channels][DIRECT_HEAD] head taps (latency 0 only)
     head_taps: Vec<f32>,
-    /// [inputs][2 * DIRECT_HEAD] head input history (written twice so the
+    /// [2 inputs][2 * DIRECT_HEAD] head input history (written twice so the
     /// most recent DIRECT_HEAD samples are always contiguous)
     head_hist: Vec<f32>,
     head_pos: usize,
@@ -220,28 +233,24 @@ impl Convolver {
     pub fn new(
         ir_channels: usize,
         ir_frames: usize,
-        latency: usize,
-        inputs: usize,
-        outputs: usize,
+        timing: Timing,
         paths: Vec<Path>,
     ) -> Convolver {
-        let mut planner = RealFftPlanner::<f32>::new();
-        let stages = build_ladder(ir_frames, latency)
+        let mut planner = FftPlanner::<f32>::new();
+        let stages = build_ladder(ir_frames, timing.slack())
             .into_iter()
-            .map(|(b, o, p)| Stage::new(b, o, p, ir_channels, inputs, paths.len(), &mut planner))
+            .map(|(b, o, p)| Stage::new(b, o, p, &mut planner))
             .collect();
         Convolver {
-            inputs,
-            outputs,
             ir_channels,
             ir_frames,
-            latency,
+            timing,
             paths,
             stages,
-            hist: vec![vec![0.0; RING_IN]; inputs],
-            ring: vec![vec![0.0; RING_OUT]; outputs],
+            hist: [vec![0.0; RING_IN], vec![0.0; RING_IN]],
+            ring: [vec![0.0; RING_OUT], vec![0.0; RING_OUT]],
             head_taps: vec![0.0; ir_channels * DIRECT_HEAD],
-            head_hist: vec![0.0; inputs * 2 * DIRECT_HEAD],
+            head_hist: vec![0.0; 2 * 2 * DIRECT_HEAD],
             head_pos: 0,
             pos: 0,
             silent_run: 0,
@@ -252,22 +261,12 @@ impl Convolver {
     /// [ir_channels][ir_frames].
     pub fn load_ir(&mut self, ir: &[f32]) {
         for stage in &mut self.stages {
-            for c in 0..self.ir_channels {
-                for p in 0..stage.partitions {
-                    let tap0 = stage.offset + p * stage.block;
-                    if tap0 >= self.ir_frames {
-                        continue;
-                    }
-                    let taps = (self.ir_frames - tap0).min(stage.block);
-                    let mut time = vec![0.0f32; stage.n];
-                    for k in 0..taps {
-                        time[k] = ir[c * self.ir_frames + tap0 + k];
-                    }
-                    let dst = (c * stage.partitions + p) * stage.bins;
-                    let (spec, scratch) = (&mut stage.ir_spec, &mut stage.scratch_fwd);
-                    let _ = stage
-                        .fwd
-                        .process_with_scratch(&mut time, &mut spec[dst..dst + stage.bins], scratch);
+            for p in 0..stage.partitions {
+                let tap = (stage.offset + p * stage.block).min(self.ir_frames);
+                let end = (tap + stage.block).min(self.ir_frames);
+                for path in &self.paths {
+                    let channel = &ir[path.ir_channel * self.ir_frames..][..self.ir_frames];
+                    stage.add_ir(p, path, &channel[tap..end]);
                 }
             }
         }
@@ -312,7 +311,7 @@ impl Convolver {
             .map(|s| (s.partitions as u64 + 2) * s.block as u64)
             .max()
             .unwrap_or(0);
-        2 * self.ir_frames as u64 + stage_span + self.latency as u64
+        2 * self.ir_frames as u64 + stage_span + self.timing.latency() as u64
     }
 
     pub fn reset(&mut self) {
@@ -343,7 +342,6 @@ impl Convolver {
     /// that end where the next stage is due: a stage only writes output from the
     /// frame after its block, so within a span the output ring is complete.
     pub fn process_block(&mut self, input: [&[f32]; 2], mut output: [&mut [f32]; 2]) {
-        debug_assert!(self.inputs == 2 && self.outputs == 2);
         let frames = input[0].len();
         let mut done = 0;
         while done < frames {
@@ -367,6 +365,11 @@ impl Convolver {
             let silent_before = self.silent_run;
             self.silent_run = if quiet == span { self.silent_run + span as u64 } else { quiet as u64 };
 
+            self.pos += span as u64;
+            if let Timing::InStep(block) = self.timing {
+                debug_assert_eq!(span, block);
+                self.run_stages(span);
+            }
             let [out_l, out_r] = &mut output;
             let out = [&mut out_l[done..done + span], &mut out_r[done..done + span]];
             for (ring, out) in self.ring.iter_mut().zip(out) {
@@ -374,29 +377,34 @@ impl Convolver {
                 out.copy_from_slice(ring);
                 ring.fill(0.0);
             }
-            if self.latency == 0 {
+            if self.timing == Timing::Latency(0) {
                 // A window that was silent before and stays so adds nothing.
                 let silent = quiet == span && silent_before >= DIRECT_HEAD as u64;
                 let [out_l, out_r] = &mut output;
                 self.head(part, [&mut out_l[done..done + span], &mut out_r[done..done + span]], silent);
             }
-            self.pos += span as u64;
+            if let Timing::Latency(_) = self.timing {
+                self.run_stages(span);
+            }
             done += span;
+        }
+    }
 
-            for stage in &mut self.stages {
-                stage.counter += span;
-                if stage.counter < stage.block {
-                    continue;
-                }
-                stage.counter = 0;
-                // Retained spectra cover the last (depth + 1) blocks of
-                // input; once the silent run covers that span every MAC
-                // term is exactly zero, so skip the transforms.
-                if self.silent_run >= (stage.partitions as u64 + 2) * stage.block as u64 {
-                    stage.skip_run(self.inputs);
-                } else {
-                    stage.run(&self.hist, self.pos, &mut self.ring, self.latency, &self.paths, self.inputs, self.outputs);
-                }
+    /// Runs the stages whose block the last `span` frames completed.
+    fn run_stages(&mut self, span: usize) {
+        for stage in &mut self.stages {
+            stage.counter += span;
+            if stage.counter < stage.block {
+                continue;
+            }
+            stage.counter = 0;
+            // Retained spectra cover the last (depth + 1) blocks of
+            // input; once the silent run covers that span every MAC
+            // term is exactly zero, so skip the transforms.
+            if self.silent_run >= (stage.partitions as u64 + 2) * stage.block as u64 {
+                stage.skip_run();
+            } else {
+                stage.run(&self.hist, self.pos, &mut self.ring, self.timing.latency());
             }
         }
     }
@@ -528,7 +536,7 @@ pub fn build_ladder(ir_frames: usize, latency: usize) -> Vec<(usize, usize, usiz
 
 /// One stage's FFTs per frame, per log2 of their size, in units of one
 /// partition's multiply-adds (measured with tests/briq-bench.mjs).
-const STAGE_COST: f64 = 0.9;
+const STAGE_COST: f64 = 0.45;
 
 #[cfg(test)]
 mod tests {
@@ -541,7 +549,7 @@ mod tests {
             Path { input: 1, output: 0, ir_channel: 2 },
             Path { input: 1, output: 1, ir_channel: 3 },
         ];
-        let mut conv = Convolver::new(ir_channels, ir_frames, latency, 2, 2, paths);
+        let mut conv = Convolver::new(ir_channels, ir_frames, Timing::Latency(latency), paths);
         let mut flat = vec![0.0f32; ir_channels * ir_frames];
         for c in 0..ir_channels {
             for (k, v) in taps.get(c).map(|t| t.iter().enumerate()).into_iter().flatten() {
@@ -627,7 +635,7 @@ mod tests {
             Path { input: 1, output: 0, ir_channel: 2 },
             Path { input: 1, output: 1, ir_channel: 3 },
         ];
-        let mut conv = Convolver::new(4, ir_frames, latency, 2, 2, paths);
+        let mut conv = Convolver::new(4, ir_frames, Timing::Latency(latency), paths);
         let mut flat = vec![0.0f32; 4 * ir_frames];
         for c in 0..4 {
             for (k, v) in taps.get(c).map(|t| t.iter().enumerate()).into_iter().flatten() {

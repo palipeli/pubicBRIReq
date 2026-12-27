@@ -1427,7 +1427,7 @@ const peqStage = (bands, extra = {}) => {
 
     const jsGap = (fps, hidden, silentLong) => {
       const meterGap = fps ? 1000 / fps : 100;
-      return (hidden || silentLong) ? Math.max(meterGap, 100) : meterGap;
+      return hidden ? Math.max(meterGap, 500) : silentLong ? Math.max(meterGap, 100) : meterGap;
     };
     check("live meter gap tiers", [[30, false, false], [0, false, false], [60, true, false], [10, false, true], [60, false, true]].every(
       ([fps, h, s]) => xa3.live_meter_gap_ms(fps, h ? 1 : 0, s ? 1 : 0) === jsGap(fps, h, s)));

@@ -4,7 +4,7 @@
  * ============================================================================
  * Hosts the briq DSP core (native/briq, vendor/briq/*.wasm) inside a single
  * AudioWorklet node. Protocol from js/briq-worklet.js:
- *   init  {wasmBytes, program, ir}  -> ready {latencySamples} | initError
+ *   init  {wasmBytes, program, ir, hostBlock}  -> ready {latencySamples} | initError
  *   patch {op, values: Float64Array}
  *   reset {}
  *   close {}
@@ -80,6 +80,7 @@ class BriqProcessor extends AudioWorkletProcessor {
       if (this.closed) { idleCores.push(ex); return; }
       this.core = ex;
       if (typeof ex.set_relaxed_simd === "function") ex.set_relaxed_simd(msg.relaxedSimd ? 1 : 0);
+      ex.set_host_block(msg.hostBlock); // engines are reused: set it even when 0
       this.inPtr = ex.staging_in_ptr();
       this.outPtr = ex.staging_out_ptr();
       this.stride = (typeof ex.max_frames === "function" && ex.max_frames()) || 128;

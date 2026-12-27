@@ -35,6 +35,51 @@
       window.onAudioTracksChanged?.();
     }
 
+    // A track in the <audio> element costs 10 to 15 MB of decoder and buffers even
+    // when silent, most of it for good. So one of known length is only shown
+    // ("parked" at a position) until it is played, and again during live input.
+    let parkedAt = null;
+    const currentTrack = () => audioEngine.tracks[audioEngine.activeTrackIdx];
+    const trackSeconds = () => (isFinite(audioEl.duration) && audioEl.duration > 0 ? audioEl.duration : currentTrack()?.seconds || 0);
+    function parkAudioFile() {
+      if (parkedAt !== null || !audioEl.paused || !audioEl.src || !liveRoutingState.active) return;
+      parkedAt = audioEl.currentTime;
+      audioEl.removeAttribute("src");
+      audioEl.load();
+    }
+    async function wakeAudioFile() {
+      if (parkedAt === null) return;
+      const track = currentTrack();
+      const file = await trackFile(track);
+      if (parkedAt === null || track !== currentTrack()) return;
+      audioEl.src = audioEngine.objectUrl = track.url ??= URL.createObjectURL(file);
+      audioEl.currentTime = parkedAt;
+      parkedAt = null;
+    }
+    function seekAudioFile(seconds) {
+      if (parkedAt === null) audioEl.currentTime = seconds;
+      else {
+        parkedAt = seconds;
+        syncAllScrubbersUI(seconds / (trackSeconds() || 1), trackSeconds());
+      }
+    }
+    // The bundled track has a `source` to load instead of a file.
+    async function trackFile(track) {
+      track.loading ??= track.file ? null : fetch(track.source).then(async (res) => {
+        if (!res.ok) throw new Error(`${track.name}: ${res.status}`);
+        track.file = new File([await res.blob()], track.name, { type: track.type });
+      }).finally(() => { track.loading = null; });
+      await track.loading;
+      return track.file;
+    }
+    function showTrackSeconds() {
+      const text = formatTimeMMSS(trackSeconds());
+      for (const id of ["audioDuration", "mushraDuration"]) {
+        const el = document.getElementById(id);
+        if (el) el.textContent = text;
+      }
+    }
+
     async function selectAudioTrack(idx, autoPlayIfWasPlaying = true) {
       if (idx < 0 || idx >= audioEngine.tracks.length) return;
       const wasPlaying = autoPlayIfWasPlaying && !audioEl.paused && !audioEl.ended;
@@ -45,10 +90,12 @@
       // Non-active tracks re-decode on demand (getDecodedTrackBuffer).
       audioEngine.tracks.forEach((t, i) => { if (i !== idx) t.decodedBuffer = null; });
       const track = audioEngine.tracks[idx];
-      audioEngine.objectUrl = track.url;
-      audioEl.src = track.url;
+      parkedAt = 0;
+      audioEl.removeAttribute("src");
       audioEl.load();
       audioEngine.trackLoaded = true;
+      showTrackSeconds();
+      if (!track.seconds) wakeAudioFile(); // its metadata tell
 
       document.getElementById("unloadAudioBtn").classList.remove("hidden");
       document.getElementById("audioScrubber").disabled = false;
@@ -67,27 +114,32 @@
       syncAudioTrackSelectors();
       syncPlayPauseIcons();
 
+      // The context is made once, with the saved rate and latency, which app-core reads.
+      await initAppCore();
       const ctx = ensureAudioContextInitialized();
       if (typeof mushraState !== "undefined" && mushraState.active && typeof loudnessMatchMushraStimuli === "function") {
         loudnessMatchMushraStimuli();
       }
       if (wasPlaying) {
         if (ctx.state === "suspended") await ctx.resume().catch(() => {});
+        await wakeAudioFile();
         audioEl.play().then(() => syncPlayPauseIcons()).catch(() => {});
       }
     }
 
-    // savedIds: ids of tracks restored from storage (ui-core track_list.rs).
-    function addAudioTrackFiles(fileList, savedIds = null) {
+    // saved: {id, seconds} of tracks restored from storage (ui-core track_list.rs).
+    function addAudioTrackFiles(fileList, saved = null) {
       const files = Array.from(fileList || []).filter((f) => f && (f.type.startsWith("audio/") || /\.(flac|mp3|wav|ogg|m4a|aac|opus|webm)$/i.test(f.name)));
       if (files.length === 0) return;
       const firstNewIdx = audioEngine.tracks.length;
       files.forEach((file, i) => {
         audioEngine.tracks.push({
           name: file.name,
-          url: URL.createObjectURL(file),
-          file,
-          savedId: savedIds?.[i]
+          type: file.type,
+          file: file.source ? null : file,
+          source: file.source,
+          savedId: saved?.[i].id,
+          seconds: saved?.[i].seconds
         });
       });
       if (audioEngine.activeTrackIdx < 0) {
@@ -95,7 +147,7 @@
       } else {
         syncAudioTrackSelectors();
       }
-      if (!savedIds) showToast(`Added ${files.length} audio test track${files.length === 1 ? "" : "s"} (${audioEngine.tracks.length} total).`, "success");
+      if (!saved) showToast(`Added ${files.length} audio test track${files.length === 1 ? "" : "s"} (${audioEngine.tracks.length} total).`, "success");
     }
 
     document.getElementById("audioFileInput").addEventListener("change", (e) => {
@@ -137,6 +189,7 @@
         return;
       }
       audioEl.pause();
+      parkedAt = null;
       audioEl.removeAttribute("src");
       audioEl.load();
       audioEngine.activeTrackIdx = -1;
@@ -174,6 +227,7 @@
       if (ctx.state === "suspended") await ctx.resume();
       if (audioEl.paused) {
         try {
+          await wakeAudioFile();
           await audioEl.play();
         } catch (err) {
           showToast(`Audio playback error: ${err.message}`, "error");
@@ -214,11 +268,11 @@
     document.getElementById("audioPlayPauseBtn").addEventListener("click", toggleAudioPlayPause);
     document.getElementById("audioRestartBtn").addEventListener("click", () => {
       if (!audioEngine.trackLoaded) return;
-      audioEl.currentTime = 0;
+      seekAudioFile(0);
     });
     document.getElementById("mushraRestartBtn").addEventListener("click", () => {
       if (!audioEngine.trackLoaded) return;
-      audioEl.currentTime = 0;
+      seekAudioFile(0);
     });
     document.getElementById("audioLoopBtn").addEventListener("click", () => {
       audioEl.loop = !audioEl.loop;
@@ -230,10 +284,13 @@
     });
 
     audioEl.addEventListener("loadedmetadata", () => {
-      const durStr = formatTimeMMSS(audioEl.duration);
-      document.getElementById("audioDuration").textContent = durStr;
-      const mDur = document.getElementById("mushraDuration");
-      if (mDur) mDur.textContent = durStr;
+      showTrackSeconds();
+      const track = currentTrack();
+      if (track && track.seconds !== audioEl.duration && isFinite(audioEl.duration)) {
+        track.seconds = audioEl.duration;
+        window.onAudioTracksChanged?.(); // saves it
+      }
+      parkAudioFile();
     });
     audioEl.addEventListener("timeupdate", () => {
       if (audioEngine.isScrubbing || !isFinite(audioEl.duration) || audioEl.duration <= 0) return;
@@ -251,15 +308,15 @@
       if (!el) return;
       el.addEventListener("pointerdown", () => { audioEngine.isScrubbing = true; });
       el.addEventListener("input", () => {
-        if (!isFinite(audioEl.duration) || audioEl.duration <= 0) return;
+        if (!trackSeconds()) return;
         const frac = Math.max(0, Math.min(1, parseFloat(el.value) / 1000.0));
-        syncAllScrubbersUI(frac, audioEl.duration);
+        syncAllScrubbersUI(frac, trackSeconds());
       });
       const commitSeek = () => {
-        if (isFinite(audioEl.duration) && audioEl.duration > 0) {
+        if (trackSeconds()) {
           const frac = Math.max(0, Math.min(1, parseFloat(el.value) / 1000.0));
-          audioEl.currentTime = frac * audioEl.duration;
-          syncAllScrubbersUI(frac, audioEl.duration);
+          seekAudioFile(frac * trackSeconds());
+          syncAllScrubbersUI(frac, trackSeconds());
         }
         audioEngine.isScrubbing = false;
       };

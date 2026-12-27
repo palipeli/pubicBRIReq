@@ -67,6 +67,13 @@
       } catch (_) { return false; }
     }
 
+    // Convolver block in frames: the Live tab's setting (persisted live prefs)
+    // wins over the preset's.
+    function wantedIrLatency(stage = getEffeTuneIrStageParams()) {
+      const wanted = [loadLivePrefs().irLatency, stage?.lt].map((v) => parseInt(v, 10));
+      return wanted.find((v) => [0, 128, 256, 512, 1024].includes(v)) ?? 1024;
+    }
+
     // OfflineAudioContext with a configurable render quantum when the
     // browser supports it (fewer worklet calls/copies for long renders);
     // legacy 3-arg construction otherwise.
@@ -86,14 +93,14 @@
           // SIMD-only build (scalar variants dropped).
           const simd = detectWasmSimd();
           if (!simd) throw new Error("briq requires WebAssembly SIMD (simd128) — please use a current browser");
-          const wasmUrl = new URL("vendor/briq/briq-simd.wasm", document.baseURI).href;
+          const wasmUrl = new URL("vendor/briq/briq-simd.wasm?v=20261227-9", document.baseURI).href;
           const resp = await fetch(wasmUrl);
           if (!resp.ok) throw new Error(`briq wasm fetch failed: ${resp.status}`);
           return {
             wasmBytes: await resp.arrayBuffer(),
             simd,
             relaxedSimd: detectWasmRelaxedSimd(),
-            processorUrl: new URL("js/briq-processor.js?v=20261227-8", document.baseURI).href
+            processorUrl: new URL("js/briq-processor.js?v=20261227-9", document.baseURI).href
           };
         })().catch((err) => {
           briqModuleError = err;
@@ -190,16 +197,11 @@
           const cmRaw = String(irParams?.cm || p.cm || "auto");
           const channelMode = ["automatic", "mono", "independent", "trueStereo", "matrix"].includes(cmRaw)
             ? cmRaw : "automatic";
-          const ltRaw = parseInt(p.lt, 10);
-          // Live-tab latency selector override (js/live-routing.js, persisted live prefs)
-          // wins over the preset's stored lt when set to a valid partition.
-          const ltOverride = (typeof loadLivePrefs === "function") ? parseInt(loadLivePrefs().irLatency, 10) : NaN;
-          const lt = [0, 128, 256, 512, 1024].includes(ltOverride) ? ltOverride : ltRaw;
           chain.push({
             id, type: "IRReverb", channel: ch, assets: { impulseResponse: "app-brir" },
             parameters: {
               channelMode,
-              latency: [0, 128, 256, 512, 1024].includes(lt) ? lt : 1024,
+              latency: wantedIrLatency(p),
               // Full-rate convolution only: the asset is prepared at the ctx
               // rate (decimated-rate asset feeding is unvalidated).
               convolutionRate: "full",
@@ -239,7 +241,6 @@
       // append an implicit true-stereo IRReverb stage at the end. An explicit
       // disabled IR Reverb stage keeps the BRIR bypassed.
       if (hasBrir && !hasIr && !hasAnyIrStage) {
-        const ltOverride = (typeof loadLivePrefs === "function") ? parseInt(loadLivePrefs().irLatency, 10) : NaN;
         const wetFrac = Math.max(0, Math.min(1, (typeof state !== "undefined" && isFinite(state.dwPercent) ? state.dwPercent : 100) / 100.0));
         const wetDb = wetFrac <= 1e-6 ? -96 : 20 * Math.log10(wetFrac);
         const dryFrac = 1.0 - wetFrac;
@@ -252,7 +253,7 @@
           assets: { impulseResponse: "app-brir" },
           parameters: {
             channelMode: "automatic",
-            latency: [0, 128, 256, 512, 1024].includes(ltOverride) ? ltOverride : 1024,
+            latency: wantedIrLatency({}),
             convolutionRate: "full",
             wetLevel: wetDb,
             dryEnabled,
@@ -354,16 +355,17 @@
     // The compiler instance (linear memory + talc heap) is only needed
     // during branch rebuilds, and recompilation is async — unlike the
     // ash main instance there is no synchronous consumer. Drop it after
-    // 60 s without a compile (same pattern as the ash idle drop in
+    // 20 s without a compile (same pattern as the ash idle drop in
     // js/ash-worker-pool.js); the next rebuild re-instantiates from the
-    // cached module bytes. Scheduled from compileBriqProgramRust's
+    // HTTP cache. Scheduled from compileBriqProgramRust's
     // finally, so an in-flight compile can never be dropped underfoot.
     function scheduleBriqCompileDrop() {
       if (briqCompileIdleTimer) clearTimeout(briqCompileIdleTimer);
       briqCompileIdleTimer = setTimeout(() => {
         briqCompileIdleTimer = null;
         briqCompilePromise = null;
-      }, 60000);
+        briqModulePromise = null; // its bytes: the next one has them from the cache
+      }, 20000);
     }
     function getBriqCompileExports() {
       if (!briqCompilePromise) {
@@ -483,6 +485,9 @@
         node.port.postMessage({
           type: "init",
           relaxedSimd: !!mod.relaxedSimd,
+          // Real-time contexts call with whole quanta: the convolver runs in step
+          // with them and adds no latency. Offline renders keep the preset's.
+          hostBlock: ctx instanceof AudioContext ? ctx.renderQuantumSize || 128 : 0,
           wasmBytes: mod.wasmBytes,
           program: program.bytes,
           ir

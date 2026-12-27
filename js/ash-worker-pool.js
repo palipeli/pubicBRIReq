@@ -1082,10 +1082,10 @@ function appEffectiveMeterFps(rawMeterFps, powerSaver, charging) {
     return ex.live_effective_meter_fps(e.ptr, e.len, powerSaver ? 1 : 0, charging == null ? -1 : (charging ? 1 : 0));
   } catch (_) { return null; } finally { appFreeEnc(e); }
 }
-function appMeterGapMs(fpsSetting, hidden, silentLong) {
+function appMeterGapMs(fpsSetting, background, silentLong) {
   const ex = appCoreEx();
   if (!ex || typeof ex.live_meter_gap_ms !== "function") return null;
-  return ex.live_meter_gap_ms(fpsSetting | 0, hidden ? 1 : 0, silentLong ? 1 : 0);
+  return ex.live_meter_gap_ms(fpsSetting | 0, background ? 1 : 0, silentLong ? 1 : 0);
 }
 const APP_LIVE_HINTS = ["interactive", "playback", "balanced", "default"];
 function appLiveCtxPrefs(rawSettings) {
@@ -1245,6 +1245,20 @@ function appCatalogDatasets(kind) {
   if (!ex || typeof ex.catalog_datasets_json !== "function") return null;
   const text = appCallText(ex.catalog_datasets_json, [kind]);
   return text === null ? null : JSON.parse(text);
+}
+// The named columns of a CSV file (bytes), one object per row.
+function appCsvRows(buf, columns) {
+  const ex = appCoreEx();
+  if (!ex) throw new Error("app-core unavailable (catalog)");
+  const bytes = new Uint8Array(buf), size = Math.max(8, bytes.length);
+  const ptr = ex.alloc_bytes(size), names = appEncStr(columns);
+  try {
+    new Uint8Array(ex.memory.buffer, ptr, bytes.length).set(bytes);
+    return JSON.parse(appCallText(ex.csv_rows_json, [ptr, bytes.length, names.ptr, names.len]));
+  } finally {
+    ex.free_bytes(ptr, size);
+    appFreeEnc(names);
+  }
 }
 function appB64urlEncode(bytes) {
   const ex = appCoreEx();

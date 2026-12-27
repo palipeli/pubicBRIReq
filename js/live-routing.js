@@ -151,6 +151,7 @@
     // input, when no meter loop ticks (recording alone, engine restart).
     let liveBlinkDot = null;
     let liveBlinkOn = true;
+    let liveBlinkTs = 0;
     let liveBlinkTimer = null;
     function syncLiveIcon() {
       const btn = liveEl("uiTabBtn-live");
@@ -173,7 +174,10 @@
       }
     }
     function tickLiveIcon() {
-      if (!liveBlinkDot) return;
+      // Every change of the dot updates the page's layers, as much as a meter frame.
+      const now = performance.now();
+      if (!liveBlinkDot || now - liveBlinkTs < 450) return;
+      liveBlinkTs = now;
       liveBlinkOn = !liveBlinkOn;
       liveBlinkDot.style.opacity = liveBlinkOn ? "1" : "0";
     }
@@ -858,6 +862,7 @@
         // File element is paused while live dominates (saves CPU; the
         // element source stays connected and silent).
         if (!audioEl.paused) audioEl.pause();
+        parkAudioFile();
 
         // Feedback guard: a physical microphone routed to speakers can
         // howl — force the safety limiter on unless the (virtual) input

@@ -18,30 +18,41 @@ const LIST_KEY: &str = "mybrirTracks";
 /// The bundled test track: listed like the others, loaded from the server.
 const TEMPLATE: &str = "template";
 const TEMPLATE_NAME: &str = "20 - 看花.flac";
+const TEMPLATE_SECONDS: f64 = 188.040000;
 const TEMPLATE_URL: &str = "test_suite/20%20-%20%E7%9C%8B%E8%8A%B1.flac";
 
 #[derive(Clone, PartialEq, Debug)]
 struct Saved {
     id: String,
     name: String,
+    /// 0 if unknown: shown without loading the audio.
+    seconds: f64,
+}
+
+fn template() -> Saved {
+    Saved { id: TEMPLATE.into(), name: TEMPLATE_NAME.into(), seconds: TEMPLATE_SECONDS }
 }
 
 /// The stored list and the index of the selected track. Never saved: the
 /// bundled track alone.
 fn parse(stored: Option<&str>) -> (Vec<Saved>, usize) {
     let Some(root) = stored.and_then(|s| serde_json::from_str::<Value>(s).ok()) else {
-        return (vec![Saved { id: TEMPLATE.into(), name: TEMPLATE_NAME.into() }], 0);
+        return (vec![template()], 0);
     };
     let text = |t: &Value, key: &str| t[key].as_str().map(str::to_string);
+    let track = |t: &Value| match text(t, "id")? {
+        id if id == TEMPLATE => Some(template()),
+        id => Some(Saved { id, name: text(t, "name")?, seconds: t["seconds"].as_f64().unwrap_or(0.0) }),
+    };
     let tracks = root["tracks"]
         .as_array()
-        .map(|list| list.iter().filter_map(|t| Some(Saved { id: text(t, "id")?, name: text(t, "name")? })).collect())
+        .map(|list| list.iter().filter_map(track).collect())
         .unwrap_or_default();
     (tracks, root["active"].as_u64().unwrap_or(0) as usize)
 }
 
 fn to_json(tracks: &[Saved], active: usize) -> String {
-    let tracks: Vec<Value> = tracks.iter().map(|t| json!({"id": t.id, "name": t.name})).collect();
+    let tracks: Vec<Value> = tracks.iter().map(|t| json!({"id": t.id, "name": t.name, "seconds": t.seconds})).collect();
     json!({"active": active, "tracks": tracks}).to_string()
 }
 
@@ -163,7 +174,11 @@ impl Tracks {
             if i as i32 == active {
                 selected = saved.len();
             }
-            saved.push(Saved { id, name: dom::str_prop(track, "name") });
+            saved.push(Saved {
+                id,
+                name: dom::str_prop(track, "name"),
+                seconds: reflect_get(track, "seconds").as_f64().unwrap_or(0.0),
+            });
         }
         if let Ok(Some(storage)) = self.window.local_storage() {
             let _ = storage.set_item(LIST_KEY, &to_json(&saved, selected));
@@ -181,15 +196,12 @@ impl Tracks {
             let file = self.wait("persistIdbGet", &["files".into(), blob_key(&saved.id).into()]).await;
             return file.is_object().then_some(file);
         }
-        let response = self.wait("fetch", &[TEMPLATE_URL.into()]).await;
-        if !dom::bool_prop(&response, "ok") {
-            return None;
+        // Its 22 MB are fetched when first played (`trackFile`).
+        let file = js_sys::Object::new();
+        for (key, value) in [("name", saved.name.as_str()), ("type", "audio/flac"), ("source", TEMPLATE_URL)] {
+            reflect_set(&file, key, &value.into());
         }
-        let blob = JsFuture::from(call_method(&response, "blob", &[])?.dyn_into::<js_sys::Promise>().ok()?).await.ok()?;
-        let class: js_sys::Function = reflect_get(&dom::window_js(&self.window), "File").dyn_into().ok()?;
-        let options = js_sys::Object::new();
-        reflect_set(&options, "type", &"audio/flac".into());
-        js_sys::Reflect::construct(&class, &Array::of3(&Array::of1(&blob), &saved.name.as_str().into(), &options)).ok()
+        Some(file.into())
     }
 
     async fn restore(self: Rc<Self>) {
@@ -205,9 +217,11 @@ impl Tracks {
                         selected = Some(files.length());
                     }
                     files.push(&file);
-                    ids.push(&track.id.as_str().into());
+                    let known = js_sys::Object::new();
+                    reflect_set(&known, "id", &track.id.as_str().into());
+                    reflect_set(&known, "seconds", &track.seconds.into());
+                    ids.push(&known);
                 }
-                None if track.id == TEMPLATE => {}
                 None => missing += 1,
             }
         }
@@ -269,12 +283,12 @@ mod tests {
 
     #[test]
     fn stored_list() {
-        let track = |id: &str, name: &str| Saved { id: id.into(), name: name.into() };
-        let tracks = vec![track("1", "a \"b\".flac"), track(TEMPLATE, TEMPLATE_NAME)];
+        let track = |id: &str, name: &str| Saved { id: id.into(), name: name.into(), seconds: 1.5 };
+        let tracks = vec![track("1", "a \"b\".flac"), template()];
         assert_eq!(parse(Some(&to_json(&tracks, 1))), (tracks, 1));
         // Emptied by the user: stays empty. Never saved or damaged: the default.
         assert_eq!(parse(Some(&to_json(&[], 0))), (vec![], 0));
-        assert_eq!(parse(None), (vec![track(TEMPLATE, TEMPLATE_NAME)], 0));
+        assert_eq!(parse(None), (vec![template()], 0));
         assert_eq!(parse(Some("{")).0.len(), 1);
     }
 }

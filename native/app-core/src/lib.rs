@@ -25,6 +25,8 @@ mod idb;
 #[cfg(not(feature = "idb"))]
 pub mod corrections;
 #[cfg(not(feature = "idb"))]
+pub mod csv;
+#[cfg(not(feature = "idb"))]
 pub mod graph;
 #[cfg(not(feature = "idb"))]
 pub mod live;

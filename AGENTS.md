@@ -41,7 +41,7 @@ Non-negotiable while migrating:
 |---|---|
 | Live idle CPU ≤ 5% of one core | Browser Task Manager, 3×60 s median, live input running, conditions card recorded. Headless numbers are relative A/B only. |
 | Analyzer idle heap ≤ 80 MB | `usedJSHeapSize` idle-visible via `tests/perf-idle.py` (cross-check `performance.memory` in Live details). |
-| Total WASM ≤ 2.5 MB | Sum of shipped `.wasm` bytes under `vendor/` (raw, on disk). Now 10,195,876 B, of which 1,821,393 B is the recorder and 1.83 MB the spatial player, loaded only while used — over budget (ash-core 1.91 MB dominates; briq-surround 774 KB, ui-core 1.25 MB, app-core 559 KB); size reduction (serde_json footprint, ash-core hdf5) is the main remaining budget work. Report per-binary sizes every phase. Audit script: `tests/r7-budget.py`. |
+| Total WASM ≤ 2.5 MB | Sum of shipped `.wasm` bytes under `vendor/` (raw, on disk). Now 10,197,141 B, of which 1,821,393 B is the recorder and 1.83 MB the spatial player, loaded only while used — over budget (ash-core 1.91 MB dominates; briq-surround 774 KB, ui-core 1.25 MB, app-core 559 KB); size reduction (serde_json footprint, ash-core hdf5) is the main remaining budget work. Report per-binary sizes every phase. Audit script: `tests/r7-budget.py`. |
 | Boot ≤ 1.5 s warm | Warm-cache load → interactive per `tests/perf-idle.py` load scenario (navigation timing). |
 | Zero allocations / zero `postMessage` in steady-state live processing (isolated origin) | briq alloc-counter test (`native/briq` `alloc_guard_tests`) + processor code path audit; SAB/rayon paths only when `crossOriginIsolated` (R5). |
 
@@ -145,6 +145,7 @@ rows. Graph interaction (`js/graph-interaction.js`) is still JS.
 | Playback DSP (EffeTune chain application, BRIR convolver) | `js/audio-engine.js`, IR prep in `js/brir-fft-and-parsers.js` |
 | Realtime WASM engine (briq program compiler + worklet bridge) | `js/briq-worklet.js`, processor `js/briq-processor.js`; Rust core `native/briq/` (compiler in `src/compiler.rs`), built to `vendor/briq/` by `native/mybrir/build.sh` (role-briq; `native/briq/build.sh` fallback) |
 | ASH catalog/SOFA/EQ-FIR fetching, sinc resampling | `js/ash-toolset.js` |
+| ASH catalog | built in (app-core), identical to the pinned upstream commit's files; only the Sync button downloads and parses them (app-core `src/csv.rs`) |
 | When room/listener datasets load (first use of the Room or Surround panel, Generate, surround on; never at boot) | `wantAshDatasets` in `js/ash-synthesis.js`; an uploaded SOFA by `loadPersistedUserSofa` in `js/ash-toolset.js`. WASM memory never shrinks: decode large files through `ashDecodeCore` (`js/ash-worker-pool.js`), not the main core |
 | ASH synthesis pipeline (must follow upstream order) | Rust: `native/ash-host/src/synth.rs` (job, grid, room, EQ, render) + `grid.rs`/`room.rs`; `js/ash-synthesis.js` keeps inputs, progress, state and export |
 | Worker pool, job sharing, shared memory | `native/ash-host/src/{pool,shared,worker,state}.rs` → `vendor/ash-host/` via `native/ash-host/build.sh` (wasm-bindgen no-modules, global `ashHost`); set up in `js/ash-worker-pool.js` |
@@ -158,6 +159,7 @@ rows. Graph interaction (`js/graph-interaction.js`) is still JS.
 | Live routing (sink switching, recovery ladder, device lists, meters, wake lock) | Split: ui-core `live_island.rs` owns device-list refresh, latency readout, 1 Hz details/labels tick, devicechange and battery wiring (registered on `window`; JS implementations deleted); `js/live-routing.js` retains the recovery ladder, start/stop, wedge detector, and meter tap. Pure decisions in app-core `src/live.rs` (wired via `appLive*` wrappers; JS mirrors deleted — core-down defaults/aborts). Undo decisions (`poll/coalesce/diff` in app-core `src/undo.rs`) likewise wired via `appUndo*` wrappers. SAB/MSTP are feature-detected capability flags only — transports land in R5 (SAB) / with worker capture; the MediaStreamSource path remains the explicit fallback. Performance note: the 30 fps meter loop deliberately stays JS (reflective Rust per-frame calls would cost more); Rust owns only 1 Hz/event-driven cold paths |
 | Wedge detector and recovery timing | app-core `src/wedge.rs` (state and all limits; `wedge_sample` over the `extern "C"` ABI); `detectAndRecoverWedge` in `js/live-routing.js` only reads the clocks, every ~250 ms from the meter loop, with ui-core's 1 Hz tick as backup. Gate: `tests/wedge-bench.py` (injected faults; `--root` for A/B) |
 | Live input recorder | UI `native/ui-core/src/recorder.rs`; encoders (`encode.rs`: FLAC, WAV/RF64, MP3, Opus, Vorbis) and worker (`web.rs`) in `native/recorder/` → `vendor/recorder/` via its `build.sh`; boot shims `js/recorder-worker.js`, `js/recorder-worklet.js` (browsers without `MediaStreamTrackProcessor`). Owner rule: no memory while not recording, so the worker, WASM and track copy exist only during a recording and nothing of it is precached or preloaded. It writes to the origin's private file system, never to memory. Source "Live input" is the raw input before gain, BRIR and EQ; source "Spatial player" is its binaural sound before volume, EQ and effects (the renderer's preamp, solo, mute and gains are in it): the Spatial worker copies each block that was heard to the recorder's worker (`native/spatial/src/tape.rs`), so the page and the audio thread do nothing for it. Gates: `cargo test -p recorder`, `tests/recorder.py`, `tests/spatial-record.py TRACK` |
+| File player | `js/audio-controls.js`: a track is only shown (name, length, position) until it is played, and again during live input, because the `<audio>` element and the 22 MB bundled file leave 15 MB behind for good (`parkAudioFile`, `wakeAudioFile`, `trackFile`). Gate: `tests/file-player.py` |
 | Track list and its persistence | ui-core `src/track_list.rs` (list in localStorage `mybrirTracks`, audio in IndexedDB `files` under `track:<id>`); playback in `js/audio-controls.js`, which calls `onAudioTracksChanged` |
 | UI (Leptos CSR, trunk) | `native/ui-core/` → `vendor/ui-core/` via `native/ui-core/build.sh`, loaded by a module boot shim in `index.html`: layout (`src/layout.rs`), room drawer (`src/room_drawer.rs`), system theme (`src/theme.rs`), PEQ/APO (`src/peq_island.rs`, `src/peq_handlers.rs`), preset library (`src/preset_library.rs`), Live panel (`src/live_island.rs`), graph renderer (`src/graph_render.rs`); state via `__peqBridge` in `js/ash-worker-pool.js`. JS remaining: see `tests/r7-budget.py`; the ≤250-line shim budget is not met (ASH toolset, live ladder, MUSHRA, briq-surround, audio engine, graph interaction are still JS) |
 | briq-surround (upmix, surround; formerly upmix71) config params (migration, routing block assembly, auto-preamp, worst-case) | `native/briq-surround/src/params.rs` → `vendor/briq-surround/` behind `tests/r6-oracle.mjs` (JS `briq-surround.js` orchestration still serves; routing/speaker gains were already core exports) |
@@ -215,7 +217,11 @@ rows. Graph interaction (`js/graph-interaction.js`) is still JS.
    (js/briq-worklet.js) exclusively. Param-only preset
    edits patch the live node via `setParam` (no recreation), and an update that
    changes nothing in the chain does nothing; structural/IR/
-   latency changes rebuild. A closed node must hold no large buffers, since
+   latency changes rebuild. In a real-time context the convolver runs in step with the
+   render quantum (`set_host_block`, `Timing::InStep`) and adds no latency;
+   offline renders keep the preset's. Quantum and device buffer are chosen
+   together in `ensureAudioContextInitialized`: check every change with
+   `tests/live-latency.py`. A closed node must hold no large buffers, since
    Chrome may never collect it (`tests/briq-node-churn.py`). The Live tab Details shows the
    active engine + latency (`liveDetailEngine`).
    `tests/equivalence.py` gates briq offline vs the frozen mirror baseline
@@ -380,3 +386,36 @@ speaker set. Three rules, each once a leak of 40 to 190 MB:
 Gate: `tests/tab-memory.py --generate --no-gc --track TRACK` (also `--url` for the
 deployed build): 278 MB before and 190 MB after the fix once idle, 339 and 270 MB
 while Spatial plays.
+
+## Live input, measured 2026-12-27 (2.3.2 against 2.4.0)
+
+Conditions: `tests/tab-usage.py` (3 x 10 s, 15 s warm-up, limiter off, two runs
+each), Apple M1, headless Chromium 161, factory preset and reference BRIR (26,424
+taps), 48 kHz, Interactive, 10 fps. The fake microphone runs at 44.1 kHz, so Chrome
+resamples it, and it is not BlackHole, so the limiter comes on unless switched off
+(about 20 Minstr/s).
+
+| | before | now |
+|---|---|---|
+| Graph in view: CPU / Minstr/s | 12.1-12.5% / 165 | 8.4-8.5% / 131 |
+| Hidden tab: CPU / Minstr/s | 6.4% / 104 | 5.3-5.5% / 91 |
+| Window in view but not in use | as graph | 5.9% / 107 |
+| Memory after 75 s live (`footprint`) | 116 MB | 87 MB |
+| Microphone to output (`tests/live-latency.py`) | 45.8 ms | 34-41 ms |
+| Spatial: Mcycles/s / memory | 276 / 254 MB | 250 / 169 MB |
+
+- Owner's targets: **under 90 MB** is met once settled in most runs (87-99 MB; about
+  108 MB in the first 15 s). **Under 3% CPU is not met**: an empty page with a
+  microphone and a worklet that only copies takes 2.8-3.4% here.
+- What the audio costs, in Mcycles/s: Chrome's graph and wake-ups about 40, the BRIR
+  26-33, the EQ's active bands 18. Longer buffers no longer help a hidden tab.
+  **Left out (owner decision 2026-12-27):** folding the EQ into the BRIR's filter
+  (about -17 Minstr/s), which needs a click-free exchange of the filter for every
+  edit. Do not build it unless asked.
+- Every page redraw costs about 5 Mcycles, whatever is drawn. Hence 2 fps while the
+  window is not in use (`meter_gap_ms`).
+- Garbage at boot matters: V8 keeps the pages. It was 26 MB, now 7 MB.
+- WASM memory cannot shrink: never pass a whole file through a core that stays
+  (ash-host took 3.8 MB to patch one header of ash-core).
+- The fonts are cut to their text characters (no private-use icons, 0.2 instead of
+  1 MB each). An icon from them needs a new subset.

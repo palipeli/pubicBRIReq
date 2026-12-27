@@ -2,7 +2,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue.svg" alt="License: AGPL-3.0"></a>
-  <img src="https://img.shields.io/badge/version-2.3.2-blue.svg" alt="Version 2.3.2">
+  <img src="https://img.shields.io/badge/version-2.4.0-blue.svg" alt="Version 2.4.0">
   <img src="https://img.shields.io/badge/build-cargo%20%2B%20trunk-dea584.svg" alt="Build: cargo + trunk (Rust/WASM cores ship prebuilt in vendor/)">
   <img src="https://img.shields.io/badge/core-Rust%20%E2%86%92%20WASM-dea584.svg" alt="Rust/WASM engine core">
   <img src="https://img.shields.io/badge/DSP-BRIQ%20Rust%2FWASM-dea584.svg" alt="BRIQ Rust/WASM DSP">
@@ -38,7 +38,15 @@ A single browser page with no runtime dependencies that calibrates your headphon
 
 Open the **Spatial** tab and import an `.ec3`, `.m4a` or `.mp4` file with E-AC-3 JOC audio. More in [Spatial player](#spatial-player).
 
-## What's new in 2.3.2
+## What's new in 2.4.0
+
+- **Lighter live input:** with a BRIR and EQ, the tab settles at about 87 MB instead of 116 MB, and needs 8.5% of one core instead of 12.3% with the graph open, 5.4% instead of 6.4% in the background (Apple M1, headless Chromium).
+- **Less delay:** the BRIR convolver runs in step with the audio buffer and adds no latency of its own. From microphone to output: 34–41 ms instead of 46 ms on Interactive, 50 ms instead of 68 ms on Balanced, 68 ms instead of 92 ms on Playback.
+- **Meters and spectrum slow to 2 fps while another window is in use**, and return to your setting with the focus.
+- **Tracks load when you play them**, not at every start. The built-in room catalog no longer downloads again at every start either; the Sync button still does it.
+- **The Spatial player gains too:** 169 MB instead of 254 MB while playing, with slightly less CPU.
+
+From 2.3.2:
 
 - **Memory comes back after generating BRIRs:** the first generation engine was kept until the page was reloaded. After three BRIRs and a Spatial speaker set, the idle tab now holds 175–190 MB instead of 278 MB, and 270 MB instead of 339 MB while the Spatial player runs (Apple M1, headless Chromium).
 
@@ -131,7 +139,7 @@ python3 -m http.server 8123
 # open http://127.0.0.1:8123/index.html
 ```
 
-Press play — the template track auto-loads. First visit needs internet (ASH datasets, cached in IndexedDB; the built-in ASH catalog ships inside app-core and covers offline/catalog failures). To rebuild the cores yourself you need a Rust toolchain + trunk 0.22.3: `sh native/mybrir/build.sh` builds every core into `vendor/`, `sh native/ash-host/build.sh` builds the worker pool and WebGPU host, `sh native/ui-core/build.sh` builds the Leptos UI, and `sh native/sw-core/build.sh` regenerates `sw.js` (see `AGENTS.md`).
+Press play — the template track loads by itself. First visit needs internet (ASH datasets, cached in IndexedDB; the built-in ASH catalog ships inside app-core and covers offline/catalog failures). To rebuild the cores yourself you need a Rust toolchain + trunk 0.22.3: `sh native/mybrir/build.sh` builds every core into `vendor/`, `sh native/ash-host/build.sh` builds the worker pool and WebGPU host, `sh native/ui-core/build.sh` builds the Leptos UI, and `sh native/sw-core/build.sh` regenerates `sw.js` (see `AGENTS.md`).
 
 ---
 

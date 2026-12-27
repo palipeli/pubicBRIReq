@@ -64,8 +64,17 @@ pub fn can_share() -> bool {
 
 /// The ash-core module with its memory declared shared.
 #[wasm_bindgen(js_name = sharedMemoryModule)]
-pub fn shared_memory_module(bytes: &[u8]) -> Result<Vec<u8>, JsValue> {
-    shared::with_shared_memory(bytes).ok_or_else(|| js::error("ash-core has no memory section"))
+pub fn shared_memory_module(module: &js_sys::Uint8Array) -> Result<js_sys::Uint8Array, JsValue> {
+    // Only the start comes in here: memory taken for the whole module (2 MB) would
+    // stay for good.
+    let start = module.subarray(0, module.length().min(65536)).to_vec();
+    let (start, rest) =
+        shared::shared_memory_start(&start).ok_or_else(|| js::error("ash-core has no memory section"))?;
+    let rest = module.subarray(rest as u32, module.length());
+    let out = js_sys::Uint8Array::new_with_length(start.len() as u32 + rest.length());
+    out.subarray(0, start.len() as u32).copy_from(&start);
+    out.set(&rest, start.len() as u32);
+    Ok(out)
 }
 
 #[wasm_bindgen]

@@ -103,7 +103,7 @@
 
       const ctx = ensureAudioContextInitialized();
       track.decodePromise = (async () => {
-        const arrBuf = await track.file.arrayBuffer();
+        const arrBuf = await (await trackFile(track)).arrayBuffer();
         const decoded = await ctx.decodeAudioData(arrBuf);
         track.decodedBuffer = decoded;
         // Single-decoded-buffer policy (mirrors js/audio-controls.js track switching):

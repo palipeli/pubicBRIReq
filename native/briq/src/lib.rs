@@ -31,6 +31,7 @@ mod compiler;
 #[macro_use]
 mod multiply;
 mod convolver;
+use convolver::Timing;
 
 // talc dynamic WASM allocator (replaces dlmalloc in the shipped build;
 // host tests keep the system allocator via the cfg).
@@ -162,6 +163,29 @@ pub(crate) fn relaxed_enabled() -> bool {
 #[no_mangle]
 pub extern "C" fn set_relaxed_simd(on: u32) {
     RELAXED_SIMD.store(on != 0, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Frames of every `process` call of a real-time host, 0 if they vary. Read by
+/// `load_program`: the convolver then runs in step with the calls and adds no
+/// latency of its own.
+static HOST_BLOCK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+#[no_mangle]
+pub extern "C" fn set_host_block(frames: u32) {
+    HOST_BLOCK.store(frames as usize, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// From this many frames on, a step costs no more than blocks of 1024
+/// (tests/briq-bench.mjs).
+const MIN_STEP: usize = 256;
+
+fn timing(latency: usize, host_block: usize) -> Timing {
+    let steps = host_block.is_power_of_two() && (convolver::DIRECT_HEAD..=MAX_FRAMES).contains(&host_block);
+    if steps && host_block >= latency.clamp(convolver::DIRECT_HEAD, MIN_STEP) {
+        Timing::InStep(host_block)
+    } else {
+        Timing::Latency(latency)
+    }
 }
 
 #[no_mangle]
@@ -808,6 +832,7 @@ struct IrOp {
     dry_len: usize,
     dry_pos: usize,
     latency: usize,
+    in_step: bool,
     wet_in: [Vec<f32>; 2],
     wet_out: [Vec<f32>; 2],
 }
@@ -1224,13 +1249,14 @@ fn parse_program(bytes: &[u8]) -> Option<Engine> {
     for _ in 0..param_count {
         params.push(r.u64_as_f64()?);
     }
+    let timing = timing(latency, HOST_BLOCK.load(core::sync::atomic::Ordering::Relaxed));
     let mut ops = Vec::with_capacity(op_count);
     for (kind, ch, pofs, pcount) in records {
         let p = params.get(pofs..pofs + pcount)?.to_vec();
         let mut op = build_op(kind, ch, p, sample_rate, &mut ConvolverCtx {
             ir_channels,
             ir_frames,
-            latency,
+            timing,
             topology,
             has_ir: flags & 1 != 0,
         })?;
@@ -1271,7 +1297,7 @@ impl<'a> Reader<'a> {
 struct ConvolverCtx {
     ir_channels: usize,
     ir_frames: usize,
-    latency: usize,
+    timing: Timing,
     topology: u32,
     has_ir: bool,
 }
@@ -1379,7 +1405,8 @@ fn build_op(kind: u32, ch: i32, p: Vec<f64>, fs: f64, ctx: &mut ConvolverCtx) ->
             }
             let paths = topology_paths(ctx.topology, ctx.ir_channels, 2, 2)?;
             let convolver =
-                Convolver::new(ctx.ir_channels, ctx.ir_frames, ctx.latency, 2, 2, paths);
+                Convolver::new(ctx.ir_channels, ctx.ir_frames, ctx.timing, paths);
+            let latency = ctx.timing.latency();
             let pre_len = (fs * 0.5).ceil() as usize + 1;
             let wet = 10.0f64.powf(p[0] / 20.0);
             let dry = if p[1].is_nan() { 0.0 } else { 10.0f64.powf(p[1] / 20.0) };
@@ -1394,10 +1421,11 @@ fn build_op(kind: u32, ch: i32, p: Vec<f64>, fs: f64, ctx: &mut ConvolverCtx) ->
                     pre_len,
                     pre_pos: 0,
                     pre_ramp: DelayRamp::new(0.0),
-                    dry_delay: vec![0.0; 2 * (ctx.latency + 1)],
-                    dry_len: ctx.latency + 1,
+                    dry_delay: vec![0.0; 2 * (latency + 1)],
+                    dry_len: latency + 1,
                     dry_pos: 0,
-                    latency: ctx.latency,
+                    latency,
+                    in_step: matches!(ctx.timing, Timing::InStep(_)),
                     wet_in: [vec![0.0; MAX_FRAMES], vec![0.0; MAX_FRAMES]],
                     wet_out: [vec![0.0; MAX_FRAMES], vec![0.0; MAX_FRAMES]],
                 },
@@ -2239,6 +2267,15 @@ impl DelayOp {
     }
 }
 
+/// Writes `input` to a ring from `pos` on; of more than a turn, the end stays.
+fn store_ring(ring: &mut [f32], pos: usize, input: &[f32]) {
+    let skip = input.len().saturating_sub(ring.len());
+    let at = (pos + skip) % ring.len();
+    let (head, rest) = input[skip..].split_at((input.len() - skip).min(ring.len() - at));
+    ring[at..at + head.len()].copy_from_slice(head);
+    ring[..rest.len()].copy_from_slice(rest);
+}
+
 impl IrOp {
     fn process(&mut self, audio: &mut [f32], channels: usize, frames: usize) {
         let (left, right) = audio.split_at_mut(MAX_FRAMES);
@@ -2266,6 +2303,19 @@ impl IrOp {
             [&in_l[..frames], &in_r[..frames]],
             [&mut wet_l[..frames], &mut wet_r[..frames]],
         );
+        if self.wet.remaining == 0 && self.dry.remaining == 0 && self.dry.current == 0.0 {
+            // The usual case: the BRIR alone, at a settled level.
+            let gain = self.wet.current as f32;
+            for (c, (out, wet)) in [(left, wet_l), (right, wet_r)].into_iter().enumerate() {
+                store_ring(&mut self.dry_delay[c * self.dry_len..][..self.dry_len], self.dry_pos, &out[..frames]);
+                for (o, w) in out[..frames].iter_mut().zip(&wet[..frames]) {
+                    *o = w * gain;
+                }
+            }
+            self.dry_pos = (self.dry_pos + frames) % self.dry_len;
+            self.pre_ramp.advance(frames);
+            return;
+        }
         // Dry path delayed by the reported latency (dry_len = latency + 1). Its
         // line is always written, so the dry level can ramp up at any time.
         let mut read = if self.dry_pos + 1 == self.dry_len { 0 } else { self.dry_pos + 1 };
@@ -2273,7 +2323,7 @@ impl IrOp {
         for f in 0..frames {
             // Read before write: with latency 0 both are the same cell, and the
             // dry path is then one frame late (kept as is).
-            let (dl, dr) = (dry_l[read], dry_r[read]);
+            let (dl, dr) = if self.in_step { (left[f], right[f]) } else { (dry_l[read], dry_r[read]) };
             dry_l[self.dry_pos] = left[f];
             dry_r[self.dry_pos] = right[f];
             self.dry_pos = read;
@@ -2453,5 +2503,58 @@ mod alloc_guard_tests {
                 assert!((x - y).abs() < 1e-5, "resume response diverged: {x} vs {y}");
             }
         }
+    }
+
+    /// In step with the host the output is the same, without the latency.
+    #[test]
+    fn in_step_is_the_same_sound_earlier() {
+        let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let doc = br#"{"version":1,"chain":[
+            {"id":"i","type":"IRReverb","channel":"all","parameters":{"wetLevel":-3,"dryLevel":-6,"dryEnabled":true,"latency":1024}}
+        ]}"#;
+        const IR: usize = 26424;
+        let mut seed = 1u32;
+        let mut noise = move || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) as f32 / 8388608.0 - 1.0
+        };
+        let ir: Vec<f32> = (0..4 * IR).map(|i| noise() * (-((i % IR) as f32) / 5000.0).exp() * 0.1).collect();
+        let input: Vec<f32> = (0..2 * 65536).map(|_| noise() * 0.5).collect();
+        let mut run = |host: usize, frames: usize| {
+            let compiled = compiler::compile_program(doc, 48000.0, 4, IR as i64 as _, -1).unwrap();
+            let ptr = ir_reserve(4 * IR as u32);
+            unsafe { core::slice::from_raw_parts_mut(ptr, 4 * IR) }.copy_from_slice(&ir);
+            let prog = unsafe { &mut *core::ptr::addr_of_mut!(PROGRAM) };
+            prog[..compiled.bytes.len()].copy_from_slice(&compiled.bytes);
+            set_host_block(host as u32);
+            assert_eq!(load_program(compiled.bytes.len() as u32), 0);
+            set_host_block(0);
+            let (mut inp, mut out) = ([0.0f32; MAX_CHANNELS * MAX_FRAMES], [0.0f32; MAX_CHANNELS * MAX_FRAMES]);
+            let mut all = vec![];
+            for at in (0..65536).step_by(frames) {
+                for c in 0..2 {
+                    inp[c * MAX_FRAMES..][..frames].copy_from_slice(&input[c * 65536 + at..][..frames]);
+                }
+                unsafe { process(inp.as_ptr(), out.as_mut_ptr(), frames as u32) };
+                all.extend((0..frames).map(|f| (out[f], out[MAX_FRAMES + f])));
+            }
+            (latency_samples() as usize, all)
+        };
+        let (late, reference) = run(0, 128);
+        assert_eq!(late, 1024);
+        for host in [256, 512, 1024, 2048] {
+            let (latency, out) = run(host, host);
+            assert_eq!(latency, 0);
+            let (mut error, mut power) = (0.0f64, 0.0f64);
+            for (a, b) in reference[late..].iter().zip(&out) {
+                error += ((a.0 - b.0) as f64).powi(2) + ((a.1 - b.1) as f64).powi(2);
+                power += (a.0 as f64).powi(2) + (a.1 as f64).powi(2);
+            }
+            let db = 10.0 * (error / power).log10();
+            assert!(db < -120.0, "host block {host}: {db:.1} dB");
+        }
+        assert_eq!(timing(1024, 128), Timing::Latency(1024));
+        assert_eq!(timing(0, 128), Timing::InStep(128));
+        assert_eq!(timing(1024, 480), Timing::Latency(1024));
     }
 }

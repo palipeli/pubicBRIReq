@@ -251,8 +251,10 @@ pub fn finish_jobs(ctl: &Int32Array, between: &mut dyn FnMut()) -> Result<(), Js
 
 /// The module with its memory declared shared (maximum 4 GiB), so workers can
 /// read and write the main core's buffers. Only the main thread runs code on
-/// them. None if the module has no memory section.
-pub fn with_shared_memory(src: &[u8]) -> Option<Vec<u8>> {
+/// them. Given the start of the module, up to its memory section at least: the
+/// new start, and where the rest of the module goes on. None without a memory
+/// section.
+pub fn shared_memory_start(src: &[u8]) -> Option<(Vec<u8>, usize)> {
     fn uleb(src: &[u8], at: &mut usize) -> Option<usize> {
         let (mut v, mut shift) = (0usize, 0);
         loop {
@@ -292,8 +294,7 @@ pub fn with_shared_memory(src: &[u8]) -> Option<Vec<u8>> {
             out.push(5);
             push_uleb(&mut out, section.len());
             out.extend_from_slice(&section);
-            out.extend_from_slice(&src[end..]);
-            return Some(out);
+            return Some((out, end));
         }
         at = end;
     }
@@ -302,7 +303,7 @@ pub fn with_shared_memory(src: &[u8]) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::with_shared_memory;
+    use super::shared_memory_start;
 
     #[test]
     fn memory_section_is_declared_shared_with_a_maximum() {
@@ -311,12 +312,12 @@ mod tests {
         let mut module = header.to_vec();
         module.extend([1, 1, 0, 5, 3, 1, 0, 17, 11, 1, 0]);
         let mut want = header.to_vec();
-        want.extend([1, 1, 0, 5, 6, 1, 3, 17, 128, 128, 4, 11, 1, 0]);
-        assert_eq!(with_shared_memory(&module).unwrap(), want);
+        want.extend([1, 1, 0, 5, 6, 1, 3, 17, 128, 128, 4]);
+        assert_eq!(shared_memory_start(&module), Some((want, module.len() - 3)));
     }
 
     #[test]
     fn module_without_memory_is_refused() {
-        assert!(with_shared_memory(&[0, 97, 115, 109, 1, 0, 0, 0, 1, 1, 0]).is_none());
+        assert!(shared_memory_start(&[0, 97, 115, 109, 1, 0, 0, 0, 1, 1, 0]).is_none());
     }
 }

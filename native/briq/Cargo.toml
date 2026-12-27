@@ -10,11 +10,10 @@ crate-type = ["cdylib", "rlib"]
 
 [features]
 default = []
-wasm_simd = ["rustfft/wasm_simd", "realfft/wasm_simd"]
+wasm_simd = ["rustfft/wasm_simd"]
 
 [dependencies]
 rustfft.workspace = true
-realfft.workspace = true
 wide.workspace = true
 serde_json.workspace = true
 

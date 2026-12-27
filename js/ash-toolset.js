@@ -423,61 +423,6 @@
       return "other";
     }
 
-    function parseCsvRows(csvText) {
-      const text = String(csvText || "").replace(/^\uFEFF/, "");
-      const rows = [];
-      let row = [];
-      let field = "";
-      let inQuotes = false;
-      for (let i = 0; i < text.length; i++) {
-        const ch = text[i];
-        if (inQuotes) {
-          if (ch === '"') {
-            if (text[i + 1] === '"') {
-              field += '"';
-              i++;
-            } else {
-              inQuotes = false;
-            }
-          } else {
-            field += ch;
-          }
-        } else {
-          if (ch === '"') {
-            inQuotes = true;
-          } else if (ch === ",") {
-            row.push(field);
-            field = "";
-          } else if (ch === "\r") {
-            if (text[i + 1] === "\n") i++;
-            row.push(field);
-            if (row.some((c) => c.length > 0)) rows.push(row);
-            row = [];
-            field = "";
-          } else if (ch === "\n") {
-            row.push(field);
-            if (row.some((c) => c.length > 0)) rows.push(row);
-            row = [];
-            field = "";
-          } else {
-            field += ch;
-          }
-        }
-      }
-      if (field.length > 0 || row.length > 0) {
-        row.push(field);
-        if (row.some((c) => c.length > 0)) rows.push(row);
-      }
-      if (rows.length < 2) return [];
-      const headers = rows[0].map((h) => h.trim());
-      return rows.slice(1).map((cols) => {
-        const obj = {};
-        for (let c = 0; c < headers.length; c++) {
-          obj[headers[c]] = (cols[c] ?? "").trim();
-        }
-        return obj;
-      });
-    }
 
     function npyHrirToSofaData(npy, fileName) {
       // Expected ASH-Toolset HRIR NPY shape: [1, 25, 72, 2, 256] (elev -60..60 step 5, azim 0..355 step 5)
@@ -722,39 +667,50 @@
       return bestIdx;
     }
 
+    // The built-in catalog (app-core) is the pinned upstream commit's, entry for
+    // entry, so only the Sync button (`force`) downloads and parses it again.
     async function fetchAshCatalog(force = false) {
       if (ashState.catalogLoaded && !force) return;
       if (ashState.catalogPromise && !force) return await ashState.catalogPromise;
 
       const badge = document.getElementById("ashSyncBadge");
-      badge.textContent = "Syncing ShanonPearce/ASH-Toolset CSV catalogs...";
+      if (force) badge.textContent = "Syncing ShanonPearce/ASH-Toolset CSV catalogs...";
+      const listeners = ({ dummy, human }) => [...dummy, ...human].reduce((n, d) => n + d.listeners.length, 0);
+      const builtIn = () => {
+        ashState.spaces = [...ASH_CURATED_SPACES];
+        ashState.datasets = ASH_CURATED_DATASETS;
+        ashState.catalogLoaded = true;
+        populateAshSpaceSelect();
+        populateAshDatasetSelect();
+        badge.textContent = `Saved catalog (v4.2.2): ${ashState.spaces.length} spaces, ${listeners(ashState.datasets)} listeners`;
+      };
 
       ashState.catalogPromise = (async () => {
         try {
-          // The online rows take their NPY paths from the built-in seed, which
-          // loads from app-core asynchronously: have it first. The app-core
-          // helpers are in a later script, and boot calls this while parsing.
           if (!ASH_NPY_BY_SHORT.size) {
+            // The app-core helpers are in a later script, and boot calls this
+            // while parsing.
             if (typeof appCatalogSpaces !== "function") {
               await new Promise((r) => document.addEventListener("DOMContentLoaded", r, { once: true }));
             }
             await refreshAshCuratedCatalog();
           }
-          const catOpts = { cache: !force };
+          if (!force) return builtIn();
+          const catOpts = { cache: false };
           const [metaRes, reverbRes, hrirRes] = await Promise.allSettled([
             fetchAshArrayBuffer(`${ASH_GITHUB_RAW_BASE}metadata.json`, catOpts),
             fetchAshArrayBuffer(ASH_REVERB_META_URL, catOpts),
             fetchAshArrayBuffer(ASH_HRIR_META_URL, catOpts)
           ]);
-          const dec = (r) => new TextDecoder().decode(r.value.buf);
 
           if (metaRes.status === "fulfilled") {
-            try { ashState.metadata = JSON.parse(dec(metaRes)); } catch (_) {}
+            try { ashState.metadata = JSON.parse(new TextDecoder().decode(metaRes.value.buf)); } catch (_) {}
           }
 
           let spaces = [...ASH_CURATED_SPACES];
           if (reverbRes.status === "fulfilled") {
-            const rows = parseCsvRows(dec(reverbRes));
+            const rows = appCsvRows(reverbRes.value.buf,
+              "id,name_gui,ghub_link,collection_1,collection_2,meas_rt60,f_crossover,order_crossover,fade_start,low_rt60");
             if (rows.length > 0) {
               spaces = rows
                 .filter((r) => r.id)
@@ -788,7 +744,8 @@
 
           let datasets = ASH_CURATED_DATASETS;
           if (hrirRes.status === "fulfilled") {
-            const rows = parseCsvRows(dec(hrirRes));
+            const rows = appCsvRows(hrirRes.value.buf,
+              "id,name_gui,name_short,dataset,url,url_alternative,flip_polarity,hrtf_type");
             if (rows.length > 0) {
               const dummyMap = new Map();
               const humanMap = new Map();
@@ -824,19 +781,13 @@
           populateAshSpaceSelect();
           populateAshDatasetSelect();
 
-          const totalListeners = datasets.dummy.reduce((s, d) => s + d.listeners.length, 0) + datasets.human.reduce((s, d) => s + d.listeners.length, 0);
+          const totalListeners = listeners(datasets);
           const ver = ashState.metadata?.version ? `v${ashState.metadata.version}` : "latest";
           badge.textContent = `Synced ASH-Toolset ${ver} (${ashState.spaces.length} spaces, ${totalListeners} SOFA/HRIRs)`;
           showToast(`Catalog synced (${ashState.spaces.length} rooms, ${totalListeners} listeners).`, "success");
         } catch (err) {
           console.warn("ASH catalog fetch error:", err);
-          ashState.spaces = [...ASH_CURATED_SPACES];
-          ashState.datasets = ASH_CURATED_DATASETS;
-          ashState.catalogLoaded = true;
-          populateAshSpaceSelect();
-          populateAshDatasetSelect();
-          const totalListeners = ASH_CURATED_DATASETS.dummy.reduce((s, d) => s + d.listeners.length, 0) + ASH_CURATED_DATASETS.human.reduce((s, d) => s + d.listeners.length, 0);
-          badge.textContent = `Saved catalog (v4.2.2): ${ashState.spaces.length} spaces, ${totalListeners} listeners`;
+          builtIn();
         } finally {
           ashState.catalogPromise = null;
         }

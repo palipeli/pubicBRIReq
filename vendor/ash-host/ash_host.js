@@ -112,19 +112,15 @@ let ashHost = (function(exports) {
 
     /**
      * The ash-core module with its memory declared shared.
-     * @param {Uint8Array | number[]} bytes
+     * @param {Uint8Array} module
      * @returns {Uint8Array}
      */
-    function sharedMemoryModule(bytes) {
-        const ptr0 = passArray8ToWasm0(bytes, wasm.__wbindgen_malloc);
-        const len0 = WASM_VECTOR_LEN;
-        const ret = wasm.sharedMemoryModule(ptr0, len0);
-        if (ret[3]) {
-            throw takeFromExternrefTable0(ret[2]);
+    function sharedMemoryModule(module) {
+        const ret = wasm.sharedMemoryModule(module);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
         }
-        var v2 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
-        wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
-        return v2;
+        return takeFromExternrefTable0(ret[0]);
     }
     exports.sharedMemoryModule = sharedMemoryModule;
 
@@ -765,6 +761,10 @@ let ashHost = (function(exports) {
                 const ret = new Float32Array(arg0, arg1 >>> 0, arg2 >>> 0);
                 return ret;
             },
+            __wbg_new_with_length_86004102e0edb254: function(arg0) {
+                const ret = new Uint8Array(arg0 >>> 0);
+                return ret;
+            },
             __wbg_new_with_length_b48048cd23ad86d6: function(arg0) {
                 const ret = new Float32Array(arg0 >>> 0);
                 return ret;
@@ -983,6 +983,10 @@ let ashHost = (function(exports) {
                 const ret = Atomics.store(arg0, arg1 >>> 0, arg2);
                 return ret;
             }, arguments); },
+            __wbg_subarray_86403787b8830092: function(arg0, arg1, arg2) {
+                const ret = arg0.subarray(arg1 >>> 0, arg2 >>> 0);
+                return ret;
+            },
             __wbg_subarray_a5811154b417afba: function(arg0, arg1, arg2) {
                 const ret = arg0.subarray(arg1 >>> 0, arg2 >>> 0);
                 return ret;
@@ -1284,13 +1288,6 @@ let ashHost = (function(exports) {
         };
         CLOSURE_DTORS.register(real, state, state);
         return real;
-    }
-
-    function passArray8ToWasm0(arg, malloc) {
-        const ptr = malloc(arg.length * 1, 1) >>> 0;
-        getUint8ArrayMemory0().set(arg, ptr / 1);
-        WASM_VECTOR_LEN = arg.length;
-        return ptr;
     }
 
     function passStringToWasm0(arg, malloc, realloc) {

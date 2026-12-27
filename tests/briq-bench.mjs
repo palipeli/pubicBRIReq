@@ -12,7 +12,7 @@ const root = arg("--root") || here;
 const src = fs.readFileSync(path.join(root, "js/briq-worklet.js"), "utf8");
 const wasm = fs.readFileSync(path.join(root, "vendor/briq/briq-simd.wasm"));
 const preset = JSON.parse(fs.readFileSync(path.join(here, "test_suite/Michelle's RED tuning.effetune_preset"), "utf8"));
-const sandbox = { console, WeakMap, Map, Set, WebAssembly, Uint8Array, state: {}, window: {},
+const sandbox = { console, WeakMap, Map, Set, WebAssembly, Uint8Array, state: {}, window: {}, loadLivePrefs: () => ({}),
   getEffeTuneIrStageParams: (p) => p?.pipeline?.find((s) => s.name === "IR Reverb")?.parameters || null };
 vm.createContext(sandbox);
 vm.runInContext(src + "\nthis.convert = pipelineToBriqChain;", sandbox);
@@ -31,7 +31,7 @@ for (let f = 0; f < frames; f++) for (let c = 0; c < 4; c++) {
   const p = data[0] + (f * ch + c) * bytes;
   ir[c * frames + f] = bytes === 4 ? wav.readFloatLE(p) : wav.readIntLE(p, bytes) / 2 ** (bytes * 8 - 1);
 }
-async function engine(chain) {
+async function engine(chain, hostBlock = 0) {
   const ex = (await WebAssembly.instantiate(wasm, {})).instance.exports;
   ex.set_relaxed_simd?.(1);
   const json = new TextEncoder().encode(JSON.stringify({ version: 1, chain }));
@@ -45,6 +45,7 @@ async function engine(chain) {
   const prog = new Uint8Array(ex.memory.buffer, out, got).slice();
   if (hasIr) { const p = ex.ir_reserve(ir.length); new Float32Array(ex.memory.buffer, p, ir.length).set(ir); }
   new Uint8Array(ex.memory.buffer).set(prog, ex.program_ptr());
+  ex.set_host_block?.(hostBlock);
   if (ex.load_program(got)) throw new Error("load_program");
   return ex;
 }
@@ -61,6 +62,7 @@ const all = doc.chain;
 const full = await engine(all);
 console.log("chain:", all.map((s) => s.type).join(", "), "| ir", frames, "| memory", full.memory.buffer.byteLength / 1048576, "MB");
 for (const q of [128, 256, 512, 1024]) { const ns = nsPerFrame(full, q); console.log(`quantum ${q}: ${ns.toFixed(1)} ns/frame = ${(ns * 48000 / 1e7).toFixed(2)}% of a core`); }
+for (const q of [256, 512, 1024, 2048]) { const ns = nsPerFrame(await engine(all, q), q); console.log(`in step with ${q}: ${ns.toFixed(1)} ns/frame = ${(ns * 48000 / 1e7).toFixed(2)}% of a core`); }
 if (process.argv.includes("--ops")) {
   const base = nsPerFrame(full, 128);
   for (let i = 0; i < all.length; i++) {

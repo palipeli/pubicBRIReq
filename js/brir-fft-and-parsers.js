@@ -171,6 +171,7 @@
       return {
         stage: st,
         cm: typeof p.cm === "string" ? p.cm : "auto",
+        lt: p.lt,
         dw: typeof p.dw === "number" ? Math.max(-96, Math.min(12, p.dw)) : -15,
         de: typeof p.de === "boolean" ? p.de : true,
         dl: typeof p.dl === "number" ? Math.max(-96, Math.min(12, p.dl)) : 0,

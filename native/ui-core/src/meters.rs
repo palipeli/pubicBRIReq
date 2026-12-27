@@ -135,9 +135,16 @@ impl Meters {
         }
         let ctx = &self.ctx;
         let _ = ctx.set_transform(ratio, 0.0, 0.0, ratio, 0.0, 0.0);
-        ctx.clear_rect(0.0, 0.0, self.size.0, self.size.1);
-        for ((row, &pixels), text) in self.rows.iter().zip(&filled).zip(&self.text) {
-            let _ = ctx.fill_text(text, self.size.0, row.top + row.height / 2.0 + 0.5);
+        // The texts, right of the bars, change less often.
+        let bars = self.rows.iter().map(|r| r.left + r.width).fold(0.0, f64::max) + 1.0;
+        ctx.clear_rect(0.0, 0.0, bars, self.size.1);
+        if self.drawn.as_ref().is_none_or(|(_, t)| *t != self.text) {
+            ctx.clear_rect(bars, 0.0, self.size.0 - bars, self.size.1);
+            for (row, text) in self.rows.iter().zip(&self.text) {
+                let _ = ctx.fill_text(text, self.size.0, row.top + row.height / 2.0 + 0.5);
+            }
+        }
+        for (row, &pixels) in self.rows.iter().zip(&filled) {
             if pixels > 0 {
                 // The gradient spans the filled part.
                 let share = pixels as f64 / ratio / row.width;

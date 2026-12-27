@@ -342,13 +342,17 @@ pub extern "C" fn live_effective_meter_fps(
     effective_meter_fps(&text, power_saver != 0, charging_plus1)
 }
 
-pub fn meter_gap_ms(fps_setting: i32, hidden: bool, silent_long: bool) -> f64 {
+/// `background`: the tab is hidden or the window not in use. Meters nobody works
+/// with still move, twice a second; every frame costs as much as 10 ms of audio.
+pub fn meter_gap_ms(fps_setting: i32, background: bool, silent_long: bool) -> f64 {
     let gap = if fps_setting != 0 {
         1000.0 / fps_setting as f64
     } else {
         100.0
     };
-    if hidden || silent_long {
+    if background {
+        gap.max(500.0)
+    } else if silent_long {
         gap.max(100.0)
     } else {
         gap
@@ -356,8 +360,8 @@ pub fn meter_gap_ms(fps_setting: i32, hidden: bool, silent_long: bool) -> f64 {
 }
 
 #[no_mangle]
-pub extern "C" fn live_meter_gap_ms(fps_setting: i32, hidden: i32, silent_long: i32) -> f64 {
-    meter_gap_ms(fps_setting, hidden != 0, silent_long != 0)
+pub extern "C" fn live_meter_gap_ms(fps_setting: i32, background: i32, silent_long: i32) -> f64 {
+    meter_gap_ms(fps_setting, background != 0, silent_long != 0)
 }
 
 // ---------------------------------------------------------------------------
@@ -549,7 +553,8 @@ mod tests {
         assert_eq!(effective_meter_fps("30abc", false, -1), 30);
         assert_eq!(meter_gap_ms(30, false, false), 1000.0 / 30.0);
         assert_eq!(meter_gap_ms(0, false, false), 100.0);
-        assert_eq!(meter_gap_ms(60, true, false), 100.0);
+        assert_eq!(meter_gap_ms(60, true, false), 500.0);
+        assert_eq!(meter_gap_ms(60, false, true), 100.0);
         assert_eq!(ctx_prefs(None), (48000, 0));
         let s = json!({ "controls": {
             "liveCtxSampleRateSelect": { "v": "96000" },

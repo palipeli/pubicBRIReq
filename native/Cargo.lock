@@ -197,7 +197,6 @@ dependencies = [
 name = "briq"
 version = "1.0.0"
 dependencies = [
- "realfft",
  "rustfft",
  "serde_json",
  "talc",

@@ -29,6 +29,7 @@
       await rebuildAudioDspChain();
       if (audioEl.paused || audioEl.ended) {
         try {
+          await wakeAudioFile();
           await audioEl.play();
         } catch (err) {
           showToast(`Audio playback error: ${err.message}`, "error");

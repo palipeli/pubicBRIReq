@@ -6,7 +6,7 @@
 use std::cell::RefCell;
 
 use wasm_bindgen::prelude::*;
-use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement, HtmlSelectElement, Window};
+use web_sys::{CanvasGradient, CanvasRenderingContext2d, HtmlCanvasElement, HtmlSelectElement, Window};
 
 use crate::{dom, graph_render as graph};
 
@@ -19,6 +19,16 @@ const FALL_DB_PER_S: f32 = 70.0;
 const STILL_DB: f32 = 0.25;
 const DETAIL_KEY: &str = "mybrirSpectrumDetail";
 const DEFAULT_DETAIL: f64 = 6.0; // bands per octave
+
+/// Power of a level in dB, within 0.001 dB: `powf` for every bin took more time
+/// than the FFT and the drawing together.
+fn power(db: f32) -> f32 {
+    let x = db.max(-200.0) * (std::f32::consts::LOG2_10 / 10.0);
+    let whole = x.floor();
+    let f = x - whole;
+    let mantissa = 1.0 + f * (0.695_976_1 + f * (0.224_940_4 + f * 0.079_083_5));
+    mantissa * f32::from_bits(((whole as i32 + 127) << 23) as u32)
+}
 
 /// Reads levels at fractional-octave bands from an FFT.
 struct Bands {
@@ -52,14 +62,13 @@ impl Bands {
     /// Mean power of each band in dB (the level of noise stays the same for
     /// every detail setting).
     fn read(&self, bins: &[f32], out: &mut Vec<f32>) {
-        let power = |db: f32| if db > -200.0 { 10f32.powf(db * 0.1) } else { 0.0 };
         out.clear();
         out.extend(self.bands.iter().map(|&(lo, hi, mix, tilt)| {
             let mean = match mix {
                 Some(m) => power(bins[lo]) * (1.0 - m) + power(bins[hi]) * m,
                 None => bins[lo..=hi].iter().map(|&db| power(db)).sum::<f32>() / (hi - lo + 1) as f32,
             };
-            if mean > 0.0 { (10.0 * mean.log10() + tilt).max(FLOOR_DB) } else { FLOOR_DB }
+            (10.0 * mean.log10() + tilt).max(FLOOR_DB)
         }));
     }
 }
@@ -77,6 +86,9 @@ struct Spectrum {
     drawn_size: (f64, f64, bool),
     visible: bool,
     allocated: bool,
+    target: Option<(HtmlCanvasElement, CanvasRenderingContext2d)>,
+    /// The fill, for the plot height and theme it was made for.
+    fill: Option<(CanvasGradient, f64, bool)>,
 }
 
 thread_local! {
@@ -90,13 +102,20 @@ fn canvas(window: &Window) -> Option<(HtmlCanvasElement, CanvasRenderingContext2
 }
 
 impl Spectrum {
+    fn canvas(&mut self, window: &Window) -> Option<(HtmlCanvasElement, CanvasRenderingContext2d)> {
+        if self.target.is_none() {
+            self.target = canvas(window);
+        }
+        self.target.clone()
+    }
+
     /// Between sounds only the picture goes; `free` gives the memory back too.
     fn clear(&mut self, window: &Window, free: bool) {
         self.drawn.clear();
         if !(std::mem::take(&mut self.visible) || free && self.allocated) {
             return;
         }
-        let Some((canvas, ctx)) = canvas(window) else { return };
+        let Some((canvas, ctx)) = self.canvas(window) else { return };
         if free {
             canvas.set_width(0);
             canvas.set_height(0);
@@ -158,7 +177,7 @@ impl Spectrum {
     }
 
     fn draw(&mut self, window: &Window, look: (f64, f64, bool)) {
-        let Some((canvas, ctx)) = canvas(window) else { return };
+        let Some((canvas, ctx)) = self.canvas(window) else { return };
         let (width, height, is_light) = look;
         // One pixel per CSS pixel: a soft shape needs no Retina resolution, and
         // it is a quarter of the pixels to paint and keep.
@@ -191,11 +210,16 @@ impl Spectrum {
         contour();
         ctx.line_to(left + plot_w, bottom);
         ctx.close_path();
-        let gradient = ctx.create_linear_gradient(0.0, top, 0.0, bottom);
-        for (at, colour) in [0.0, 0.55, 1.0].into_iter().zip(fill) {
-            let _ = gradient.add_color_stop(at, colour);
+        if !matches!(&self.fill, Some((_, b, l)) if *b == bottom && *l == is_light) {
+            let gradient = ctx.create_linear_gradient(0.0, top, 0.0, bottom);
+            for (at, colour) in [0.0, 0.55, 1.0].into_iter().zip(fill) {
+                let _ = gradient.add_color_stop(at, colour);
+            }
+            self.fill = Some((gradient, bottom, is_light));
         }
-        ctx.set_fill_style(&gradient.into());
+        if let Some((gradient, ..)) = &self.fill {
+            ctx.set_fill_style(gradient);
+        }
         ctx.fill();
         ctx.begin_path();
         ctx.move_to(left, y(self.levels[0]));
@@ -279,6 +303,15 @@ mod tests {
                 assert!((*v as f64 - (-60.0 + 4.5 * octaves)).abs() < 0.01, "{per_octave} band {i}: {v}");
             }
         }
+    }
+
+    #[test]
+    fn power_is_close_enough() {
+        for i in 0..20000 {
+            let db = -190.0 + i as f32 * 0.01;
+            assert!((10.0 * power(db).log10() - db).abs() < 0.001, "{db} dB: {}", 10.0 * power(db).log10());
+        }
+        assert!(power(f32::NEG_INFINITY) < 1e-19);
     }
 
     #[test]
