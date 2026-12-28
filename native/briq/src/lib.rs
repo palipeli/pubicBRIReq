@@ -896,8 +896,11 @@ fn transition_frames(sample_rate: f64) -> u32 {
 // ABI: load / patch / process / reset
 // ---------------------------------------------------------------------------
 
+/// The previous engine is freed first, so that both never take memory at once.
+/// A length of 0 only frees it.
 #[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn load_program(byte_len: u32) -> u32 {
+    unsafe { ENGINE = None };
     let len = (byte_len as usize).min(PROGRAM_CAPACITY);
     if len < 12 * 4 {
         return 1;

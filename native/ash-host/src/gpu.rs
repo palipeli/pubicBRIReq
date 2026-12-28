@@ -360,6 +360,7 @@ struct Gpu {
 thread_local! {
     static GPU: RefCell<Option<Rc<Gpu>>> = const { RefCell::new(None) };
     static STARTED: Cell<bool> = const { Cell::new(false) };
+    static FRAME: RefCell<Option<JsValue>> = const { RefCell::new(None) };
     /// Jobs queued or running; they share the staging buffer and caches, so
     /// they run one at a time.
     static JOBS: Cell<u32> = const { Cell::new(0) };
@@ -517,6 +518,26 @@ impl Gpu {
     }
 }
 
+/// A hidden frame with the `navigator.gpu` to use. Chrome keeps upload memory for the
+/// document that asked for a device until that document is gone (20 MB in the tab, 30 MB
+/// in the GPU process), whatever is destroyed, so WebGPU gets a document of its own.
+fn open_frame() -> Result<JsValue, JsValue> {
+    close_frame();
+    let document = js::get(&js_sys::global(), "document");
+    let frame = js::method(&document, "createElement", &["iframe".into()])?;
+    js::set(frame.unchecked_ref(), "hidden", true);
+    js::method(&js::get(&document, "documentElement"), "append", &[frame.clone()])?;
+    let entry = js::get(&js::get(&js::get(&frame, "contentWindow"), "navigator"), "gpu");
+    FRAME.with(|f| *f.borrow_mut() = Some(frame));
+    Ok(entry)
+}
+
+fn close_frame() {
+    if let Some(frame) = FRAME.with(|f| f.borrow_mut().take()) {
+        let _ = js::method(&frame, "remove", &[]);
+    }
+}
+
 /// Request the device and compile the shaders (about half a second), once.
 pub fn start() {
     let global = js_sys::global();
@@ -526,9 +547,13 @@ pub fn start() {
     }
     STARTED.set(true);
     spawn_local(async move {
-        if let Err(e) = init(entry).await {
+        let made = async { init(open_frame()?).await }.await;
+        if let Err(e) = made {
             js::log_warn(&format!("WebGPU unavailable, ASH synthesis uses WASM: {}", js::message(&e)));
             GPU.with(|g| g.borrow_mut().take());
+        }
+        if GPU.with(|g| g.borrow().is_none()) {
+            close_frame(); // no usable adapter
         }
     });
 }
@@ -542,6 +567,7 @@ pub fn stop() {
         gpu.drop_all();
         let _ = js::method(&gpu.device, "destroy", &[]);
     }
+    close_frame();
     STARTED.set(false);
 }
 
@@ -582,6 +608,7 @@ async fn init(entry: JsValue) -> Result<(), JsValue> {
             GPU.with(|g| {
                 if g.borrow().as_ref().is_some_and(|cur| Rc::ptr_eq(cur, &gpu)) {
                     g.borrow_mut().take();
+                    close_frame();
                 }
             });
         }

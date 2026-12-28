@@ -70,12 +70,9 @@ pub fn message(e: &JsValue) -> String {
     e.as_string().unwrap_or_else(|| format!("{e:?}"))
 }
 
-/// Await `v` if it is a promise.
+/// Await `v` if it is a promise, also one of another document.
 pub async fn settle(v: JsValue) -> Result<JsValue, JsValue> {
-    match v.dyn_into::<Promise>() {
-        Ok(p) => JsFuture::from(p).await,
-        Err(v) => Ok(v),
-    }
+    JsFuture::from(Promise::resolve(&v)).await
 }
 
 pub fn call(f: &Function, args: &[JsValue]) -> Result<JsValue, JsValue> {

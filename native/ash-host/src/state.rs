@@ -264,14 +264,21 @@ pub fn stage_sources(room: &JsValue, sofa: &JsValue) -> Result<(), JsValue> {
 }
 
 /// Let go of the core, and of all that points into its memory. The page makes a
-/// fresh one when it needs it.
-pub fn forget_core() {
+/// fresh one when it needs it. Workers know only the memory they started with, so
+/// they end too; false, with nothing changed, while one works.
+pub fn forget_core() -> bool {
+    if crate::pool::busy() {
+        return false;
+    }
+    crate::pool::terminate_all();
     with(|h| {
         h.release();
         h.core = None;
+        h.module = JsValue::UNDEFINED;
         h.ctl = 0;
         h.shared_broken = false;
         h.own = Buffers::default();
     });
     gpu::reset_caches();
+    true
 }

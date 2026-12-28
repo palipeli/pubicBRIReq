@@ -61,9 +61,9 @@ def main():
                 "--use-fake-ui-for-media-stream", "--enable-gpu-rasterization", "--use-angle=metal", "--mute-audio"])
             page = ctx.pages[0]
             page.on("pageerror", lambda e: errors.append(str(e)))
-            if args.generate:  # 2 min and 1 min of idling
+            if args.generate:  # 20 s (2 min in older builds) and 1 min of idling
                 page.add_init_script("""{ const real = window.setTimeout;
-                    window.setTimeout = (f, ms, ...a) => real(f, ms === 120000 ? 9000 : ms === 60000 ? 6000 : ms, ...a); }""")
+                    window.setTimeout = (f, ms, ...a) => real(f, ms === 120000 || ms === 20000 ? 9000 : ms === 60000 ? 6000 : ms, ...a); }""")
             url = args.url or f"http://127.0.0.1:{args.port}/index.html"
             page.goto(url); page.wait_for_timeout(2500)
             page.reload(); page.wait_for_timeout(3000)

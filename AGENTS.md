@@ -159,7 +159,7 @@ rows.
 | App-shell disk cache (service worker: cache-first for `?v=`-versioned scripts/WASM, SWR for unversioned vendor assets; `APP_ASSET_V` must stay in sync with the `index.html` cache-buster, bump both together) | `sw.js` (repo root) is **generated** by `native/sw-core/build.sh` from `native/sw-core/src/lib.rs` (embedded-wasm `initSync` glue — do not hand-edit; registration inline in `index.html` unchanged) |
 | Worker script | `js/worker.js` (workers named `ash`, `recorder`, `spatial`) |
 | ASH WASM core (Rust, ABI 2: tempora's engine plus `analyze_chain` and SOFA parsing; rebuild via `native/mybrir/build.sh` role-ash → `vendor/ash-core/`, `native/ash-core/build.sh` fallback) | `native/ash-core/src/`; the page's temporary instances in ui-core `src/app/cores.rs` |
-| ASH WebGPU (spectrum averaging, DF calibration, uploads; started by `wantAshDatasets` or a generation, given back by `releaseCaches`, never at boot) | `native/ash-host/src/gpu.rs`; CPU fallback logs a warning |
+| ASH WebGPU (spectrum averaging, DF calibration, uploads; started by `wantAshDatasets` or a generation, given back by `releaseCaches`, never at boot) | `native/ash-host/src/gpu.rs`; CPU fallback logs a warning. It runs in a hidden iframe of its own, removed with it, because Chrome keeps its upload memory for as long as the document lives. Owner: do not turn WebGPU off |
 | App logic (undo, live-routing decisions, MUSHRA math, share links, data assets) | `native/app-core/src/`, linked into ui-core; `vendor/app-core/app-core.wasm` exists for the oracles only (seeds in `native/app-core/seeds/`, archives in `assets/`, made by the `gen-assets` bin) |
 | Saved state (IndexedDB, localStorage) | ui-core `src/app/persist.rs`; undo history `app/undo.rs`. Gate: `tests/r1-idb.py` |
 | Parsers, corrections, MUSHRA, exporters, undo rules | `native/app-core/src/`, gated by `tests/r2-oracle.mjs` |
@@ -372,8 +372,8 @@ on the GPU.
 
 A generation takes the tab from about 150 to 450-480 MB: the main engine grows
 to 70 MB and up to seven workers have engines of their own. Everything is given
-back by `scheduleAshReuseRelease` two minutes after the last one, or 5 s after a
-speaker set; the datasets' impulse responses, idle workers and WebGPU already after
+back by `schedule_release` 20 s after the last one (`KEEP_MS`, two minutes until
+2026-12-28), or 5 s after a speaker set; the datasets' impulse responses, idle workers and WebGPU already after
 10 s (`releaseAshLoads`). Three rules, each once a leak of 40 to 190 MB:
 
 - Nothing may keep an ash-core instance but `ashMainCoreState.ex`: a promise that
@@ -479,3 +479,37 @@ turn; medians of 5 for the start, of 3 rounds for CPU.
   `tests/spatial-record.py TRACK`).
 - Personal HRTF (synthetic SOFA, 41 MB, `tests/hrtf-memory.py`): 18 s after a
   generation 194 MB (207 before), reloaded with live input 108 MB (113).
+
+## Memory after a generation, measured 2026-12-28 (2.5.0 against 2.5.1)
+
+Owner's target: about 100 MB with live input after a generation, for 8 GB laptops.
+Conditions: Apple M1 with 8 GB, headless Chromium, the owner's 34 MB HRTF, a
+70,204-sample BRIR, live input running, **no debugger attached**
+(`tests/generation-memory.py FILE.sofa`).
+
+| MB (`footprint`) | 2.5.0 | 2.5.1 |
+|---|---|---|
+| Reloaded, live input | 119 | 103-104 |
+| Right after three BRIRs | 402 | 378-381 |
+| 40 s later | 215 (158 after its two minutes) | 89-91 |
+| 40 s after another edit | 213 | 85-86 |
+
+- **Measure without a debugger.** DevTools and Playwright keep a copy of every
+  downloaded file in the tab (4 to 9 MB a room), and a reload keeps the old page's
+  garbage in the same process: restart the browser between the stages.
+- **A view keeps a whole WASM memory.** Closed worklet processors are never
+  collected and still had `outViews`: every BRIR left an engine behind. The rules for
+  idle engines are at the top of `js/worklet.js`; `load_program(0)` empties one.
+- **WebGPU has a document of its own** (`open_frame` in `gpu.rs`): Chrome gives upload
+  memory back (20 MB in the tab, 30 MB in the GPU process) only with the document.
+  Objects from there fail `instanceof`, so `js::settle` takes any promise.
+- What edits reuse goes after 20 s (`KEEP_MS`) instead of two minutes. A generation
+  after that takes about half a second with a personal HRTF, which is read again.
+- The ash-core instance goes 8 s after each analysis, with its module, whatever its
+  size, and so do idle workers: they know only the memory they started with.
+- The BRIR is held twice, raw and as played (six times before); undo steps read theirs
+  from the store. Undo and redo load the engine **before** they apply a step: an
+  analysis afterwards counts as a new change and clears the redo list.
+- BRIRs are bit-identical to 2.5.0 with WASM and with WebGPU. Live CPU is level (hidden
+  tab, two rounds: 118 and 119 Minstr/s before, 116 now). `--root` trees for A/B need
+  `test_suite/` too: without the factory preset the EQ is missing.

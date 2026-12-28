@@ -9,8 +9,31 @@
 //
 // Engines of closed nodes, for the next node. Each new BRIR gets a new node, and
 // Chrome runs out of address space for WASM memories after about 100 if closed
-// nodes keep theirs until garbage collection.
-const idleCores = [];
+// nodes keep theirs until garbage collection. WASM memory cannot shrink and leaves
+// holes when it grows: an engine is empty while idle, is reused only for an impulse
+// response of about the same length, and goes after IDLE_SECONDS.
+const idleCores = []; // {core, samples}
+const IDLE_SECONDS = 5;
+const IDLE_MOST = 4; // then any is reused
+let idleSince = 0;
+
+function keepCore(core, samples) {
+  core.load_program(0); // frees the chain
+  idleCores.push({ core, samples });
+  idleSince = currentTime;
+}
+
+function takeCore(samples) {
+  let i = idleCores.findIndex((e) => samples <= e.samples && e.samples <= 1.25 * samples);
+  if (i < 0 && idleCores.length >= IDLE_MOST) i = 0;
+  return i < 0 ? null : idleCores.splice(i, 1)[0].core;
+}
+
+function dropIdleCores() {
+  idleCores.length = 0;
+  // Never touched, so it costs nothing, but its size makes Chrome collect the engines.
+  new ArrayBuffer(96 * 1024 * 1024);
+}
 
 class BriqProcessor extends AudioWorkletProcessor {
   constructor() {
@@ -31,9 +54,9 @@ class BriqProcessor extends AudioWorkletProcessor {
     if (!msg || typeof msg.type !== "string") return;
     if (msg.type === "init") { this.init(msg); return; }
     if (msg.type === "close") {
-      if (this.core) idleCores.push(this.core);
+      if (this.core) keepCore(this.core, this.irSamples);
       this.closed = true;
-      this.core = this.mem = null;
+      this.core = this.mem = this.outViews = null; // a view keeps the engine's whole memory
       this.ready = false;
       return;
     }
@@ -66,11 +89,12 @@ class BriqProcessor extends AudioWorkletProcessor {
     try {
       if (!msg.wasmBytes) throw new Error("briq wasm bytes missing");
       if (!msg.program || !msg.program.length) throw new Error("briq program missing");
-      const ex = idleCores.pop() || (await WebAssembly.instantiate(msg.wasmBytes, {})).instance.exports;
+      this.irSamples = msg.ir ? msg.ir.length : 0;
+      const ex = takeCore(this.irSamples) || (await WebAssembly.instantiate(msg.wasmBytes, {})).instance.exports;
       if (typeof ex.abi_version !== "function" || ex.abi_version() !== 1) {
         throw new Error("briq ABI version mismatch (want 1)");
       }
-      if (this.closed) { idleCores.push(ex); return; }
+      if (this.closed) { keepCore(ex, this.irSamples); return; }
       this.core = ex;
       if (typeof ex.set_relaxed_simd === "function") ex.set_relaxed_simd(msg.relaxedSimd ? 1 : 0);
       ex.set_host_block(msg.hostBlock); // engines are reused: set it even when 0
@@ -97,6 +121,7 @@ class BriqProcessor extends AudioWorkletProcessor {
 
   process(inputs, outputs) {
     if (this.closed) return false;
+    if (idleCores.length && currentTime - idleSince > IDLE_SECONDS) dropIdleCores();
     const input = inputs[0] || [];
     const output = outputs[0] || [];
     if (!this.ready || !this.core) {
@@ -172,7 +197,7 @@ class Upmix71Processor extends AudioWorkletProcessor {
   handleMessage(msg) {
     if (!msg || typeof msg.type !== "string") return;
     if (msg.type === "init") { this.init(msg); return; }
-    if (msg.type === "close") { this.closed = true; this.core = null; this.ready = false; return; }
+    if (msg.type === "close") { this.closed = true; this.core = this.mem32 = null; this.ready = false; return; }
     if (msg.type === "uploadIRs" || msg.type === "setParams" || msg.type === "loadIR" || msg.type === "reset") {
       if (this.ready && this.core) this.applyOne(msg);
       else this.pending.push(msg);

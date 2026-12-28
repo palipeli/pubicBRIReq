@@ -573,16 +573,6 @@ let ashHost = (function(exports) {
                 const ret = result;
                 return ret;
             },
-            __wbg_instanceof_Promise_ae604348054a7a8a: function(arg0) {
-                let result;
-                try {
-                    result = arg0 instanceof Promise;
-                } catch (_) {
-                    result = false;
-                }
-                const ret = result;
-                return ret;
-            },
             __wbg_instanceof_SharedArrayBuffer_65b4791e10a9880b: function(arg0) {
                 let result;
                 try {
@@ -1040,7 +1030,7 @@ let ashHost = (function(exports) {
                 arg0.writeBuffer(arg1, arg2 >>> 0, arg3);
             }, arguments); },
             __wbindgen_generic_0000000000000001: function(arg0, arg1) {
-                // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 130, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+                // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 131, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
                 const ret = makeMutClosure(arg0, arg1, wasm_bindgen_b0af58f01241b805___convert__closures_____invoke___wasm_bindgen_b0af58f01241b805___JsValue__core_6a51abefd5362b2___result__Result_____wasm_bindgen_b0af58f01241b805___JsError___true_);
                 return ret;
             },

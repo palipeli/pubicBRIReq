@@ -10,7 +10,7 @@ use js_sys::{Float32Array, JsString, WeakMap};
 use serde_json::json;
 use wasm_bindgen::{JsCast, JsValue};
 
-use super::{brir, calc, files, graph, persist, state::target, surround, toast};
+use super::{brir, calc, cores, files, graph, persist, state::target, surround, toast};
 use crate::{args, js::*, obj};
 
 const SETTINGS: [&str; 20] = [
@@ -23,8 +23,6 @@ const BRIR: [&str; 11] = [
     "brirLoaded", "brirFileName", "brirNumChannels", "brirLengthSamples", "brirFftSize", "brirPreparedFromPreset",
     "sampleRate", "brirExportScale", "brirMaxAmpEst", "brirCropSamples", "brirProvenance",
 ];
-/// Channels kept in memory for older steps; the rest is read from the store.
-const IN_MEMORY: f64 = 8.0 * 1024.0 * 1024.0;
 
 #[derive(Clone)]
 struct Snapshot {
@@ -54,10 +52,6 @@ impl Snapshot {
 
     fn same(&self, other: &Snapshot) -> bool {
         self.settings == other.settings && self.brir == other.brir && *self.channels.borrow() == *other.channels.borrow()
-    }
-
-    fn bytes(&self) -> f64 {
-        self.channels.borrow().as_ref().map_or(0.0, |c| c.iter().map(|c| c.f64_or("byteLength", 0.0)).sum())
     }
 
     fn blob_id(&self) -> Option<String> {
@@ -251,6 +245,9 @@ fn step(back: bool) {
         return toast(&format!("Nothing to {}.", if back { "undo" } else { "redo" }), "info");
     };
     spawn(async move {
+        // Analyzed later, the BRIR would count as a new change and end the redo list.
+        cores::renew_ash_soon();
+        cores::init_ash().await;
         apply(snap).await;
         save_soon();
         toast(&format!("{}: {label}", if back { "Undid" } else { "Redid" }), "info");
@@ -347,12 +344,9 @@ async fn write() -> R<()> {
     }
     let stored: HashSet<String> = persist::keys("brirBlobs").await.into_iter().collect();
     HISTORY.with_borrow(|h| {
-        let mut held = 0.0;
-        for step in h.undo.iter().rev().chain(h.redo.iter().rev()) {
-            let bytes = step.snap.bytes();
-            if held + bytes <= IN_MEMORY {
-                held += bytes;
-            } else if step.snap.blob_id().is_some_and(|id| stored.contains(&id)) {
+        // Older steps read their channels from the store when undone to.
+        for step in h.undo.iter().chain(&h.redo) {
+            if step.snap.blob_id().is_some_and(|id| stored.contains(&id)) {
                 *step.snap.channels.borrow_mut() = None;
             }
         }

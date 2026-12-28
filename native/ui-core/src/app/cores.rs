@@ -2,8 +2,8 @@
 //!
 //! The page's own analysis is linked in (calc.rs). WASM memory cannot shrink, so
 //! what needs much of it once (preparing and analyzing a BRIR, decoding files,
-//! generating) runs in this instance, which is dropped afterwards and made again
-//! when needed; only the compiled module stays.
+//! generating) runs in this instance, which is dropped afterwards with its module
+//! (another 3 MB) and made again when needed.
 
 use std::{cell::RefCell, rc::Rc};
 
@@ -11,11 +11,8 @@ use futures_util::lock::Mutex;
 use js_sys::{Float32Array, Uint8Array};
 use wasm_bindgen::JsValue;
 
-use super::{ash_data, ash_synth, heap::Heap, surround};
+use super::{ash_data, ash_synth, brir, heap::Heap, surround};
 use crate::{args, js::*, obj};
-
-/// An instance above this is replaced once it is idle.
-const KEEP_BYTES: f64 = 6.0 * 1024.0 * 1024.0;
 
 thread_local! {
     static MODULE: RefCell<Option<J>> = const { RefCell::new(None) };
@@ -117,14 +114,15 @@ fn unavailable(what: &str) -> JsValue {
     error(&format!("ash-core unavailable for {what}"))
 }
 
-/// Drop the instance if it has grown and nothing uses it.
+/// Drop the instance and its module; later if something uses them.
 pub fn settle_ash() {
-    let ex = holder().get("ex");
-    if ex.at("memory.buffer").f64_or("byteLength", 0.0) < KEEP_BYTES || ash_synth::busy() || surround::building() {
-        return;
+    if ash_synth::busy() || surround::building() || !ash_host::forget_core() {
+        return renew_ash_soon();
     }
-    ash_host::forget_core();
     holder().set("ex", NULL);
+    MODULE.set(None);
+    brir::forget_prepared();
+    collect_soon();
 }
 
 /// After an analysis; after a generation its own release does it.

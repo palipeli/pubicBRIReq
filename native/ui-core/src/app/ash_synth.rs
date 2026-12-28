@@ -58,7 +58,7 @@ pub fn wanted() -> bool {
 
 /// Ten seconds after a generation go the impulse responses of the datasets (40 MB for
 /// a dense listener; the engine has its own grid of them), the idle workers and
-/// WebGPU, 60 MB.
+/// WebGPU.
 fn release_loads() {
     if busy() {
         return; // its end schedules the next release
@@ -69,8 +69,12 @@ fn release_loads() {
     cores::collect_soon();
 }
 
-/// What edits reuse goes `delay` ms after the last generation: two minutes, or
-/// seconds after a speaker set, which is not edited afterwards.
+/// How long after a generation or a loaded dataset what edits reuse stays, about
+/// 100 MB. Without it an edit takes half a second instead of milliseconds.
+pub const KEEP_MS: u32 = 20_000;
+
+/// What edits reuse goes `delay` ms after the last generation: `KEEP_MS`, or sooner
+/// after a speaker set, which is not edited afterwards.
 pub fn schedule_release(delay: u32) {
     HOLDS.set(true);
     LOADS_TIMER.set(Some(Timeout::new(delay.min(10_000), release_loads)));
@@ -148,6 +152,7 @@ pub fn prewarm() {
     spawn(async {
         if cores::init_ash().await.is_some() {
             let _ = ash_host::prewarm();
+            schedule_release(KEEP_MS); // there may be no generation
         }
     });
 }
@@ -368,7 +373,7 @@ pub async fn generate(request: Request) -> R {
     if !busy() {
         button.set("disabled", false);
     }
-    schedule_release(if request.capture.is_some() { 5000 } else { 120_000 });
+    schedule_release(if request.capture.is_some() { 5000 } else { KEEP_MS });
     result
 }
 
@@ -429,7 +434,7 @@ pub fn want() -> J {
                 }
             };
             futures_util::join!(room, data::load_listener());
-            schedule_release(120_000);
+            schedule_release(KEEP_MS);
             DONE
         }).into();
         win().set("ashDatasetsWanted", &load);

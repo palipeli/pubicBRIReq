@@ -409,7 +409,7 @@ fn stage() {
     if let Err(e) = ash_host::stage_sources(&ash.get("loadedRoomIr").0, &ash.get("loadedListenerSofa").0) {
         warn("ASH dataset staging failed:", &e);
     }
-    ash_synth::schedule_release(120_000);
+    ash_synth::schedule_release(ash_synth::KEEP_MS);
 }
 
 // --- Catalog and selects ---
@@ -830,7 +830,7 @@ pub fn use_own_listener(sofa: &J, file: &str) {
     mark_own(sofa, file);
     ash().set("loadedListenerSofa", sofa);
     show_own_listener(sofa);
-    ash_synth::schedule_release(120_000);
+    ash_synth::schedule_release(ash_synth::KEEP_MS);
 }
 
 pub fn mark_own(sofa: &J, file: &str) {

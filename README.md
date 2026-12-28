@@ -2,7 +2,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue.svg" alt="License: AGPL-3.0"></a>
-  <img src="https://img.shields.io/badge/version-2.5.0-blue.svg" alt="Version 2.5.0">
+  <img src="https://img.shields.io/badge/version-2.5.1-blue.svg" alt="Version 2.5.1">
   <img src="https://img.shields.io/badge/build-cargo%20%2B%20trunk-dea584.svg" alt="Build: cargo + trunk (Rust/WASM cores ship prebuilt in vendor/)">
   <img src="https://img.shields.io/badge/core-Rust%20%E2%86%92%20WASM-dea584.svg" alt="Rust/WASM engine core">
   <img src="https://img.shields.io/badge/DSP-BRIQ%20Rust%2FWASM-dea584.svg" alt="BRIQ Rust/WASM DSP">
@@ -38,7 +38,14 @@ A single browser page with no runtime dependencies that calibrates your headphon
 
 Open the **Spatial** tab and import an `.ec3`, `.m4a` or `.mp4` file with E-AC-3 JOC audio. More in [Spatial player](#spatial-player).
 
-## What's new in 2.5.0
+## What's new in 2.5.1
+
+- **Generating a BRIR no longer leaves the memory full:** with live input running and a 34 MB personal HRTF, the tab is back at about 90 MB 40 seconds after generating, instead of 215 MB. That is less than before the generation, and made for laptops with 8 GB (Apple M1, headless Chromium).
+- **WebGPU stays on and gives its memory back** when a generation is done.
+- **Quick edits stay quick for 20 seconds** after the last one, instead of two minutes. After that, the next one takes about half a second.
+- The BRIRs are bit-identical to 2.5.0.
+
+From 2.5.0:
 
 - **The whole app now runs in Rust:** 27 JavaScript files are gone. Two small ones remain, which the browser needs to start workers and audio processors.
 - **Lighter to load:** 8 requests and 4.1 MB at the start instead of 34 and 6.5 MB.

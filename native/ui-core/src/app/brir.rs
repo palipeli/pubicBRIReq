@@ -284,6 +284,11 @@ pub fn load(four: &J, fs: f64, channels: f64, frames: f64, name: &str) {
     engine().set("brirBufferCacheKey", "");
 }
 
+/// The prepared copy goes once both the analyzer and the convolver had it.
+pub fn forget_prepared() {
+    PREPARED.set(None);
+}
+
 pub fn unload() {
     let s = state();
     s.set("brirLoaded", false);

@@ -199,6 +199,11 @@ pub fn terminate_idle() {
     }
 }
 
+/// Whether a session or a task needs the workers.
+pub fn busy() -> bool {
+    pool(|p| p.sessions > 0 || p.recs.iter().any(|r| !r.failed.get() && !r.pending.borrow().is_empty()))
+}
+
 fn schedule_teardown() {
     cancel_teardown();
     pool(|p| {

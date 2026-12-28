@@ -19,7 +19,8 @@ const LATENCIES: [i64; 5] = [0, 128, 256, 512, 1024];
 thread_local! {
     static BYTES: RefCell<Option<J>> = const { RefCell::new(None) };
     static DROP: Cell<Option<gloo_timers::callback::Timeout>> = const { Cell::new(None) };
-    // The latest prepared impulse responses, newest last.
+    // The latest prepared impulse responses, newest last: that of the loaded BRIR and
+    // while a blind test runs the ones it switches between.
     static IRS: RefCell<Vec<(String, J)>> = const { RefCell::new(Vec::new()) };
     static MODULES: js_sys::WeakMap = js_sys::WeakMap::new();
     static RAW_IDS: js_sys::WeakMap = js_sys::WeakMap::new();
@@ -260,6 +261,7 @@ pub async fn impulse_response(rate: f64, source: Option<&Source>) -> R {
     let s = state();
     let raw = source.map_or_else(|| s.get("brirRawChannels"), |s| s.channels.clone());
     if !raw.truthy() {
+        IRS.set(Vec::new());
         return Ok(NULL);
     }
     let preset = source.map(|s| s.preset.clone()).filter(J::truthy).unwrap_or_else(|| s.get("preset"));
@@ -307,7 +309,9 @@ pub async fn impulse_response(rate: f64, source: Option<&Source>) -> R {
     let frames = out.first().map_or(0, J::len) as u32;
     let result = obj! { "channels" => out.into_iter().collect::<J>(), "frames" => frames };
     IRS.with_borrow_mut(|irs| {
-        if irs.len() >= 4 {
+        if source.is_none() {
+            irs.clear();
+        } else if irs.len() >= 4 {
             irs.remove(0);
         }
         irs.push((key, result.clone()));

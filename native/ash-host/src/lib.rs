@@ -57,8 +57,8 @@ pub fn set_core(exports: JsValue, module: JsValue) -> Result<(), JsValue> {
 }
 
 /// Let go of the main-thread instance, so that its memory can be collected.
-pub fn forget_core() {
-    state::forget_core();
+pub fn forget_core() -> bool {
+    state::forget_core()
 }
 
 /// Whether the core should be instantiated with shared memory.
