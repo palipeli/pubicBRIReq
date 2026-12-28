@@ -431,6 +431,7 @@ fn tick() {
             id("liveClipLed").set("className", format!("{CLIPPED} cursor-pointer"));
         }
     }
+    meters::turn_icon(hidden);
     live::meter_tick(at, repaint);
     if playing {
         live::detect_wedge(at);

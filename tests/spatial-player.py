@@ -113,10 +113,10 @@ def main():
             page.keyboard.press("ArrowDown")
             check("keyboard volume", text("spatialVolumeVal") == "-2.0 dB")
 
-            turn = lambda: page.evaluate("spatialRing.style.transform")
+            turn = lambda: page.evaluate("spatialRingTurning.width ? spatialRingTurning.toDataURL() : spatialRing.style.transform")
             before = turn()
             page.wait_for_timeout(500)
-            check("menu icon turns while playing", "rotate" in before and turn() != before, f"{before} {turn()}")
+            check("menu icon turns while playing", before.startswith("data:") and turn() != before, before[:40])
             page.keyboard.press("Space")
             page.wait_for_timeout(400)
             at, before = seconds(), turn()

@@ -3,6 +3,7 @@
 //! text and no layout. The meter tick in `app/engine.rs` calls `draw`.
 
 use std::cell::RefCell;
+use std::f64::consts::TAU;
 
 use wasm_bindgen::prelude::*;
 use web_sys::{AnalyserNode, CanvasGradient, CanvasRenderingContext2d, HtmlCanvasElement, HtmlElement, Window};
@@ -151,8 +152,18 @@ impl Meters {
 
 /// The ring of the Spatial menu icon, turned by the meter tick while the player
 /// sounds: no timer or animation of its own, so no frame that was not due anyway.
+/// It turns as a picture on a canvas, because Chrome rebuilds the layers of the whole
+/// page for every rotated element (9 ms with the EQ drawer open). The SVG takes over
+/// at rest.
 struct Ring {
+    svg: web_sys::CssStyleDeclaration,
+    canvas: HtmlCanvasElement,
+    ctx: CanvasRenderingContext2d,
+    /// Live: the icon's colour now.
     style: web_sys::CssStyleDeclaration,
+    /// Window width and pixel ratio the canvas was sized for.
+    look: (f64, f64),
+    turning: bool,
     still: Option<web_sys::MediaQueryList>,
     turn: f64,
     last: f64,
@@ -168,18 +179,68 @@ fn turned(turn: f64, ms: f64) -> f64 {
 
 impl Ring {
     fn new(window: &Window) -> Option<Ring> {
-        let ring = dom::by_id(&window.document()?, "spatialRing")?;
+        let doc = window.document()?;
+        let svg = dom::by_id(&doc, "spatialRing")?.unchecked_ref::<HtmlElement>().style();
+        let canvas: HtmlCanvasElement = dom::by_id(&doc, "spatialRingTurning")?.dyn_into().ok()?;
+        let ctx = canvas.get_context("2d").ok()??.dyn_into().ok()?;
+        let style = window.get_computed_style(&canvas).ok()??;
         let still = window.match_media("(prefers-reduced-motion: reduce)").ok().flatten();
-        Some(Ring { style: ring.unchecked_ref::<HtmlElement>().style(), still, turn: 0.0, last: 0.0 })
+        Some(Ring { svg, canvas, ctx, style, look: (0.0, 0.0), turning: false, still, turn: 0.0, last: 0.0 })
     }
 
-    fn step(&mut self, now: f64) {
+    fn step(&mut self, window: &Window, now: f64) {
         if self.still.as_ref().is_some_and(|q| q.matches()) {
-            return;
+            return self.rest();
         }
         self.turn = turned(self.turn, now - self.last);
         self.last = now;
-        let _ = self.style.set_property("transform", &format!("rotate({:.1}deg)", self.turn * 360.0));
+        if !self.turning {
+            self.turning = true;
+            self.look = (0.0, 0.0);
+            let _ = self.canvas.style().set_property("display", "block");
+            let _ = self.svg.set_property("visibility", "hidden");
+        }
+        self.draw(window);
+    }
+
+    /// The path and the dot of `#spatialRing`, 24 units wide.
+    fn draw(&mut self, window: &Window) {
+        let look = (window.inner_width().ok().and_then(|w| w.as_f64()).unwrap_or(0.0), window.device_pixel_ratio());
+        if self.look != look {
+            self.look = look;
+            let side = (f64::from(self.canvas.client_width()) * look.1).round() as u32;
+            self.canvas.set_width(side);
+            self.canvas.set_height(side);
+        }
+        let ctx = &self.ctx;
+        let scale = f64::from(self.canvas.width()) / 24.0;
+        let _ = ctx.set_transform(scale, 0.0, 0.0, scale, 0.0, 0.0);
+        ctx.clear_rect(0.0, 0.0, 24.0, 24.0);
+        let _ = ctx.translate(12.0, 12.0);
+        let _ = ctx.rotate(self.turn * TAU);
+        let colour = self.style.get_property_value("color").unwrap_or_default();
+        ctx.set_stroke_style_str(&colour);
+        ctx.set_fill_style_str(&colour);
+        ctx.set_line_width(2.2);
+        ctx.set_line_cap("round");
+        ctx.begin_path();
+        let _ = ctx.arc(0.0, 0.0, 9.0, (-2.3f64).atan2(8.7), (-8.7f64).atan2(2.3) + TAU);
+        ctx.stroke();
+        ctx.begin_path();
+        let _ = ctx.arc(6.4, -6.4, 2.3, 0.0, TAU);
+        ctx.fill();
+    }
+
+    /// The SVG where the canvas stopped; the canvas gives its memory back.
+    fn rest(&mut self) {
+        if !std::mem::take(&mut self.turning) {
+            return;
+        }
+        let _ = self.svg.set_property("transform", &format!("rotate({:.1}deg)", self.turn * 360.0));
+        let _ = self.svg.remove_property("visibility");
+        let _ = self.canvas.style().remove_property("display");
+        self.canvas.set_width(0);
+        self.canvas.set_height(0);
     }
 }
 
@@ -200,11 +261,20 @@ pub fn draw(analysers: [Option<&AnalyserNode>; 2], show: bool, repaint_text: boo
         if let (true, Some(m)) = (show, &mut p.meters) {
             m.frame(&p.window, peaks, repaint_text);
         }
-        if let (Some(ring), true) = (&mut p.ring, quick::spatial_playing()) {
-            ring.step(js_sys::Date::now());
-        }
         peaks[0].max(peaks[1])
     })
+}
+
+/// The Spatial menu icon, at every meter tick; it turns only in view.
+pub fn turn_icon(hidden: bool) {
+    PANEL.with_borrow_mut(|p| {
+        let Some(Panel { window, ring: Some(ring), .. }) = p else { return };
+        match quick::spatial_playing() {
+            true if hidden => {}
+            true => ring.step(window, js_sys::Date::now()),
+            false => ring.rest(),
+        }
+    });
 }
 
 /// The input level of the Live tab.

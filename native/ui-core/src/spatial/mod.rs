@@ -140,24 +140,49 @@ fn numbers(values: &[f64]) -> JsValue {
 
 /// Pairs of a set generated for `src`, reordered for `dst` by universe slot
 /// (an LFE takes the centre pair). `None` when `src` lacks a slot `dst`
-/// needs.
-fn remap_set(data: &[f32], src: &'static briq_surround::layouts::Layout, dst: &'static briq_surround::layouts::Layout) -> Option<Vec<f32>> {
-    let taps = data.len() / (src.channels.len() * 2);
-    if taps == 0 || data.len() != src.channels.len() * 2 * taps {
+/// needs. Sets stay in JS arrays: up to 27 MB that this module's memory, which
+/// never shrinks, would keep for good.
+fn remap_set(data: &Float32Array, src: &'static briq_surround::layouts::Layout, dst: &'static briq_surround::layouts::Layout) -> Option<Float32Array> {
+    let taps = data.length() / (src.channels.len() * 2) as u32;
+    if taps == 0 || data.length() != src.channels.len() as u32 * 2 * taps {
         return None;
     }
-    let mut out = Vec::with_capacity(dst.channels.len() * 2 * taps);
-    for &u in dst.channels {
+    if src.code == dst.code {
+        return Some(data.clone());
+    }
+    let out = Float32Array::new_with_length(dst.channels.len() as u32 * 2 * taps);
+    for (to, &u) in dst.channels.iter().enumerate() {
         let slot = u as usize;
         let want = if briq_surround::layouts::is_lfe(slot) {
             briq_surround::layouts::CENTRE
         } else {
             slot
         };
-        let at = src.channels.iter().position(|&s| s as usize == want)?;
-        out.extend_from_slice(&data[at * 2 * taps..][..2 * taps]);
+        let at = src.channels.iter().position(|&s| s as usize == want)? as u32;
+        out.set(&data.subarray(at * 2 * taps, (at + 1) * 2 * taps), to as u32 * 2 * taps);
     }
     Some(out)
+}
+
+/// Names of the layout's speakers without sound in `set`.
+fn silent_in(set: &Float32Array, channels: &[u8]) -> Vec<&'static str> {
+    let pair = set.length() / channels.len().max(1) as u32;
+    let mut part = vec![0.0f32; 4096];
+    model::silent_speakers(channels, |channel| {
+        let (mut at, end) = (channel as u32 * pair, (channel as u32 + 1) * pair);
+        while at < end {
+            let n = (end - at).min(part.len() as u32);
+            let part = &mut part[..n as usize];
+            set.subarray(at, at + n).copy_to(part);
+            let energy: f64 = part.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+            // Enough to know that it sounds.
+            if energy > 1e-20 {
+                return energy;
+            }
+            at += n;
+        }
+        0.0
+    })
 }
 
 impl Spatial {
@@ -486,9 +511,9 @@ impl Spatial {
             let fs = number(&saved, "fs");
             let data = Float32Array::new(&reflect_get(&saved, "data"));
             let src = briq_surround::layouts::by_name(&meta.layout);
-            let pairs = src.and_then(|src| remap_set(&data.to_vec(), src, layout));
+            let pairs = src.and_then(|src| remap_set(&data, src, layout));
             if let Some(pairs) = pairs {
-                let silent = model::silent_speakers(&pairs, layout.channels);
+                let silent = silent_in(&pairs, layout.channels);
                 if !silent.is_empty() {
                     return Err(format!(
                         "The saved room set has no sound for {}. Generate the room set again.",
@@ -496,7 +521,7 @@ impl Spatial {
                     )
                     .into());
                 }
-                return self.resampled(&Float32Array::from(&pairs[..]), fs, count).await;
+                return self.resampled(&pairs, fs, count).await;
             }
         }
         // The layout's pairs are kept, so that a known listener needs none of the
@@ -661,8 +686,7 @@ impl Spatial {
         paths.iter().enumerate().for_each(|(i, p)| all.set(&p.subarray(0, taps), i as u32 * taps));
         // A direction outside the post grid exports as silence; never store
         // a set the fold would have to refuse.
-        let flat = all.to_vec();
-        let silent = model::silent_speakers(&flat, layout.channels);
+        let silent = silent_in(&all, layout.channels);
         if !silent.is_empty() {
             return Err(format!(
                 "The synthesis returned no sound for {}. Set Spatial Resolution to High in the Room panel's Advanced settings and generate again.",

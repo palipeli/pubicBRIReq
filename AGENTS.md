@@ -177,7 +177,7 @@ rows.
 | Spatial player (E-AC-3 JOC object audio): playlists, transport, renderer settings, visualiser | ui-core `src/spatial/{mod,model,scene}.rs` (settings in `state.spatial`, library in IDB `spatialLibraryV1`, audio in files `spatialTrack:<key>`); markup `#spatialSection` and the drawer panels `playlist`/`renderer`/`spatial-details` in `index.html`. The room layer redraws only when the view changes, the sound layer in the meter tick; both give their memory back while the player is out of view |
 | Spatial decoding and the 12-speaker binaural fold | `native/spatial/` (media reader, object positions, player, worker; fold in `native/briq-surround/src/fold.rs`) → `vendor/spatial/`; boot in `js/worker.js`, output in `js/worklet.js`. The worker, both WASM modules and the track exist only while a track is loaded and are given back 60 s after a pause. Gates: `cargo test -p spatial`, `tests/spatial-worklet.mjs`, `tests/spatial-player.py TRACK` (no object-audio track is in the repo) |
 | E-AC-3 JOC decoder | OpenJOC (Apache-2.0) at a pinned commit plus `native/openjoc/openjoc.patch` (settings in the C interface, FFTs, SIMD-friendly loops, no duplicate parsing or copies) → `vendor/openjoc/` via `native/openjoc/build.sh`. Compare every change with the previous build: `tests/openjoc-pcm.mjs OLD.wasm NEW.wasm FILE.eac3` |
-| Room sets for surround and the spatial player | `hrirs` and `generate` in ui-core `src/app/surround.rs`; the player keeps the plain HRIR pairs in IDB `spatialHrirV1`, so a known listener starts without the ASH datasets |
+| Room sets for surround and the spatial player | `hrirs` and `generate` in ui-core `src/app/surround.rs`; the player keeps the plain HRIR pairs in IDB `spatialHrirV2`, so a known listener starts without the ASH datasets |
 | Which sound gets the BRIR | ui-core `src/app/engine.rs`: files and live input enter through `fileInputBus`/`liveInputBus`; what is binaural already goes through `binauralBus` and a second briq node with the same effects and no BRIR (`syncBinauralChain`), which exists only while needed. briq-surround takes the files, and the live input only if switched on there (`syncUpmix71Wiring`). Gate: `tests/routing.py [TRACK]` |
 | Graph geometry (freq grid, axis mapping, bounds, zoom, hit-test) | app-core `src/graph.rs`, oracle Parts 4–5 |
 | WASM build system (cargo workspace, umbrella roles, ABI freeze) | `native/Cargo.toml` (workspace: shared dep pins + common release profile; member profiles removed), `native/mybrir/`, `tests/abi-inventory.py` + `tests/abi-inventory.txt` (export freeze, regenerate after intentional ABI changes); phased spec in `WORKSPACE-PLAN.md` |
@@ -517,3 +517,41 @@ Conditions: Apple M1 with 8 GB, headless Chromium, the owner's 34 MB HRTF, a
 - BRIRs are bit-identical to 2.5.0 with WASM and with WebGPU. Live CPU is level (hidden
   tab, two rounds: 118 and 119 Minstr/s before, 116 now). `--root` trees for A/B need
   `test_suite/` too: without the factory preset the EQ is missing.
+
+## Open EQ drawer and 13 layouts, measured 2026-12-29 (`main` 2.5.1 against `more-speakers`)
+
+Conditions: Apple M1 with 8 GB, headless Chromium, factory preset and reference BRIR,
+a real E-AC-3 JOC track, 7.1.4, `tests/tab-usage.py` (3 x 7-10 s), one browser at a time.
+
+| CPU, % of a core | `main` | branch before | branch now |
+|---|---|---|---|
+| Live input, graph | 9.9-11.0 | 12.4 | 10.9 |
+| Spatial, graph in view | 17.4-18.2 | 27.2 | 16.4 |
+| Spatial tab | 17.4 | 18.0 | 16.2 |
+| Hidden tab: live / Spatial / both | 6.8 / 9.8 / 12.1 | 6.6 / 9.6 / 12.4 | 6.1 / 10.1 / 12.8 |
+
+| Memory, MB | `main` | branch before | branch now |
+|---|---|---|---|
+| Live input, graph, settled | 94 (104-109 with its EQ drawer open) | 105-113 | 102 |
+| Hidden tab: Spatial / both | 149-152 / 148-151 | 169 / 174 | 156 / 159 |
+
+- **The layers of the whole page were rebuilt** (`PaintArtifactCompositor::Update`) at
+  every step of the Spatial icon's ring (10/s) and of the Live dot (2/s): 0.9 ms on
+  `main`, 9 ms with the EQ drawer in view. `will-change` does not prevent it for a
+  rotation, nor for an opacity from or to exactly 1. So the ring turns on a canvas
+  (`Ring` in `meters.rs`) and the dot goes to 0.999. Whatever moves all the time must
+  keep that pass at 0: check with a trace.
+- EQ cards out of sight are not laid out or painted (`content-visibility`).
+- Speaker sets stay in JS arrays (`remap_set`, `silent_in`): up to 27 MB would stay in
+  ui-core's memory for good.
+- **Targets of the owner (live 90 MB and 2%, Spatial 150 MB and 8%) are not met.** An
+  empty page with a microphone and a worklet that copies takes 4.4% and 28 MB here.
+  Of our own code live input takes about 0.5% (DSP) and 0.75% (page) of a performance
+  core; the Spatial worker 3.8% (decoder 2.8%, fold 0.8%).
+- Tried without gain, not kept: fat LTO for OpenJOC (bit-identical, 7% smaller, same
+  speed), two terms per pass in the fold (1%), no universal Tailwind variables.
+- **Measuring memory:** Playwright forces the light theme while attached. Detaching on a
+  dark system animates every colour and leaves 30-60 MB: `emulate_media(color_scheme="null")`
+  first. A real change of the system theme costs the same.
+- `tests/spatial-player.py` fails 4 checks with other tracks than the one it was
+  written for (tags, library, repeat, end), before and after this change.

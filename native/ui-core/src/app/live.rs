@@ -158,11 +158,15 @@ pub fn sync_icon() {
     BLINK_TIMER.set(if timer { held.or_else(|| Some(gloo_timers::callback::Interval::new(200, blink))) } else { None });
 }
 
+/// Never quite 1 while it blinks: from or to 1 Chrome rebuilds the layers of the whole
+/// page, 9 ms with the EQ drawer open, else it only passes the number on.
+const LIT: &str = "0.999";
+
 fn blink() {
     let (on, at) = BLINK.get();
     if BLINKING.get() && now() - at >= 450.0 {
         BLINK.set((!on, now()));
-        id("uiTabBtn-live").find(".live-dot").get("style").set("opacity", if on { "0" } else { "1" });
+        id("uiTabBtn-live").find(".live-dot").get("style").set("opacity", if on { "0" } else { LIT });
     }
 }
 

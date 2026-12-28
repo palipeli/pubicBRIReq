@@ -57,20 +57,13 @@ pub fn synth_direction(slot: usize) -> (f64, f64) {
     (az, el)
 }
 
-/// Full-range slots whose ear pair in `data` (decoder order for `channels`)
-/// carries no energy: the fold cannot use such a set.
-pub fn silent_speakers(data: &[f32], channels: &[u8]) -> Vec<&'static str> {
-    if channels.is_empty() || data.len() % (channels.len() * 2) != 0 {
-        return SPEAKERS[..0].to_vec();
-    }
-    let taps = data.len() / (channels.len() * 2);
+/// Full-range slots whose ear pair (`energy` of a channel in decoder order) is
+/// silent: the fold cannot use such a set.
+pub fn silent_speakers(channels: &[u8], mut energy: impl FnMut(usize) -> f64) -> Vec<&'static str> {
     channels
         .iter()
         .enumerate()
-        .filter(|(channel, &u)| !briq_surround::layouts::is_lfe(u as usize) && {
-            let at = channel * 2 * taps;
-            data[at..at + 2 * taps].iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>() <= 1e-20
-        })
+        .filter(|(channel, &u)| !briq_surround::layouts::is_lfe(u as usize) && energy(*channel) <= 1e-20)
         .map(|(_, &u)| SPEAKERS[u as usize])
         .collect()
 }
@@ -546,13 +539,9 @@ mod tests {
     #[test]
     fn silent_pairs_are_found_by_name() {
         let channels = layout("22.2").1;
-        let taps = 4;
-        let mut data = vec![0.25f32; channels.len() * 2 * taps];
-        // Channel 12 (TpFL) loses both ears.
-        data[12 * 2 * taps..13 * 2 * taps].fill(0.0);
-        assert_eq!(silent_speakers(&data, channels), ["TpFL"]);
-        data.fill(1.0);
-        assert!(silent_speakers(&data, channels).is_empty());
+        // Channel 12 (TpFL) is silent; so is an LFE, which has no pair of its own.
+        assert_eq!(silent_speakers(channels, |c| if c == 12 || c == 3 { 0.0 } else { 0.5 }), ["TpFL"]);
+        assert!(silent_speakers(channels, |_| 1.0).is_empty());
     }
 
     #[test]

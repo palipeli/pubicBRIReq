@@ -99,8 +99,8 @@ def main():
             check("off: everything back, second chain gone", brir(probe("liveInputBus")) and page.evaluate("!audioEngine.binauralBranch && !state.upmix71.enabled"))
 
             if track:
-                page.evaluate("""async () => { await persistIdbPut('kv', 'spatialBrirV1', { key: 't', fs: 48000, taps: 256, data: (() => { const f = new Float32Array(24 * 256); for (let i = 0; i < 24; i++) f[i * 256 + 8] = 0.5; return f.buffer; })() });
-                    state.spatial = { brirSetMeta: { key: 't', fs: 48000, taps: 256, spaceId: ashSpaceSelect.value, listenerName: 't' } }; syncSpatialPanel(); }""")
+                page.evaluate("""async () => { await persistIdbPut('kv', 'spatialBrirV2', { key: 't', fs: 48000, taps: 256, data: (() => { const f = new Float32Array(24 * 256); for (let i = 0; i < 24; i++) f[i * 256 + 8] = 0.5; return f.buffer; })() });
+                    state.spatial = { brirSetMeta: { key: 't', fs: 48000, taps: 256, layout: '7.1.4', spaceId: ashSpaceSelect.value, listenerName: 't' } }; syncSpatialPanel(); }""")
                 page.click("#uiTabBtn-spatial")
                 page.set_input_files("#spatialFileInput", track)
                 page.wait_for_function("spatialNowChips.children.length > 2", timeout=20000)
