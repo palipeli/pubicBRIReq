@@ -117,8 +117,8 @@ SPATIAL = """async () => {
   if (state.upmix71.enabled) await setUpmix71Enabled(false);
   const taps = 26424, f = new Float32Array(24 * taps);
   for (let p = 0; p < 24; p++) for (let i = 0; i < taps; i++) f[p * taps + i] = (Math.random() - 0.5) * Math.exp(-i / 5000);
-  await persistIdbPut('kv', 'spatialBrirV1', { key: 'test', fs: 48000, taps, data: f.buffer });
-  state.spatial = { brirSetMeta: { key: 'test', fs: 48000, taps, spaceId: ashSpaceSelect.value, listenerName: 'test' }, repeat: 'one' };
+  await persistIdbPut('kv', 'spatialBrirV2', { key: 'test', fs: 48000, taps, data: f.buffer });
+  state.spatial = { brirSetMeta: { key: 'test', fs: 48000, taps, spaceId: ashSpaceSelect.value, listenerName: 'test', layout: '7.1.4' }, repeat: 'one' };
   syncSpatialPanel();
 }"""
 

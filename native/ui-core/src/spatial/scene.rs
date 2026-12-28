@@ -1,5 +1,5 @@
-//! The speaker space: a room seen from behind the listener, with the twelve
-//! speakers, and the decoded objects over it. The room is drawn when the view
+//! The speaker space: a room seen from behind the listener, with every
+//! speaker of the universe, and the decoded objects over it. The room is drawn when the view
 //! or the settings change; levels and objects, on a canvas of their own, at the
 //! rate of the meters.
 
@@ -9,7 +9,7 @@ use std::f64::consts::TAU;
 use wasm_bindgen::JsCast;
 use web_sys::{CanvasRenderingContext2d as Ctx, HtmlCanvasElement};
 
-use super::model::{DIRECTIONS, LFE, SPEAKERS};
+use super::model::{DIRECTIONS, LFE, LFE2, SLOTS, SPEAKERS};
 
 type V3 = [f64; 3];
 
@@ -45,10 +45,13 @@ fn light() -> V3 {
     unit([-0.4, 0.8, 0.45])
 }
 
-/// Where a speaker stands. The subwoofer is on the floor, front right.
+/// Where a speaker stands. The subwoofers are on the floor, front right and front left.
 fn speaker(slot: usize) -> V3 {
     if slot == LFE {
         return [1.0, 1.0, -0.42];
+    }
+    if slot == LFE2 {
+        return [-1.0, 1.0, -0.42];
     }
     let (az, el) = (DIRECTIONS[slot].0.to_radians(), DIRECTIONS[slot].1.to_radians());
     [az.sin() * el.cos(), az.cos() * el.cos(), el.sin()].map(|v| v * SPEAKER_DISTANCE)
@@ -134,11 +137,11 @@ fn holds(outline: &[Point], x: f64, y: f64) -> bool {
     (0..outline.len()).all(|i| side(i) >= 0.0) || (0..outline.len()).all(|i| side(i) <= 0.0)
 }
 
-/// The nearest speaker drawn at a point.
-pub fn speaker_at(view: &View, x: f64, y: f64) -> Option<usize> {
-    let hit = |slot: &usize| faces(view, cabinet(*slot)).iter().any(|f| holds(&f.points, x, y));
+/// The nearest shown speaker drawn at a point.
+pub fn speaker_at(view: &View, x: f64, y: f64, size: f64, shown: &[bool; SLOTS]) -> Option<usize> {
+    let hit = |slot: &usize| faces(view, cabinet(*slot, size)).iter().any(|f| holds(&f.points, x, y));
     let depth = |slot: usize| view.project(speaker(slot)).depth;
-    (0..SPEAKERS.len()).filter(hit).max_by(|a, b| depth(*a).total_cmp(&depth(*b)))
+    (0..SPEAKERS.len()).filter(|s| shown[*s]).filter(hit).max_by(|a, b| depth(*a).total_cmp(&depth(*b)))
 }
 
 struct Face {
@@ -166,9 +169,13 @@ fn faces(view: &View, all: impl IntoIterator<Item = Polygon>) -> Vec<Face> {
 }
 
 /// A box that faces the listener; the subwoofer is larger and stands square.
-fn cabinet(slot: usize) -> Vec<Polygon> {
+fn cabinet(slot: usize, size: f64) -> Vec<Polygon> {
     let centre = speaker(slot);
-    let (f, size) = if slot == LFE { ([-1.0, 0.0, 0.0], 1.3) } else { (unit(centre.map(|v| -v)), 1.0) };
+    let (f, size) = if slot == LFE || slot == LFE2 {
+        ([-1.0, 0.0, 0.0], 1.3 * size)
+    } else {
+        (unit(centre.map(|v| -v)), size)
+    };
     let r = unit(cross([0.0, 0.0, 1.0], f));
     let u = unit(cross(f, r));
     let corner = |(sf, sr, su): (f64, f64, f64)| -> V3 {
@@ -315,7 +322,7 @@ impl Pen<'_> {
         self.fill(rgb, alpha);
     }
 
-    fn room(&self, view: &View) {
+    fn room(&self, view: &View, shown: &[bool; SLOTS]) {
         let p = |x, y, z| view.project([x, y, z]);
         let square = |z| [p(-WALL, -WALL, z), p(WALL, -WALL, z), p(WALL, WALL, z), p(-WALL, WALL, z)];
         let (floor, ceiling) = (square(FLOOR), square(CEILING));
@@ -338,6 +345,9 @@ impl Pen<'_> {
         self.path(&ring);
         self.stroke(GREY, 0.28, 1.0);
         for slot in 0..SPEAKERS.len() {
+            if !shown[slot] {
+                continue;
+            }
             let at = speaker(slot);
             let foot = if slot == LFE { 1.0 } else { RING / SPEAKER_DISTANCE };
             let top = view.project(at);
@@ -345,9 +355,9 @@ impl Pen<'_> {
         }
     }
 
-    fn cabinet(&self, view: &View, slot: usize, dim: f64, selected: bool) {
+    fn cabinet(&self, view: &View, slot: usize, dim: f64, selected: bool, size: f64) {
         let (skin, edge, width) = if selected { (PINK, 0.9, 1.6) } else { (GREY, 0.35 * dim, 0.7) };
-        for face in faces(view, cabinet(slot)) {
+        for face in faces(view, cabinet(slot, size)) {
             self.path(&face.points);
             self.0.close_path();
             self.fill(skin, (0.22 + 0.62 * face.lambert) * dim);
@@ -424,12 +434,14 @@ pub struct Scene {
     bars_size: (f64, f64),
     ratio: f64,
     font: String,
-    levels: [f64; 12],
+    levels: [f64; SLOTS],
     dots: Vec<Dot>,
     trails: Vec<Trail>,
     /// Speakers the layout feeds, and those that are heard.
-    active: [bool; 12],
-    audible: [bool; 12],
+    active: [bool; SLOTS],
+    audible: [bool; SLOTS],
+    /// Cabinet size factor: smaller when the layout feeds more speakers.
+    size: f64,
     selected: usize,
 }
 
@@ -443,11 +455,12 @@ impl Scene {
             bars_size: (0.0, 0.0),
             ratio: 1.0,
             font: "monospace".into(),
-            levels: [0.0; 12],
+            levels: [0.0; SLOTS],
             dots: vec![],
             trails: vec![],
-            active: [true; 12],
-            audible: [true; 12],
+            active: [true; SLOTS],
+            audible: [true; SLOTS],
+            size: 1.0,
             selected: 0,
         })
     }
@@ -472,8 +485,15 @@ impl Scene {
         self.view.width >= 40.0 && self.view.height >= 40.0
     }
 
-    pub fn set_speakers(&mut self, active: [bool; 12], audible: [bool; 12], selected: usize) {
+    pub fn set_speakers(&mut self, active: [bool; SLOTS], audible: [bool; SLOTS], selected: usize) {
+        let fed = active.iter().filter(|&&a| a).count();
+        self.size = (12.0 / fed.max(1) as f64).sqrt().clamp(0.55, 1.0);
         (self.active, self.audible, self.selected) = (active, audible, selected);
+    }
+
+    /// The speaker under a point, at the drawn cabinet size.
+    pub fn hit(&self, x: f64, y: f64) -> Option<usize> {
+        speaker_at(&self.view, x, y, self.size, &self.active)
     }
 
     fn draw_bars(&self) {
@@ -482,11 +502,16 @@ impl Scene {
             return;
         }
         ctx.clear_rect(0.0, 0.0, width, height);
-        let row = height / SPEAKERS.len() as f64;
+        let shown = self.active.iter().filter(|&&a| a).count();
+        if shown == 0 {
+            return;
+        }
+        let row = height / shown as f64;
         let bar = (row * 0.5).min(10.0);
-        for (slot, level) in self.levels.iter().enumerate() {
-            let y = (slot as f64 + 0.5) * row - bar / 2.0;
-            ctx.set_fill_style_str(&format!("rgba({GREY},{})", if self.active[slot] { 0.22 } else { 0.08 }));
+        for (shown_idx, slot) in self.active.iter().enumerate().filter(|(_, &a)| a).map(|(s, _)| s).enumerate() {
+            let level = self.levels[slot];
+            let y = (shown_idx as f64 + 0.5) * row - bar / 2.0;
+            ctx.set_fill_style_str(&format!("rgba({GREY},0.22)"));
             ctx.fill_rect(0.0, y, width, bar);
             let share = ((20.0 * level.max(1e-9).log10() + 60.0) / 60.0).clamp(0.0, 1.0);
             if share > 0.0 {
@@ -509,10 +534,11 @@ impl Scene {
         self.room.fit((view.width, view.height), self.ratio);
         self.sound.fit((view.width, view.height), self.ratio);
         let pen = Pen(&self.room.ctx);
-        pen.room(view);
+        pen.room(view, &self.active);
         let cabinets = |near: bool| {
-            let slots = (0..SPEAKERS.len()).filter(|s| (view.project(speaker(*s)).depth > 0.0) == near);
-            slots.for_each(|s| pen.cabinet(view, s, if self.active[s] && self.audible[s] { 1.0 } else { 0.4 }, s == self.selected));
+            // Only the chosen layout's speakers are drawn.
+            let slots = (0..SPEAKERS.len()).filter(|s| self.active[*s] && (view.project(speaker(*s)).depth > 0.0) == near);
+            slots.for_each(|s| pen.cabinet(view, s, if self.audible[s] { 1.0 } else { 0.4 }, s == self.selected, self.size));
         };
         cabinets(false);
         pen.listener(view);
@@ -558,7 +584,7 @@ impl Scene {
 
     /// Silence: after a seek or a stop.
     pub fn clear(&mut self) {
-        self.levels = [0.0; 12];
+        self.levels = [0.0; SLOTS];
         self.dots.clear();
         self.trails.clear();
         self.draw_sound();
@@ -618,7 +644,7 @@ mod tests {
         for step in 0..60 {
             view.turn(f64::from(step) * 0.1, f64::from(step % 14) * 0.1 - 0.5);
             let head = view.project([0.0; 3]);
-            for slot in 0..12 {
+            for slot in 0..SLOTS {
                 let l = view.label(slot);
                 assert!((l.x - head.x).hypot(l.y - head.y) > HEAD_CLEAR - 1e-9);
             }
@@ -627,25 +653,27 @@ mod tests {
 
     #[test]
     fn clicks_find_speakers() {
-        for slot in 0..12 {
+        for slot in 0..SLOTS {
             let p = VIEW.project(speaker(slot));
-            assert!(speaker_at(&VIEW, p.x, p.y).is_some_and(|s| VIEW.project(speaker(s)).depth >= p.depth));
+            assert!(speaker_at(&VIEW, p.x, p.y, 1.0, &[true; SLOTS]).is_some_and(|s| VIEW.project(speaker(s)).depth >= p.depth));
         }
-        assert_eq!(speaker_at(&VIEW, 400.0, 470.0), None);
+        assert_eq!(speaker_at(&VIEW, 400.0, 470.0, 1.0, &[true; SLOTS]), None);
+        // Speakers the layout does not feed are not clickable either.
+        assert_eq!(speaker_at(&VIEW, 400.0, 470.0, 1.0, &[false; SLOTS]), None);
     }
 
     #[test]
     fn boxes_show_their_outside() {
-        for slot in 0..12 {
-            for (normal, corners, part) in cabinet(slot) {
+        for slot in 0..SLOTS {
+            for (normal, corners, part) in cabinet(slot, 1.0) {
                 let centre: V3 = std::array::from_fn(|i| corners.iter().map(|c| c[i]).sum::<f64>() / 4.0);
                 let out = sub(centre, speaker(slot)).iter().zip(normal).map(|(a, b)| a * b).sum::<f64>();
                 assert!(out > 0.0);
-                if part == Part::Baffle && slot != LFE {
+                if part == Part::Baffle && slot != LFE && slot != LFE2 {
                     assert!(centre.iter().zip(normal).map(|(a, b)| a * b).sum::<f64>() < 0.0, "faces the listener");
                 }
             }
-            let seen = faces(&VIEW, cabinet(slot)).len();
+            let seen = faces(&VIEW, cabinet(slot, 1.0)).len();
             assert!((1..=3).contains(&seen), "{seen} faces");
         }
     }

@@ -1,5 +1,5 @@
 //! Block binaural fold for sources that can be rendered ahead of time (the
-//! spatial player's decode worker): 12 speakers -> 2 ears, uniform overlap-save
+//! spatial player's decode worker): the layout's speakers -> 2 ears, uniform overlap-save
 //! convolution with large blocks. A block of input gives the same samples of
 //! output, so it adds no delay, and one block costs one forward transform per
 //! sounding speaker plus two inverse ones.
@@ -14,10 +14,10 @@
 //! Compiled into the spatial crate by `#[path]`: a dependency on this crate would
 //! add its `extern "C"` exports to that binary.
 
-/// FL FR C LFE SL SR RL RR TFL TFR TBL TBR
-pub const SPEAKERS: usize = 12;
-const CENTRE: usize = 2;
-pub const LFE: usize = 3;
+/// The width is the layout's channel count (2..=24), given at construction
+/// with the fold indices of the centre channel and of every LFE channel:
+/// LFEs have no pair of their own, they are lowpassed and summed into the
+/// centre speaker's window.
 /// Partitions this far below the speaker's energy are not convolved (-120 dB).
 const PRUNE: f64 = 1e-12;
 
@@ -227,15 +227,66 @@ impl Transform {
     }
 }
 
-/// `acc += x * h`, bin by bin.
+/// Bins accumulated at once: the tile's accumulator stays in cache while
+/// every term streams past it, instead of the whole spectrum being
+/// re-read and re-written per term. Per bin the terms still add in the
+/// same order, so the result is bit-identical to the untiled loop.
+const TILE: usize = 4096;
+
+/// `acc += x * h` over one tile of bins (real and imaginary planes given
+/// separately). On wasm32 the loop runs four lanes wide with plain
+/// simd128 multiply/add/subtract, in the scalar loop's order, so the
+/// result is bit-identical to it (relaxed-simd FMA is not assumed: every
+/// browser MyBRIR runs on already passes the simd128 probe).
 #[inline]
-fn multiply_add(acc: &mut [f32], x: &[f32], h: &[f32]) {
-    let bins = acc.len() / 2;
-    let (ar, ai) = acc.split_at_mut(bins);
-    let (xr, xi) = x.split_at(bins);
-    let (hr, hi) = h.split_at(bins);
-    let (hr, hi, xi, ai) = (&hr[..bins], &hi[..bins], &xi[..bins], &mut ai[..bins]);
-    for k in 0..bins {
+fn multiply_add(
+    ar: &mut [f32],
+    ai: &mut [f32],
+    xr: &[f32],
+    xi: &[f32],
+    hr: &[f32],
+    hi: &[f32],
+) {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        unsafe { multiply_add_wasm(ar, ai, xr, xi, hr, hi) }
+        return;
+    }
+    #[allow(unreachable_code)]
+    {
+        for k in 0..ar.len() {
+            ar[k] += xr[k] * hr[k] - xi[k] * hi[k];
+            ai[k] += xr[k] * hi[k] + xi[k] * hr[k];
+        }
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+unsafe fn multiply_add_wasm(
+    ar: &mut [f32],
+    ai: &mut [f32],
+    xr: &[f32],
+    xi: &[f32],
+    hr: &[f32],
+    hi: &[f32],
+) {
+    use core::arch::wasm32::*;
+    let bins = ar.len();
+    let mut k = 0;
+    let end = bins & !3;
+    while k < end {
+        // SAFETY: `k + 4 <= bins` for every slice involved.
+        unsafe {
+            let load = |s: &[f32]| v128_load(s.as_ptr().add(k) as *const v128);
+            let (xrv, xiv, hrv, hiv) = (load(xr), load(xi), load(hr), load(hi));
+            let arv = f32x4_add(f32x4_sub(f32x4_mul(xrv, hrv), f32x4_mul(xiv, hiv)), load(ar));
+            let aiv = f32x4_add(f32x4_add(f32x4_mul(xrv, hiv), f32x4_mul(xiv, hrv)), load(ai));
+            v128_store(ar.as_mut_ptr().add(k) as *mut v128, arv);
+            v128_store(ai.as_mut_ptr().add(k) as *mut v128, aiv);
+        }
+        k += 4;
+    }
+    for k in k..bins {
         ar[k] += xr[k] * hr[k] - xi[k] * hi[k];
         ai[k] += xr[k] * hi[k] + xi[k] * hr[k];
     }
@@ -255,77 +306,114 @@ pub struct Fold {
     block: usize,
     transform: Transform,
     speakers: Vec<Speaker>,
-    targets: [f32; SPEAKERS],
-    lfe_gain: f32,
-    lowpass: Lowpass,
+    is_lfe: Vec<bool>,
+    targets: Vec<f32>,
+    /// Fold index of the centre channel, `usize::MAX` when there is none.
+    centre: usize,
+    /// Fold indices of the LFE channels, with their gains and lowpasses.
+    lfes: Vec<usize>,
+    lfe_gains: Vec<f32>,
+    lowpasses: Vec<Lowpass>,
     at: usize,
     partitions: usize,
     acc: Spectrum,
 }
 
 impl Fold {
-    /// `irs` holds, per speaker, `taps` samples for the left ear and then the
-    /// right one. Each speaker's pair is scaled to unit energy. The LFE has no
-    /// position: it goes to the centre speaker, whose pair it would share.
-    pub fn new(block: usize, rate: f64, irs: &[f32], taps: usize) -> Result<Self, String> {
-        Self::read(block, rate, irs.len(), taps, |at, pair| pair.copy_from_slice(&irs[at..][..pair.len()]))
+    /// `irs` holds, per channel of the layout, `taps` samples for the left
+    /// ear and then the right one. Each speaker's pair is scaled to unit
+    /// energy. An LFE channel has no position: it is summed, lowpassed, into
+    /// the centre speaker (`centre` fold index, `usize::MAX` for none).
+    pub fn new(
+        block: usize,
+        rate: f64,
+        irs: &[f32],
+        taps: usize,
+        count: usize,
+        centre: usize,
+        lfes: &[usize],
+    ) -> Result<Self, String> {
+        Self::read(block, rate, irs.len(), taps, count, centre, lfes, |at, pair| {
+            pair.copy_from_slice(&irs[at..][..pair.len()])
+        })
     }
 
     /// `new` for `samples` that `copy` hands over in parts: it fills a slice with
     /// those from an index on.
-    pub fn read(block: usize, rate: f64, samples: usize, taps: usize, copy: impl Fn(usize, &mut [f32])) -> Result<Self, String> {
-        if taps == 0 || samples != SPEAKERS * 2 * taps {
-            return Err(format!("The speaker set needs {} samples, not {samples}.", SPEAKERS * 2 * taps));
+    #[allow(clippy::too_many_arguments)]
+    pub fn read(
+        block: usize,
+        rate: f64,
+        samples: usize,
+        taps: usize,
+        count: usize,
+        centre: usize,
+        lfes: &[usize],
+        copy: impl Fn(usize, &mut [f32]),
+    ) -> Result<Self, String> {
+        if taps == 0 || count == 0 || samples != count * 2 * taps {
+            return Err(format!("The speaker set needs {} samples, not {samples}.", count * 2 * taps));
         }
+        if (centre != usize::MAX && centre >= count) || lfes.iter().any(|&l| l >= count || l == centre) {
+            return Err("The speaker set names a channel it does not have.".into());
+        }
+        if !lfes.is_empty() && centre == usize::MAX {
+            return Err("The speaker set has an LFE but no centre to sum it into.".into());
+        }
+        let is_lfe: Vec<bool> = (0..count).map(|i| lfes.contains(&i)).collect();
         let mut pair = vec![0.0; 2 * taps];
         let mut transform = Transform::new(block);
         let empty = || vec![0.0f32; 2 * block].into_boxed_slice();
         let mut time = vec![0.0; 2 * block];
         let mut partitions = 1;
-        let mut speakers = Vec::with_capacity(SPEAKERS);
-        for index in 0..SPEAKERS {
+        let mut speakers = Vec::with_capacity(count);
+        for index in 0..count {
             copy(index * 2 * taps, &mut pair);
             if pair.iter().any(|v| !v.is_finite()) {
                 return Err("The speaker set has non-finite samples.".into());
             }
             let energy: f64 = pair.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
-            if index != LFE && energy < 1e-20 {
+            if !is_lfe[index] && energy < 1e-20 {
                 return Err(format!("Speaker {index} of the set is silent."));
             }
             // The inverse transform is unnormalized.
             let scale = 1.0 / energy.max(1e-20).sqrt() / block as f64;
             let mut ears = [Vec::new(), Vec::new()];
-            for (ear, ir) in ears.iter_mut().zip(pair.chunks_exact(taps)) {
-                if index == LFE {
-                    break;
-                }
-                for (delay, part) in ir.chunks(block).enumerate() {
-                    if part.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>() <= energy * PRUNE {
-                        continue;
+            if !is_lfe[index] {
+                for (ear, ir) in ears.iter_mut().zip(pair.chunks_exact(taps)) {
+                    for (delay, part) in ir.chunks(block).enumerate() {
+                        if part.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>() <= energy * PRUNE {
+                            continue;
+                        }
+                        time.fill(0.0);
+                        for (t, &v) in time.iter_mut().zip(part) {
+                            *t = (f64::from(v) * scale) as f32;
+                        }
+                        let mut spectrum = empty();
+                        transform.forward(&time, &mut spectrum);
+                        partitions = partitions.max(delay + 1);
+                        ear.push((delay, spectrum));
                     }
-                    time.fill(0.0);
-                    for (t, &v) in time.iter_mut().zip(part) {
-                        *t = (f64::from(v) * scale) as f32;
-                    }
-                    let mut spectrum = empty();
-                    transform.forward(&time, &mut spectrum);
-                    partitions = partitions.max(delay + 1);
-                    ear.push((delay, spectrum));
                 }
             }
             speakers.push(Speaker { ears, history: Vec::new(), window: Vec::new(), gain: 0.0 });
         }
-        for speaker in speakers.iter_mut().enumerate().filter(|(i, _)| *i != LFE).map(|(_, s)| s) {
-            speaker.history = (0..partitions).map(|_| (false, empty())).collect();
-            speaker.window = vec![0.0; 2 * block];
+        for (index, speaker) in speakers.iter_mut().enumerate() {
+            if !is_lfe[index] {
+                speaker.history = (0..partitions).map(|_| (false, empty())).collect();
+                speaker.window = vec![0.0; 2 * block];
+            }
         }
         Ok(Self {
             block,
             transform,
             speakers,
-            targets: [1.0; SPEAKERS],
-            lfe_gain: 0.0,
-            lowpass: Lowpass::new(rate),
+            is_lfe,
+            targets: vec![1.0; count],
+            centre,
+            lfes: lfes.to_vec(),
+            lfe_gains: vec![0.0; lfes.len()],
+            lowpasses: lfes.iter().map(|_| Lowpass::new(rate)).collect(),
             at: 0,
             partitions,
             acc: empty(),
@@ -342,8 +430,12 @@ impl Fold {
     }
 
     /// Linear gains, reached by a ramp over the next block.
-    pub fn set_gains(&mut self, gains: [f32; SPEAKERS]) {
-        self.targets = gains;
+    /// Per-channel gains, in fold order; reached by a ramp over the next block.
+    pub fn set_gains(&mut self, gains: &[f32]) {
+        debug_assert_eq!(gains.len(), self.targets.len());
+        if gains.len() == self.targets.len() {
+            self.targets.copy_from_slice(gains);
+        }
     }
 
     /// Forget the past (a seek or another track). Gains apply at once.
@@ -353,16 +445,21 @@ impl Fold {
             speaker.window.fill(0.0);
             speaker.gain = target;
         }
-        self.lfe_gain = self.targets[LFE];
-        self.lowpass.z = [0.0; 2];
+        for (k, &lfe) in self.lfes.iter().enumerate() {
+            self.lfe_gains[k] = self.targets[lfe];
+            self.lowpasses[k].z = [0.0; 2];
+        }
     }
 
-    /// Fold one block. `input` is planar, `SPEAKERS * block` samples.
+    /// Fold one block. `input` is planar, `channels * block` samples.
     pub fn process(&mut self, input: &[f32], left: &mut [f32], right: &mut [f32]) {
         let n = self.block;
-        debug_assert_eq!(input.len(), SPEAKERS * n);
+        debug_assert_eq!(input.len(), self.speakers.len() * n);
         self.at = (self.at + 1) % self.partitions;
-        for index in (0..SPEAKERS).filter(|&i| i != LFE) {
+        for index in 0..self.speakers.len() {
+            if self.is_lfe[index] {
+                continue;
+            }
             let speaker = &mut self.speakers[index];
             let (past, now) = speaker.window.split_at_mut(n);
             past.copy_from_slice(now);
@@ -375,16 +472,19 @@ impl Fold {
                 now.iter_mut().zip(source).enumerate().for_each(|(i, (o, &x))| *o = x * (from + step * (i + 1) as f32));
             }
             speaker.gain = to;
-            if index == CENTRE {
-                let source = &input[LFE * n..][..n];
-                let (from, to) = (self.lfe_gain, self.targets[LFE]);
-                let step = (to - from) / n as f32;
-                if !self.lowpass.idle() || source.iter().any(|&x| x != 0.0) {
-                    for (i, (o, &x)) in now.iter_mut().zip(source).enumerate() {
-                        *o += self.lowpass.run(x) * (from + step * (i + 1) as f32);
+            if index == self.centre {
+                for k in 0..self.lfes.len() {
+                    let lfe = self.lfes[k];
+                    let source = &input[lfe * n..][..n];
+                    let (from, to) = (self.lfe_gains[k], self.targets[lfe]);
+                    let step = (to - from) / n as f32;
+                    if !self.lowpasses[k].idle() || source.iter().any(|&x| x != 0.0) {
+                        for (i, (o, &x)) in now.iter_mut().zip(source).enumerate() {
+                            *o += self.lowpasses[k].run(x) * (from + step * (i + 1) as f32);
+                        }
                     }
+                    self.lfe_gains[k] = to;
                 }
-                self.lfe_gain = to;
             }
             let (sounding, spectrum) = &mut speaker.history[self.at];
             *sounding = speaker.window.iter().any(|&x| x != 0.0);
@@ -393,20 +493,38 @@ impl Fold {
             }
         }
         for (ear, out) in [left, right].into_iter().enumerate() {
-            self.acc.fill(0.0);
-            let mut sounding = false;
-            for speaker in &self.speakers {
-                for (delay, h) in &speaker.ears[ear] {
-                    let (active, x) = &speaker.history[(self.at + self.partitions - delay) % self.partitions];
-                    if *active {
-                        multiply_add(&mut self.acc, x, h);
-                        sounding = true;
-                    }
-                }
-            }
+            let sounding = self.speakers.iter().any(|speaker| {
+                speaker.ears[ear].iter().any(|&(delay, _)| {
+                    speaker.history[(self.at + self.partitions - delay) % self.partitions].0
+                })
+            });
             if !sounding {
                 out[..n].fill(0.0);
                 continue;
+            }
+            let (acc_re, acc_im) = self.acc.split_at_mut(n);
+            for tile in (0..n).step_by(TILE) {
+                let end = (tile + TILE).min(n);
+                acc_re[tile..end].fill(0.0);
+                acc_im[tile..end].fill(0.0);
+                for speaker in &self.speakers {
+                    for (delay, h) in &speaker.ears[ear] {
+                        let (active, x) = &speaker.history[(self.at + self.partitions - delay) % self.partitions];
+                        if !*active {
+                            continue;
+                        }
+                        let (xr, xi) = x.split_at(n);
+                        let (hr, hi) = h.split_at(n);
+                        multiply_add(
+                            &mut acc_re[tile..end],
+                            &mut acc_im[tile..end],
+                            &xr[tile..end],
+                            &xi[tile..end],
+                            &hr[tile..end],
+                            &hi[tile..end],
+                        );
+                    }
+                }
             }
             self.transform.inverse(&mut self.acc, &mut out[..n]);
         }
@@ -427,25 +545,25 @@ mod tests {
         }
     }
 
-    fn set(taps: usize, decay: f64) -> Vec<f32> {
+    fn set(count: usize, taps: usize, decay: f64) -> Vec<f32> {
         let mut rng = Rng(7);
-        (0..SPEAKERS * 2 * taps)
+        (0..count * 2 * taps)
             .map(|i| (f64::from(rng.next()) * (-((i % taps) as f64) * decay).exp()) as f32)
             .collect()
     }
 
-    /// The fold against direct convolution in f64, gains and LFE included.
-    fn error_db(block: usize, taps: usize, decay: f64) -> f64 {
+    /// The fold against direct convolution in f64, gains and LFEs included.
+    fn error_db(count: usize, centre: usize, lfes: &[usize], block: usize, taps: usize, decay: f64) -> f64 {
         const BLOCKS: usize = 7;
-        let irs = set(taps, decay);
-        let gains: [f32; SPEAKERS] = std::array::from_fn(|i| if i == 5 { 0.0 } else { 0.5 + i as f32 * 0.1 });
+        let irs = set(count, taps, decay);
+        let gains: Vec<f32> = (0..count).map(|i| if i == count / 2 { 0.0 } else { 0.5 + i as f32 * 0.05 }).collect();
         let mut rng = Rng(99);
-        // Speaker 8 is silent for a while, to exercise the skipping.
-        let input: Vec<Vec<f32>> = (0..SPEAKERS)
-            .map(|s| (0..BLOCKS * block).map(|i| if s == 8 && i / block < 4 { 0.0 } else { rng.next() }).collect())
+        // The last channel is silent for a while, to exercise the skipping.
+        let input: Vec<Vec<f32>> = (0..count)
+            .map(|s| (0..BLOCKS * block).map(|i| if s == count - 1 && i / block < 4 { 0.0 } else { rng.next() }).collect())
             .collect();
-        let mut fold = Fold::new(block, 48000.0, &irs, taps).unwrap();
-        fold.set_gains(gains);
+        let mut fold = Fold::new(block, 48000.0, &irs, taps, count, centre, lfes).unwrap();
+        fold.set_gains(&gains);
         fold.reset();
         let mut got = [Vec::new(), Vec::new()];
         for b in 0..BLOCKS {
@@ -455,14 +573,22 @@ mod tests {
             got[0].extend(l);
             got[1].extend(r);
         }
-        let mut lowpass = Lowpass::new(48000.0);
-        let lfe: Vec<f32> = input[LFE].iter().map(|&x| lowpass.run(x)).collect();
+        let lfe_inputs: Vec<Vec<f32>> = lfes
+            .iter()
+            .map(|&lfe| {
+                let mut lowpass = Lowpass::new(48000.0);
+                input[lfe].iter().map(|&x| lowpass.run(x)).collect()
+            })
+            .collect();
         let (mut signal, mut error) = (0.0, 0.0);
         for (ear, got) in got.iter().enumerate() {
             for t in (0..BLOCKS * block).step_by(37) {
                 let mut want = 0.0f64;
-                for s in 0..SPEAKERS {
-                    let (x, position) = if s == LFE { (&lfe, CENTRE) } else { (&input[s], s) };
+                for s in 0..count {
+                    let (x, position): (&[f32], usize) = match lfes.iter().position(|&l| l == s) {
+                        Some(k) => (&lfe_inputs[k], centre),
+                        None => (&input[s], s),
+                    };
                     let pair = &irs[position * 2 * taps..][..2 * taps];
                     let energy: f64 = pair.iter().map(|&v| f64::from(v).powi(2)).sum();
                     let sum: f64 =
@@ -478,34 +604,41 @@ mod tests {
 
     #[test]
     fn equals_direct_convolution() {
-        for (block, taps, decay) in [(512, 256, 0.02), (512, 512, 0.0), (512, 1500, 0.001), (2048, 5000, 0.0005)] {
-            let db = error_db(block, taps, decay);
-            assert!(db < -120.0, "block {block}, {taps} taps: {db:.1} dB");
+        let cases: &[(usize, usize, &[usize], usize, usize, f64)] = &[
+            (2, usize::MAX, &[], 512, 256, 0.02),
+            (6, 2, &[3], 512, 512, 0.0),
+            (12, 2, &[3], 512, 1500, 0.001),
+            (14, 2, &[3], 2048, 5000, 0.0005),
+            (16, 2, &[3], 512, 1500, 0.001),
+            (24, 2, &[3, 9], 512, 1500, 0.001),
+        ];
+        for &(count, centre, lfes, block, taps, decay) in cases {
+            let db = error_db(count, centre, lfes, block, taps, decay);
+            assert!(db < -120.0, "count {count}, block {block}, {taps} taps: {db:.1} dB");
         }
     }
 
     /// Dropping partitions below -120 dB stays below it.
     #[test]
     fn pruned_tail() {
-        let mut irs = set(4096, 0.02);
+        let mut irs = set(12, 4096, 0.02);
         irs[4000] = 1e-9;
-        let fold = Fold::new(512, 48000.0, &irs, 4096).unwrap();
+        let fold = Fold::new(512, 48000.0, &irs, 4096, 12, 2, &[3]).unwrap();
         assert!(fold.partitions() < 8);
-        assert!(error_db(512, 4096, 0.02) < -110.0);
+        assert!(error_db(12, 2, &[3], 512, 4096, 0.02) < -110.0);
     }
 
     #[test]
     fn gain_changes_ramp_without_a_jump() {
-        let mut irs = vec![0.0; SPEAKERS * 2];
-        irs.iter_mut().for_each(|v| *v = 1.0);
-        let mut fold = Fold::new(256, 48000.0, &irs, 1).unwrap();
+        let irs = vec![1.0f32; 4];
+        let mut fold = Fold::new(256, 48000.0, &irs, 1, 2, usize::MAX, &[]).unwrap();
         fold.reset();
-        let mut input = vec![0.0; SPEAKERS * 256];
+        let mut input = vec![0.0; 2 * 256];
         input[..256].fill(1.0);
         let (mut l, mut r) = (vec![0.0; 256], vec![0.0; 256]);
         fold.process(&input, &mut l, &mut r);
         let last = l[255];
-        fold.set_gains([0.0; SPEAKERS]);
+        fold.set_gains(&[0.0, 0.0]);
         fold.process(&input, &mut l, &mut r);
         assert!((last - l[0]).abs() < 0.01 && l[255].abs() < 1e-5);
         assert!(l.windows(2).all(|w| (w[0] - w[1]).abs() < 0.01));
@@ -513,7 +646,9 @@ mod tests {
 
     #[test]
     fn refuses_bad_sets() {
-        assert!(Fold::new(512, 48000.0, &[0.0; 10], 4).is_err());
-        assert!(Fold::new(512, 48000.0, &vec![0.0; SPEAKERS * 8], 4).is_err());
+        assert!(Fold::new(512, 48000.0, &[0.0; 10], 4, 2, 0, &[]).is_err());
+        assert!(Fold::new(512, 48000.0, &vec![0.0; 16], 4, 2, 0, &[]).is_err());
+        assert!(Fold::new(512, 48000.0, &vec![0.0; 16], 0, 2, 0, &[]).is_err());
+        assert!(Fold::new(512, 48000.0, &vec![1.0; 32], 4, 2, usize::MAX, &[1]).is_err());
     }
 }

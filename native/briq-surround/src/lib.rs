@@ -22,6 +22,7 @@
 mod multiply;
 mod convolver;
 pub mod fold;
+pub mod layouts;
 pub mod params;
 
 // talc dynamic WASM allocator (replaces dlmalloc in the shipped build;

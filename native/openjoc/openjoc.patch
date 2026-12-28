@@ -4557,3 +4557,37 @@ index bbd717e..144fd14 100644
              ]);
          }
          while let Some(frame) = self.session.receive_frame() {
+diff --git a/crates/openjoc-wasm/src/lib.rs b/crates/openjoc-wasm/src/lib.rs
+--- a/crates/openjoc-wasm/src/lib.rs
++++ b/crates/openjoc-wasm/src/lib.rs
+@@ -44,7 +44,8 @@
+ /// to deployed pages, and a discrete 2.0 speaker layout is *not* the same
+ /// rendering as the stereo downmix (`RenderMode::Stereo`).
+ pub const SPEAKER_LAYOUT_PRESETS: &[&str] =
+-    &["5.1", "7.1", "5.1.4", "7.1.4", "9.1.4", "22.2", "2.0"];
++    &["5.1", "7.1", "5.1.4", "7.1.4", "9.1.4", "22.2", "2.0", "9.1.6", "5.1.2", "7.1.2", "7.1.6", "9.1",
++        "9.1.2"];
+ 
+ /// Resolves one speaker-layout ABI code to its preset name.
+ #[must_use]
+diff --git a/crates/openjoc-wasm/tests/speaker_layout.rs b/crates/openjoc-wasm/tests/speaker_layout.rs
+--- a/crates/openjoc-wasm/tests/speaker_layout.rs
++++ b/crates/openjoc-wasm/tests/speaker_layout.rs
+@@ -84,10 +84,16 @@
+ fn preset_codes_are_stable_and_reject_unknown_codes() {
+     assert_eq!(speaker_layout_for_code(0), Some("5.1"));
+     assert_eq!(speaker_layout_for_code(1), Some("7.1"));
+     assert_eq!(speaker_layout_for_code(3), Some("7.1.4"));
+     assert_eq!(speaker_layout_for_code(5), Some("22.2"));
+     // 2.0 was appended, not prepended: existing codes keep their meaning.
+     assert_eq!(speaker_layout_for_code(6), Some("2.0"));
+-    assert_eq!(speaker_layout_for_code(7), None);
++    assert_eq!(speaker_layout_for_code(7), Some("9.1.6"));
++    assert_eq!(speaker_layout_for_code(8), Some("5.1.2"));
++    assert_eq!(speaker_layout_for_code(9), Some("7.1.2"));
++    assert_eq!(speaker_layout_for_code(10), Some("7.1.6"));
++    assert_eq!(speaker_layout_for_code(11), Some("9.1"));
++    assert_eq!(speaker_layout_for_code(12), Some("9.1.2"));
++    assert_eq!(speaker_layout_for_code(13), None);
+     assert_eq!(speaker_layout_for_code(u32::MAX), None);
+ }

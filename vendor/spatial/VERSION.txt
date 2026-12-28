@@ -1,4 +1,4 @@
-spatial: Spatial player worker, file reading and 12-speaker binaural fold (wasm-bindgen, global spatial)
+spatial: Spatial player worker, file reading and layout-width binaural fold (wasm-bindgen, global spatial)
 source: native/spatial/ (Rust, wasm32-unknown-unknown, simd128)
 rustc: rustc 1.100.1 (20ddd0171 2026-11-25)
-built: 2026-12-28T06:46:35Z
+built: 2026-12-28T14:06:22Z

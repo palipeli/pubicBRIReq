@@ -15,7 +15,7 @@ macro_rules! kernel {
         fn $name(acc: &mut [Complex<f32>], x: &[Complex<f32>], h: &[Complex<f32>], terms: &[(usize, usize)]) {
             use core::arch::wasm32::*;
             /// Bins multiplied per pass: the sums of one pass stay in the L1 cache.
-            const TILE: usize = 128;
+            const TILE: usize = 256;
             #[inline(always)]
             fn plain(a: v128, b: v128, c: v128) -> v128 {
                 f32x4_add(f32x4_mul(a, b), c)

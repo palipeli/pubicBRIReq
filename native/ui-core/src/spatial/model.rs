@@ -6,24 +6,73 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// Slot order of the worker (`native/briq-surround/src/fold.rs`).
-pub const SPEAKERS: [&str; 12] = ["FL", "FR", "C", "LFE", "SL", "SR", "RL", "RR", "TFL", "TFR", "TBL", "TBR"];
-pub const LFE: usize = 3;
-/// Azimuth and elevation in degrees, right positive: OpenJOC's virtual speakers.
-pub const DIRECTIONS: [(f64, f64); 12] = [
-    (-45.0, 0.0), (45.0, 0.0), (0.0, 0.0), (0.0, 0.0), (-90.0, 0.0), (90.0, 0.0),
-    (-135.0, 0.0), (135.0, 0.0), (-45.0, 35.0), (45.0, 35.0), (-135.0, 35.0), (135.0, 35.0),
-];
+/// Number of universe slots (`briq-surround` layouts table).
+pub const SLOTS: usize = briq_surround::layouts::SLOTS;
+/// The subwoofer slots, in universe indices.
+pub const LFE: usize = briq_surround::layouts::LFE;
+pub const LFE2: usize = briq_surround::layouts::LFE2;
 
-/// OpenJOC layout code and the slots it feeds.
-pub fn layout(name: &str) -> (u32, &'static [usize]) {
-    match name {
-        "2.0" => (6, &[0, 1]),
-        "5.1" => (0, &[0, 1, 2, 3, 4, 5]),
-        "7.1" => (1, &[0, 1, 2, 3, 4, 5, 6, 7]),
-        "5.1.4" => (2, &[0, 1, 2, 3, 4, 5, 8, 9, 10, 11]),
-        _ => (3, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]),
+/// Slot names, from the layouts table. The first twelve keep their
+/// historical names and indices, so saved settings carry over.
+pub const SPEAKERS: [&str; SLOTS] = {
+    let mut names = ["C"; SLOTS];
+    let mut i = 0;
+    while i < SLOTS {
+        names[i] = briq_surround::layouts::UNIVERSE[i].name;
+        i += 1;
     }
+    names
+};
+
+/// Azimuth and elevation in degrees per slot: OpenJOC's virtual speakers.
+pub const DIRECTIONS: [(f64, f64); SLOTS] = {
+    let mut dirs = [(0.0, 0.0); SLOTS];
+    let mut i = 0;
+    while i < SLOTS {
+        dirs[i] = (briq_surround::layouts::UNIVERSE[i].az, briq_surround::layouts::UNIVERSE[i].el);
+        i += 1;
+    }
+    dirs
+};
+
+/// OpenJOC layout code and the universe slots it feeds, in decoder order.
+pub fn layout(name: &str) -> (u32, &'static [u8]) {
+    let l = briq_surround::layouts::by_name(name)
+        .filter(|l| l.name == name)
+        .or_else(|| briq_surround::layouts::by_name("7.1.4"))
+        .expect("7.1.4 layout");
+    (l.code, l.channels)
+}
+
+/// Direction to ask ASH synthesis for: azimuth in its 0..360 convention and
+/// elevation snapped to the 5-degree synthesis grid (as the HRIR grid
+/// snaps). ASH equalizes only exact post-grid directions; the layouts'
+/// nominal fractional angles (22.2's 37.5 degrees, say) would otherwise
+/// export as silence.
+pub fn synth_direction(slot: usize) -> (f64, f64) {
+    let (az, el) = DIRECTIONS[slot];
+    let az = (-az).rem_euclid(360.0);
+    let az = ((az / 5.0).round() * 5.0).rem_euclid(360.0);
+    let el = ((el / 5.0).round() * 5.0).clamp(-60.0, 60.0);
+    (az, el)
+}
+
+/// Full-range slots whose ear pair in `data` (decoder order for `channels`)
+/// carries no energy: the fold cannot use such a set.
+pub fn silent_speakers(data: &[f32], channels: &[u8]) -> Vec<&'static str> {
+    if channels.is_empty() || data.len() % (channels.len() * 2) != 0 {
+        return SPEAKERS[..0].to_vec();
+    }
+    let taps = data.len() / (channels.len() * 2);
+    channels
+        .iter()
+        .enumerate()
+        .filter(|(channel, &u)| !briq_surround::layouts::is_lfe(u as usize) && {
+            let at = channel * 2 * taps;
+            data[at..at + 2 * taps].iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>() <= 1e-20
+        })
+        .map(|(_, &u)| SPEAKERS[u as usize])
+        .collect()
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Debug, Serialize, Deserialize)]
@@ -34,7 +83,9 @@ pub struct Channel {
     pub solo: bool,
 }
 
-/// The generated room set, kept in IndexedDB under `spatialBrirV1`.
+/// The generated room set, kept in IndexedDB under `spatialBrirV2`.
+/// Its pairs are in one layout's decoder order (`layout`; empty in sets
+/// saved before layouts had their own sets, which are not reused).
 #[derive(Clone, Default, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct RoomSet {
@@ -43,6 +94,8 @@ pub struct RoomSet {
     pub taps: f64,
     pub space_id: String,
     pub listener_name: String,
+    #[serde(default)]
+    pub layout: String,
 }
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
@@ -99,18 +152,37 @@ impl Settings {
         edit(self.channels.entry(SPEAKERS[slot].into()).or_default());
     }
 
-    pub fn any_solo(&self) -> bool {
-        self.channels.values().any(|c| c.solo)
+    /// Universe slots of the chosen layout, in decoder order.
+    pub fn fed_slots(&self) -> Vec<usize> {
+        layout(&self.layout).1.iter().map(|&u| u as usize).collect()
     }
 
-    /// Mute wins over solo; any solo silences the rest.
+    /// Whether any speaker of the chosen layout is soloed. Solos saved for
+    /// speakers of other layouts do not silence this one.
+    pub fn any_solo(&self) -> bool {
+        layout(&self.layout).1.iter().any(|&u| self.channel(u as usize).solo)
+    }
+
+    /// Mute wins over solo; any solo (of this layout) silences the rest.
+    /// Speakers the layout does not feed are not audible.
     pub fn audible(&self, slot: usize) -> bool {
+        if !layout(&self.layout).1.contains(&(slot as u8)) {
+            return false;
+        }
         let c = self.channel(slot);
         !c.muted && (c.solo || !self.any_solo())
     }
 
-    pub fn gains(&self) -> [f64; 12] {
-        std::array::from_fn(|i| if self.audible(i) { gain(self.channel(i).gain_db) } else { 0.0 })
+    /// Linear gains in the layout's decoder order, for the worker's fold.
+    pub fn gains(&self) -> Vec<f64> {
+        layout(&self.layout)
+            .1
+            .iter()
+            .map(|&u| {
+                let slot = u as usize;
+                if self.audible(slot) { gain(self.channel(slot).gain_db) } else { 0.0 }
+            })
+            .collect()
     }
 
     /// The decoder is built with these, so a change means a new one: dialnorm,
@@ -367,6 +439,8 @@ pub fn channel_layout(channels: f64) -> String {
         2 => "2.0".into(),
         6 => "5.1".into(),
         8 => "7.1".into(),
+        16 => "9.1.6".into(),
+        24 => "22.2".into(),
         n => format!("{n}ch"),
     }
 }
@@ -407,6 +481,78 @@ mod tests {
         let gains = s.gains();
         assert!((gains[0] - 1.9953).abs() < 1e-3);
         assert!(gains[1..].iter().all(|g| *g == 0.0));
+    }
+
+    #[test]
+    fn wide_layouts_map_gains_in_decoder_order() {
+        let mut s = Settings::default();
+        // The historical twelve keep their names and indices.
+        assert_eq!(&SPEAKERS[..12], &["FL", "FR", "C", "LFE", "SL", "SR", "RL", "RR", "TFL", "TFR", "TBL", "TBR"]);
+        assert_eq!(SPEAKERS.len(), 34);
+        s.layout = "22.2".into();
+        assert_eq!(s.decoder()[1], 5.0);
+        assert_eq!(s.gains().len(), 24);
+        // LFE2 is universe slot 19, decoder channel 9 in 22.2.
+        s.edit_channel(19, |c| c.gain_db = -6.0);
+        assert!((s.gains()[9] - 0.5012).abs() < 1e-3, "{}", s.gains()[9]);
+        // LFE1 is decoder channel 3.
+        s.edit_channel(3, |c| c.muted = true);
+        assert_eq!(s.gains()[3], 0.0);
+        s.layout = "9.1.6".into();
+        assert_eq!(s.decoder()[1], 7.0);
+        assert_eq!(s.gains().len(), 16);
+        s.layout = "9.1.4".into();
+        assert_eq!(s.decoder()[1], 4.0);
+        assert_eq!(s.gains().len(), 14);
+        // An unknown layout falls back to 7.1.4, as before.
+        s.layout = "bogus".into();
+        assert_eq!(s.decoder()[1], 3.0);
+        assert_eq!(s.gains().len(), 12);
+    }
+
+    #[test]
+    fn only_the_chosen_layouts_speakers_are_audible() {
+        let mut s = Settings::default(); // 7.1.4
+        // A solo saved for a speaker of another layout (LFE2) does not
+        // silence this layout, and that speaker is not audible here.
+        s.edit_channel(LFE2, |c| c.solo = true);
+        assert!(!s.any_solo());
+        assert!(s.audible(0));
+        assert!(!s.audible(LFE2));
+        assert!(s.gains().iter().all(|&g| g > 0.0));
+        // A solo of this layout still works as before.
+        s.edit_channel(0, |c| c.solo = true);
+        assert!(s.any_solo());
+        assert!(s.audible(0) && !s.audible(1));
+        assert_eq!(s.fed_slots().len(), 12);
+    }
+
+    #[test]
+    fn synth_directions_snap_to_the_5_degree_grid() {
+        // 22.2's fractional nominal angles snap like the HRIR grid's do.
+        assert_eq!(synth_direction(22), (55.0, 40.0)); // TpFL: signed -52.5/37.5
+        assert_eq!(synth_direction(31), (0.0, -25.0)); // BtFC: 0/-22.5
+        assert_eq!(synth_direction(25), (0.0, 60.0)); // TpC: overhead clamps to the grid top
+        assert_eq!(synth_direction(12), (55.0, 0.0)); // Lw: -55.88
+        assert_eq!(synth_direction(16), (25.0, 0.0)); // FLc: -26.25
+        for slot in 0..SLOTS {
+            let (az, el) = synth_direction(slot);
+            assert_eq!(az % 5.0, 0.0, "{slot}");
+            assert_eq!(el % 5.0, 0.0, "{slot}");
+            assert!((-60.0..=60.0).contains(&el), "{slot}");
+        }
+    }
+
+    #[test]
+    fn silent_pairs_are_found_by_name() {
+        let channels = layout("22.2").1;
+        let taps = 4;
+        let mut data = vec![0.25f32; channels.len() * 2 * taps];
+        // Channel 12 (TpFL) loses both ears.
+        data[12 * 2 * taps..13 * 2 * taps].fill(0.0);
+        assert_eq!(silent_speakers(&data, channels), ["TpFL"]);
+        data.fill(1.0);
+        assert!(silent_speakers(&data, channels).is_empty());
     }
 
     #[test]

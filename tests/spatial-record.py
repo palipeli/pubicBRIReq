@@ -61,7 +61,17 @@ def main():
             page.on("pageerror", lambda e: errors.append(str(e)))
             page.goto(f"http://127.0.0.1:{PORT}/index.html")
             page.wait_for_timeout(3000)
-            workers = lambda name: [w for w in page.workers if name in w.url]
+            def workers(name):
+                # Worker scripts share one URL; the name is in the worker.
+                want = name.removesuffix("-worker")
+                out = []
+                for w in page.workers:
+                    try:
+                        if w.evaluate("self.name") == want:
+                            out.append(w)
+                    except Exception:
+                        pass
+                return out
             play = lambda: page.evaluate("spatialPlayPauseBtn.click()")
             volume = lambda db: page.evaluate("(v) => { spatialVolumeRange.value = v; spatialVolumeRange.dispatchEvent(new Event('input')); }", db)
 

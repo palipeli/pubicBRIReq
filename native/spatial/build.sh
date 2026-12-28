@@ -22,7 +22,7 @@ if command -v wasm-opt >/dev/null 2>&1; then
 fi
 
 {
-  echo "spatial: Spatial player worker, file reading and 12-speaker binaural fold (wasm-bindgen, global spatial)"
+  echo "spatial: Spatial player worker, file reading and layout-width binaural fold (wasm-bindgen, global spatial)"
   echo "source: native/spatial/ (Rust, wasm32-unknown-unknown, simd128)"
   echo "rustc: $(rustc --version)"
   echo "built: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
