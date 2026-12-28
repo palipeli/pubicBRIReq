@@ -1,5 +1,5 @@
 //! Workspace layout: rail tabs, one drawer per dock (side, bottom) remembered
-//! per tab, the toolbar popovers and the MUSHRA setup/results hand-off.
+//! per tab (always open beside the graph, as is the Spatial side drawer), with its tabs in the drawer's head, the toolbar popovers and the MUSHRA setup/results hand-off.
 //! Ported from the former `js/ui-tabs.js`; the drawer behaviour follows
 //! tempora's ui-redesign. Markup lives in index.html.
 
@@ -61,23 +61,33 @@ fn restore_drawers(saved: Saved, narrow: bool) -> Drawers {
         return Drawers::default();
     }
     let id = |s: &str| Some(s.to_string());
-    let mut drawers: Drawers = [[id("files"), None], [None, None], [id("setup"), None], [id("playlist"), None]];
+    let mut drawers: Drawers = [[id("files"), id("peq")], [None, None], [id("setup"), None], [id("playlist"), None]];
     for (tab, saved) in drawers.iter_mut().zip(saved) {
         if let Some(saved) = saved {
             *tab = saved;
         }
     }
+    // Drawers that stay open, also after a session that closed them.
+    drawers[0][0].get_or_insert_with(|| "files".into());
+    drawers[0][1].get_or_insert_with(|| "peq".into());
+    drawers[3][0].get_or_insert_with(|| "playlist".into());
     if drawers[2][1].as_deref() == Some("results") {
         drawers[2][1] = None;
     }
     drawers
 }
 
+/// The graph's drawers and Spatial's side drawer only switch; narrow screens
+/// close them to show the stage.
+fn stays_open(tab: &str, dock: &str, narrow: bool) -> bool {
+    !narrow && (tab == "analyze" || (tab, dock) == ("spatial", "side"))
+}
+
 fn open_id(drawers: &Drawers, tab: &str, dock: &str) -> Option<String> {
     drawers[index(&TABS, tab)?][index(&DOCKS, dock)?].clone()
 }
 
-/// The stored form, `{"analyze":{"side":"files","bottom":null},…}`. Drawer
+/// The stored form, `{"analyze":{"side":"files","bottom":"peq"},…}`. Drawer
 /// ids are plain words from the markup, so no escaping is needed.
 fn to_json(drawers: &Drawers) -> String {
     let dock = |tab: &[Option<String>; 2]| {
@@ -139,11 +149,35 @@ fn drawer_buttons(doc: &Document) -> Vec<Element> {
     each(doc, "[data-drawer]")
 }
 
+/// Show the active tab's drawer tabs where they can be reached: in the head of
+/// their drawer, or in the rail on narrow screens.
+fn place_drawer_tabs(doc: &Document, tab: &str, narrow: bool) {
+    for group in each(doc, "[data-drawer-tabs]") {
+        let (tabs, home) = (attr(&group, "data-drawer-tabs"), attr(&group, "data-home"));
+        set_hidden(&group, tabs != tab);
+        let slot = if narrow {
+            "#railDrawers".to_string()
+        } else {
+            format!("[data-dock=\"{home}\"] .drawer-slot")
+        };
+        let Ok(Some(slot)) = doc.query_selector(&slot) else { continue };
+        if group.parent_element().as_ref() == Some(&slot) {
+            continue;
+        }
+        // Moving an element drops its focus.
+        let focused = doc.active_element().filter(|el| group.contains(Some(el)));
+        let _ = slot.append_child(&group);
+        if let Some(el) = focused {
+            focus(&el);
+        }
+    }
+}
+
 /// Apply the open-drawer state of the active tab to the DOM.
 fn sync_drawers(layout: &Shared) {
-    let (doc, tab, open) = {
+    let (doc, tab, open, narrow) = {
         let l = layout.borrow();
-        (l.doc.clone(), l.tab, l.open.clone())
+        (l.doc.clone(), l.tab, l.open.clone(), l.narrow)
     };
     let buttons = drawer_buttons(&doc);
     for button in &buttons {
@@ -168,12 +202,16 @@ fn sync_drawers(layout: &Shared) {
             h2.set_text_content(Some(title.trim()));
         }
     }
+    place_drawer_tabs(&doc, tab, narrow);
 }
 
 fn set_drawer(layout: &Shared, tab: &str, dock: &str, id: Option<String>) {
     let (Some(t), Some(d)) = (index(&TABS, tab), index(&DOCKS, dock)) else { return };
     {
         let mut l = layout.borrow_mut();
+        if id.is_none() && stays_open(tab, dock, l.narrow) {
+            return;
+        }
         // One drawer at a time on narrow screens.
         if l.narrow {
             l.open[t] = Default::default();
@@ -189,6 +227,9 @@ fn set_drawer(layout: &Shared, tab: &str, dock: &str, id: Option<String>) {
 fn close_dock(layout: &Shared, dock: &str) {
     let (doc, tab, current) = {
         let l = layout.borrow();
+        if stays_open(l.tab, dock, l.narrow) {
+            return;
+        }
         (l.doc.clone(), l.tab, open_id(&l.open, l.tab, dock))
     };
     set_drawer(layout, tab, dock, None);
@@ -317,7 +358,7 @@ fn wire_narrow(layout: &Shared, window: &Window) {
         {
             let mut s = l.borrow_mut();
             s.narrow = m.matches();
-            s.open = Drawers::default();
+            s.open = restore_drawers(parse_saved(storage_get(&s.window, DRAWER_KEY)), s.narrow);
         }
         sync_drawers(&l);
     });
@@ -581,15 +622,20 @@ mod tests {
         assert_eq!(open_id(&fresh, "live", "side"), None);
         assert_eq!(
             to_json(&fresh),
-            r#"{"analyze":{"side":"files","bottom":null},"live":{"side":null,"bottom":null},"mushra":{"side":"setup","bottom":null},"spatial":{"side":"playlist","bottom":null}}"#
+            r#"{"analyze":{"side":"files","bottom":"peq"},"live":{"side":null,"bottom":null},"mushra":{"side":"setup","bottom":null},"spatial":{"side":"playlist","bottom":null}}"#
         );
 
-        // A saved tab replaces its defaults; Results is not restored.
-        let saved = [Some([None, id("peq")]), None, Some([None, id("results")]), None];
+        // A saved tab replaces its defaults, but drawers that stay open are never
+        // restored closed; Results is not restored.
+        let saved = [Some([None, id("surround")]), Some([None, None]), Some([None, id("results")]), Some([None, None])];
         let restored = restore_drawers(saved.clone(), false);
-        assert_eq!(open_id(&restored, "analyze", "side"), None);
-        assert_eq!(open_id(&restored, "analyze", "bottom"), id("peq"));
+        assert_eq!(open_id(&restored, "analyze", "side"), id("files"));
+        assert_eq!(open_id(&restored, "analyze", "bottom"), id("surround"));
         assert_eq!(open_id(&restored, "mushra", "bottom"), None);
+        assert_eq!(open_id(&restored, "spatial", "side"), id("playlist"));
+        assert_eq!(open_id(&restored, "spatial", "bottom"), None);
         assert_eq!(open_id(&restore_drawers(saved, true), "analyze", "bottom"), None);
+        assert!(stays_open("analyze", "bottom", false) && stays_open("spatial", "side", false));
+        assert!(!stays_open("analyze", "side", true) && !stays_open("spatial", "bottom", false) && !stays_open("mushra", "side", false));
     }
 }

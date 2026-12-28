@@ -113,6 +113,10 @@ rows.
 - **Reference JS:** `tests/reference/` holds unchanged copies of former app
   scripts. The oracles compare Rust with them. They are not shipped: never edit
   them, never load them in the page.
+- **Drawer tabs (owner decision 2026-12-28):** the rail holds only the workspace
+  tabs. Files/Room, EQ/Surround and Player/Renderer sit in the head of their drawer;
+  the graph's two drawers and the Spatial side drawer cannot be closed. Below 1024 px `place_drawer_tabs`
+  (`layout.rs`) moves these tabs into the rail and the drawers close as before.
 - **Preserve every element ID**: the Rust code, the tests and saved settings use
   them. The layout is static markup in `index.html`; don't recreate duplicates.
 - **Cache-busting:** `?v=YYYYMMDD-N` in `index.html` (ui-core reads the version of

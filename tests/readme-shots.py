@@ -56,19 +56,18 @@ def main():
                 image.resize((1920, 1147), Image.LANCZOS).save(os.path.join(OUT, name), quality=90, method=6)
 
             def drawer(name):
-                page.evaluate("""(n) => { const b = document.querySelector(`[data-drawer="${n || 'files'}"]`);
-                    const open = document.querySelector('[data-drawer][aria-expanded="true"]');
-                    if (n ? b !== open : open) (n ? b : open).click(); }""", name)
+                page.evaluate("""(n) => { const b = document.querySelector(`[data-drawer="${n}"]`);
+                    if (b.getAttribute('aria-expanded') !== 'true') b.click(); }""", name)
 
             if "graph" in want:
-                drawer(None)
+                drawer("files")
                 page.evaluate("toggleAudioPlayPause(); audioEl.currentTime = 38")
                 shot("graph.webp")
                 page.evaluate("toggleAudioPlayPause()")
             if "room" in want:
                 drawer("room")
                 shot("ash-studio.webp")
-                drawer(None)
+                drawer("files")
             if "live" in want:
                 page.evaluate("document.getElementById('uiTabBtn-live').click(); startLiveInput()")
                 page.wait_for_timeout(1500)
