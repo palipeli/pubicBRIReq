@@ -27,7 +27,7 @@
 //! BEFORE `load_program` is called.
 
 mod cascade;
-mod compiler;
+pub mod compiler;
 #[macro_use]
 mod multiply;
 mod convolver;
@@ -35,7 +35,7 @@ use convolver::Timing;
 
 // talc dynamic WASM allocator (replaces dlmalloc in the shipped build;
 // host tests keep the system allocator via the cfg).
-#[cfg(all(not(target_feature = "atomics"), target_family = "wasm"))]
+#[cfg(all(feature = "ffi", not(target_feature = "atomics"), target_family = "wasm"))]
 #[global_allocator]
 static TALC: talc::wasm::WasmDynamicTalc = talc::wasm::new_wasm_dynamic_allocator();
 
@@ -119,7 +119,7 @@ static mut STAGING_IN: [f32; MAX_CHANNELS * MAX_FRAMES] = [0.0; MAX_CHANNELS * M
 static mut PATCHBUF: [f64; 256] = [0.0; 256];
 static mut STAGING_OUT: [f32; MAX_CHANNELS * MAX_FRAMES] = [0.0; MAX_CHANNELS * MAX_FRAMES];
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn alloc_bytes(n: i32) -> usize {
     let words = (n.max(0) as usize).div_ceil(8);
     let mut v = vec![0u64; words.max(1)];
@@ -128,7 +128,7 @@ pub extern "C" fn alloc_bytes(n: i32) -> usize {
     ptr
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn free_bytes(ptr: usize, n: i32) {
     if ptr == 0 {
         return;
@@ -138,12 +138,12 @@ pub extern "C" fn free_bytes(ptr: usize, n: i32) {
     drop(v);
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn abi_version() -> u32 {
     ABI_VERSION
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn magic() -> u32 {
     MAGIC
 }
@@ -160,7 +160,7 @@ pub(crate) fn relaxed_enabled() -> bool {
     RELAXED_SIMD.load(core::sync::atomic::Ordering::Relaxed)
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn set_relaxed_simd(on: u32) {
     RELAXED_SIMD.store(on != 0, core::sync::atomic::Ordering::Relaxed);
 }
@@ -170,7 +170,7 @@ pub extern "C" fn set_relaxed_simd(on: u32) {
 /// latency of its own.
 static HOST_BLOCK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn set_host_block(frames: u32) {
     HOST_BLOCK.store(frames as usize, core::sync::atomic::Ordering::Relaxed);
 }
@@ -188,29 +188,29 @@ fn timing(latency: usize, host_block: usize) -> Timing {
     }
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn relaxed_simd() -> u32 {
     relaxed_enabled() as u32
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn max_frames() -> u32 {
     MAX_FRAMES as u32
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn program_ptr() -> *mut u8 {
     core::ptr::addr_of_mut!(PROGRAM) as *mut u8
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn program_capacity() -> u32 {
     PROGRAM_CAPACITY as u32
 }
 
 /// Reserves `samples` f32 of IR staging and returns its pointer (0 on OOM).
 /// The host writes the channel-major IR there before calling `load_program`.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn ir_reserve(samples: u32) -> *mut f32 {
     let mut v: Vec<f32> = Vec::new();
     if v.try_reserve_exact(samples as usize).is_err() {
@@ -222,22 +222,22 @@ pub extern "C" fn ir_reserve(samples: u32) -> *mut f32 {
     ptr
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn ir_ptr() -> *mut f32 {
     unsafe { IR_STAGING.as_mut_ptr() }
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn staging_in_ptr() -> *mut f32 {
     core::ptr::addr_of_mut!(STAGING_IN) as *mut f32
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn patch_ptr() -> *mut u8 {
     core::ptr::addr_of_mut!(PATCHBUF) as *mut u8
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn staging_out_ptr() -> *mut f32 {
     core::ptr::addr_of_mut!(STAGING_OUT) as *mut f32
 }
@@ -896,7 +896,7 @@ fn transition_frames(sample_rate: f64) -> u32 {
 // ABI: load / patch / process / reset
 // ---------------------------------------------------------------------------
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn load_program(byte_len: u32) -> u32 {
     let len = (byte_len as usize).min(PROGRAM_CAPACITY);
     if len < 12 * 4 {
@@ -912,7 +912,7 @@ pub extern "C" fn load_program(byte_len: u32) -> u32 {
     }
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn patch_params(op_index: u32, offset: u32, values_ptr: *const f64, count: u32) -> u32 {
     let Some(engine) = engine() else { return 1 };
     let Some(op) = engine.ops.get_mut(op_index as usize) else { return 2 };
@@ -931,7 +931,7 @@ pub extern "C" fn patch_params(op_index: u32, offset: u32, values_ptr: *const f6
     }
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn latency_samples() -> u32 {
     let Some(engine) = engine() else { return 0 };
     for op in &engine.ops {
@@ -942,12 +942,12 @@ pub extern "C" fn latency_samples() -> u32 {
     0
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn op_count() -> u32 {
     engine().map(|e| e.ops.len() as u32).unwrap_or(0)
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn op_kind(index: u32) -> i32 {
     let Some(engine) = engine() else { return -1 };
     match engine.ops.get(index as usize) {
@@ -969,7 +969,7 @@ pub extern "C" fn op_kind(index: u32) -> i32 {
     }
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn op_param(index: u32, param: u32) -> f64 {
     let Some(engine) = engine() else { return f64::NAN };
     let Some(op) = engine.ops.get(index as usize) else { return f64::NAN };
@@ -989,7 +989,7 @@ pub extern "C" fn op_param(index: u32, param: u32) -> f64 {
     }
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn debug_ir(index: u32) -> f64 {
     let Some(engine) = engine() else { return -1.0 };
     for op in &engine.ops {
@@ -1006,7 +1006,7 @@ pub extern "C" fn debug_ir(index: u32) -> f64 {
     -3.0
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn reset() {
     let Some(engine) = engine() else { return };
     engine.silent_run = 0;
@@ -1022,7 +1022,7 @@ pub extern "C" fn reset() {
 /// ops_out (u32[n_ops*4]): kind, channel_spec, param_ofs, param_count each.
 /// Returns total program bytes needed (write happens when buffers fit),
 /// or -1 when the JS compiler would return null.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn compile_program(
     doc_ptr: *const u8,
@@ -1074,7 +1074,7 @@ pub unsafe extern "C" fn compile_program(
 
 /// `in_ptr` / `out_ptr`: 2 channels x MAX_FRAMES f32, channel-major,
 /// deinterleaved (channel stride = MAX_FRAMES).
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub unsafe extern "C" fn process(in_ptr: *const f32, out_ptr: *mut f32, frames: u32) {
     let frames = (frames as usize).min(MAX_FRAMES);
     if frames == 0 {

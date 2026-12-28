@@ -1,0 +1,734 @@
+//! BRIR generation (ASH-Toolset `generate_integrated_brir`): the settings of the Room
+//! panel as a job for `ash-host`, and publishing its result.
+//!
+//! Synthesis runs at 44.1 kHz like upstream; the sample rate chosen is the export's.
+//! Deviations: custom room files, the two room targets that are biquads, and the LF
+//! suppression that precompiled listeners already have.
+
+use std::{cell::{Cell, RefCell}, rc::Rc};
+
+use gloo_timers::callback::Timeout;
+use js_sys::Float64Array;
+
+use super::{ash_data::{self as data, ash}, brir, cores, engine, export, files, persist, state::sample_rate, surround, toast, undo};
+use crate::{args, js::*, obj};
+
+const FS: f64 = 44100.0;
+
+type Progress = Rc<dyn Fn(f64, &str)>;
+
+#[derive(Clone, Default)]
+pub struct Request {
+    /// Stop before publishing and leave the page's texts alone: Generate then finds
+    /// the outputs in the host and only scales them.
+    pub early: bool,
+    /// The caller puts the loaded BRIR back.
+    pub background: bool,
+    /// Directions `{azimDeg, elevDeg}` to return as ear pairs too, with gains in dB.
+    pub capture: Option<(J, J)>,
+    pub progress: Option<Progress>,
+}
+
+thread_local! {
+    static RUNNING: Cell<u32> = const { Cell::new(0) };
+    static EARLY: RefCell<Option<J>> = const { RefCell::new(None) };
+    static EARLY_TIMER: Cell<Option<Timeout>> = const { Cell::new(None) };
+    static LOADS_TIMER: Cell<Option<Timeout>> = const { Cell::new(None) };
+    static REUSE_TIMER: Cell<Option<Timeout>> = const { Cell::new(None) };
+    static HOLDS: Cell<bool> = const { Cell::new(false) };
+    static WANTED: RefCell<Option<J>> = const { RefCell::new(None) };
+    static ASKED: Cell<bool> = const { Cell::new(false) };
+}
+
+pub fn busy() -> bool {
+    RUNNING.get() > 0
+}
+
+/// Whether the engine holds what the next edit reuses.
+pub fn holds_edits() -> bool {
+    HOLDS.get()
+}
+
+/// Whether anything has asked for the datasets.
+pub fn wanted() -> bool {
+    WANTED.with_borrow(Option::is_some)
+}
+
+// --- Idle memory ---
+
+/// Ten seconds after a generation go the impulse responses of the datasets (40 MB for
+/// a dense listener; the engine has its own grid of them), the idle workers and
+/// WebGPU, 60 MB.
+fn release_loads() {
+    if busy() {
+        return; // its end schedules the next release
+    }
+    ash_host::release_helpers();
+    data::release_ir(&ash().get("loadedListenerSofa"));
+    data::release_ir(&ash().at("loadedRoomIr.sofa"));
+    cores::collect_soon();
+}
+
+/// What edits reuse goes `delay` ms after the last generation: two minutes, or
+/// seconds after a speaker set, which is not edited afterwards.
+pub fn schedule_release(delay: u32) {
+    HOLDS.set(true);
+    LOADS_TIMER.set(Some(Timeout::new(delay.min(10_000), release_loads)));
+    REUSE_TIMER.set(Some(Timeout::new(delay, move || {
+        if busy() {
+            return schedule_release(delay);
+        }
+        HOLDS.set(false);
+        ash_host::release_caches();
+        data::release_caches();
+        data::release_sectors(&ash().get("loadedRoomIr"));
+        cores::settle_ash();
+        release_loads();
+    })));
+}
+
+// --- Settings ---
+
+fn number(name: &str, lo: f64, hi: f64, default: f64) -> f64 {
+    let v = parse_float(&value_of(name));
+    if v.is_finite() { v.clamp(lo, hi) } else { default }
+}
+
+struct Speaker {
+    az: f64,
+    elev: f64,
+    gain: f64,
+}
+
+impl Speaker {
+    fn read(side: &str, az: f64) -> Speaker {
+        let name = |what: &str| format!("ash{side}{what}");
+        Speaker {
+            az: number(&name("AzimSelect"), 0.0, 355.0, az).trunc(),
+            elev: number(&name("ElevSelect"), -60.0, 60.0, 0.0).trunc(),
+            gain: number(&name("GainInput"), -100.0, 20.0, 0.0),
+        }
+    }
+    fn js(&self) -> J {
+        obj! { "azDeg" => self.az, "elevDeg" => self.elev, "gainDb" => self.gain }
+    }
+    fn text(&self, name: &str) -> String {
+        format!("{name}({}°/{}°/{}dB)", self.az, self.elev, self.gain)
+    }
+}
+
+/// The room targets that are not upstream's.
+fn target_biquads(target: &str) -> Vec<f64> {
+    let shelves: [(i32, f64, f64, f64); 2] = match target {
+        "bk1974" => [(1, 120.0, 2.5, 0.707), (2, 4000.0, -2.0, 0.45)],
+        "tilt1db" => [(1, 250.0, 3.0, 0.45), (2, 4000.0, -3.0, 0.45)],
+        _ => return vec![],
+    };
+    shelves.iter().flat_map(|&(kind, f, gain, q)| ash_core::analyzer::design_biquad_rbj(kind, f, gain, q, FS)).collect()
+}
+
+/// Load the EQ and sub filters of the current settings while others are still being
+/// chosen, so that a generation is all computing.
+fn prefetch() {
+    spawn(async {
+        let _ = data::eq_filter("room", &value_of("ashRoomTargetSelect")).await;
+        let _ = data::eq_filter("pinna", &value_of("ashDriverEarSelect")).await;
+        let _ = data::eq_filter("elf", &value_of("ashLoudnessSelect")).await;
+        let _ = data::rolloff_filter(checked("ashHpRolloffCheck")).await;
+        let sub = value_of("ashLfExtSelect");
+        if sub != "none" && number("ashLfXoverSlider", 0.0, 1e4, 0.0) >= 8.0 {
+            let _ = data::sub_response(&sub).await;
+        }
+    });
+}
+
+/// On the way to the Generate button.
+pub fn prewarm() {
+    prefetch();
+    spawn(async {
+        if cores::init_ash().await.is_some() {
+            let _ = ash_host::prewarm();
+        }
+    });
+}
+
+// --- Progress ---
+
+struct Bar {
+    started: f64,
+    shown: Cell<f64>,
+    yielded: Cell<f64>,
+    early: bool,
+    also: Option<Progress>,
+}
+
+impl Bar {
+    fn show(&self, percent: f64, label: &str) {
+        self.shown.set(now());
+        id("ashSynthProgressWrap").class("hidden", false);
+        id("ashSynthProgressBar").get("style").set("width", format!("{}%", percent.clamp(0.0, 100.0)));
+        text_of("ashSynthStageText", label);
+        text_of("ashSynthTimerText", &format!("{} ms ({}%)", round(now() - self.started), round(percent)));
+    }
+
+    /// At most ten page changes a second, and none in the first 100 ms: a change
+    /// queues a frame, which would run before the workers' replies.
+    async fn step(self: Rc<Self>, percent: f64, label: String) {
+        if !self.early && (percent >= 100.0 || now() - self.shown.get() >= 100.0) {
+            self.show(percent, &label);
+        }
+        if let Some(also) = &self.also {
+            also(percent.clamp(0.0, 100.0) / 100.0, &label);
+        }
+        if now() - self.yielded.get() >= 50.0 {
+            self.yielded.set(now());
+            next_task().await;
+        }
+    }
+}
+
+/// Let the page handle its events. Not a timer: nested ones are clamped to 4 ms.
+async fn next_task() {
+    let (tx, rx) = futures_channel::oneshot::channel::<()>();
+    let Ok(channel) = web_sys::MessageChannel::new() else { return };
+    let (port1, tx) = (J(channel.port1().into()), Cell::new(Some(tx)));
+    port1.set("onmessage", function(move |_| {
+        if let Some(tx) = tx.take() {
+            let _ = tx.send(());
+        }
+        DONE
+    }));
+    J(channel.port2().into()).call("postMessage", args![0]);
+    let _ = rx.await;
+    port1.call("close", &[]);
+}
+
+// --- Generation ---
+
+fn word(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        if c.is_ascii_alphanumeric() { out.push(c) } else if !out.ends_with('_') { out.push('_') }
+    }
+    out
+}
+
+async fn run(request: &Request) -> R {
+    let bar = Rc::new(Bar { started: now(), shown: Cell::new(now()), yielded: Cell::new(now()), early: request.early, also: request.progress.clone() });
+    let export_fs = number("ashSampleRateSelect", 8000.0, 384_000.0, FS);
+    let spatial = number("advSpatialRes", 0.0, 2.0, 0.0).trunc();
+    let (left, right) = (Speaker::read("Fl", 30.0), Speaker::read("Fr", 330.0));
+    let (target, sub, correction) = (value_of("ashRoomTargetSelect"), value_of("ashLfExtSelect"), value_of("ashDirCorrectionSelect"));
+    let crossover = number("ashLfXoverSlider", 0.0, 1e4, 0.0);
+    let use_sub = crossover >= 8.0 && sub != "none";
+
+    // Alongside the datasets; a failure is reported where the filters are needed.
+    let filters = {
+        let (target, ear, loudness, rolloff) = (target.clone(), value_of("ashDriverEarSelect"), value_of("ashLoudnessSelect"), checked("ashHpRolloffCheck"));
+        J::from(wasm_bindgen_futures::future_to_promise(async move {
+            let (room, pinna, bass, loud) = futures_util::try_join!(
+                data::eq_filter("room", &target), data::eq_filter("pinna", &ear), data::rolloff_filter(rolloff), data::eq_filter("elf", &loudness),
+            )?;
+            Ok(crate::arr![room, pinna, bass, loud].into())
+        }))
+    };
+    filters.call("catch", args![function(|_| DONE)]);
+
+    bar.clone().step(3.0, "Loading listener HRTF dataset...".into()).await;
+    let loaded = ash().at("loadedListenerSofa.loadedListenerKey").text();
+    if value_of("ashListenerTypeSelect") == "user_sofa" {
+        data::load_own_listener().await;
+    } else if data::chosen_listener().is_some_and(|l| !loaded.starts_with(&format!("{}|", l.str("id")))) {
+        data::load_listener().await;
+    }
+    let sofa = ash().get("loadedListenerSofa");
+    if !sofa.truthy() {
+        return Err(error("No listener HRTF loaded — select a listener (or upload a .sofa) and generate again."));
+    }
+    let code = value_of("ashSpaceSelect");
+    let own = data::own_room();
+    if own.is_none() && ash().at("loadedRoomIr.id").text() != code {
+        data::load_room().await;
+    }
+    let room = ash().get("loadedRoomIr").or(obj! { "id" => "AS-148", "name" => "Anechoic Chamber - AS-148", "rt60" => 0, "channels" => NULL });
+    // The catalog's crossover order, fade and FFT size belong to its own rooms.
+    let record = if own.is_some() { UNDEF } else { data::space(&code).unwrap_or(UNDEF) };
+    let (room_name, rt60_ms) = (room.str("name"), round(room.f64_or("rt60", 0.0) * 1000.0));
+    if rt60_ms > 0.0 && !["channels", "sectors", "sofa"].iter().any(|k| room.bool(k)) && !room.bool("ashParsedKey") {
+        return Err(error(&format!("Room data for {room_name} is unavailable (fetch failed?) — generation aborted.")));
+    }
+    cores::init_ash().await.ok_or_else(|| error("ASH WASM core unavailable (ash-core required)"))?;
+
+    let or = |key: &str, default: f64| Some(record.f64_or(key, 0.0)).filter(|v| *v != 0.0).unwrap_or(default);
+    let anechoic = record.get("name").or(room_name.as_str().into()).text().to_lowercase().contains("anechoic");
+    let ready = sofa.bool("ashPreprocessed");
+    // As the upstream widget and then the generation round it.
+    let gain = (round(round(number("ashDirectGainSlider", -1e3, 1e3, 0.0) * 10.0) / 10.0 * 100.0) / 100.0).clamp(-10.0, 10.0);
+    // The catalog's own flip is already in the responses.
+    let flipped = sofa.bool("catalogFlipApplied");
+    let flip = match value_of("advDirectPolarity").as_str() { "Reversed" | "Invert" => !flipped, "Original" => flipped, _ => false };
+    let delay_ms = round(number("advEarlyReflDelay", 0.0, 10.0, 0.5) * 10.0) / 10.0;
+    let sub_rows = if use_sub { data::sub_response(&sub).await? } else { NULL };
+    let method = value_of("advCalibMethod");
+    let method = if method.is_empty() { "Min. Phase FIR - Enhanced".to_string() } else { method };
+    let steps = bar.clone();
+    let progress = function(move |[percent, label, ..]| {
+        let step = steps.clone().step(percent.num(), label.text());
+        Ok(wasm_bindgen_futures::future_to_promise(async move {
+            step.await;
+            DONE
+        }).into())
+    });
+    let (dirs, gains) = request.capture.clone().unwrap_or((NULL, NULL));
+
+    let result = J(ash_host::synthesize(obj! {
+        "sofa" => &sofa, "room" => &room, "subRows" => sub_rows, "eqFirs" => filters, "progress" => progress,
+        "nFft" => if record.get("lowRt60").0 == false { 131072 } else { 65536 },
+        "orderCrossover" => or("orderCrossover", 9.0), "fadeStartMs" => or("fadeStart", 0.0),
+        "measRt60Ms" => rt60_ms, "erDelaySmp" => (delay_ms / 1000.0 * FS).trunc(),
+        "spkFl" => left.js(), "spkFr" => right.js(), "spatialRes" => spatial, "forceSym" => value_of("advForceSymmetry"),
+        "directGainDb" => gain, "gridScale" => engine::db_gain(gain) * if flip { -1.0 } else { 1.0 },
+        "fbFiltering" => checked("advZeroPhaseLfExt") || crossover < 45.0, "useSub" => use_sub, "lfXover" => crossover,
+        "tailCropDb" => round(number("advTailCropDb", -120.0, -60.0, -90.0) * 10.0) / 10.0,
+        "maxOutLen" => number("advMaxOutLen", 128.0, 131_072.0, 131_072.0).trunc(),
+        "grid" => obj! {
+            "dirFixUi" => correction.as_str(), "dirFix" => data::direction_fix(&correction), "preprocessed" => ready,
+            "lfSuppression" => checked("advLfNoiseSupp") && !anechoic && !ready,
+            "suppCutoffHz" => number("advSuppCutoff", 20.0, 200.0, 120.0), "suppZeroPhase" => checked("advZeroPhaseSupp"),
+        },
+        "dfMode" => value_of("advDfCalib"), "calibMethod" => method.as_str(),
+        "calibLowHz" => number("advCalibLowHz", 1.0, 500.0, 10.0), "calibHighHz" => number("advCalibHighHz", 5000.0, 22050.0, 19500.0),
+        "calibSmoothN" => number("advCalibSmoothN", 1.0, 48.0, 6.0).trunc(), "calibFactor" => number("advCalibFactor", 0.0, 1.0, 1.0),
+        "firLen" => number("advGeneralFirLen", 256.0, 8192.0, 4096.0).trunc(),
+        "legacy" => Float64Array::from(target_biquads(&target).as_slice()),
+        "exportFs" => export_fs, "early" => request.early, "captureDirs" => dirs, "capturePairGainsDb" => gains,
+    }.0).await?);
+    if request.early {
+        return Ok(UNDEF);
+    }
+
+    let s = state();
+    let channels = result.get("channels");
+    let frames = channels.idx(0).len() as f64;
+    let listener = match value_of("ashListenerTypeSelect").as_str() {
+        "user_sofa" => sofa.str("name"),
+        _ => data::chosen_listener().map_or("HATS".into(), |l| l.str("name")),
+    };
+    brir::load(&channels, export_fs, 4.0, frames, &format!("ASH_{}_{}.wav", word(&room_name), word(&listener)));
+    for (key, from) in [("brirExportScale", "exportScale"), ("brirMaxAmpEst", "peakGlobal"), ("brirCropSamples", "cropSamples")] {
+        s.set(key, result.get(from));
+    }
+    let relayed = sofa.bool("loadedViaProxy");
+    let kind = sofa.get("loadedKind").or(if ready { "npy" } else { "sofa" }.into()).text();
+    let known = sofa.str("loadedListenerKey");
+    s.set("brirProvenance", obj! {
+        "upstreamCommit" => data::COMMIT, "spatialRes" => spatial, "spaceId" => data::room_label(), "listenerKind" => kind.as_str(), "listenerViaProxy" => relayed,
+        "gdriveHigh" => data::precompiled(known.split('|').next().unwrap_or("")),
+        "fl" => left.js(), "fr" => right.js(), "calibMethod" => method, "directGainDb" => gain, "exportFs" => export_fs,
+    });
+    let info = id("ashSofaMetaBox");
+    let text = info.str("textContent");
+    info.set("textContent", format!("{} | Synth: upstream@{} res{spatial} {kind}{} {} {}", text.split(" | Synth:").next().unwrap_or(""),
+        &data::COMMIT[..7], if relayed { " via proxy" } else { "" }, left.text("FL"), right.text("FR")));
+
+    files::sync_slots();
+    engine::schedule();
+    if !request.background {
+        // Curves, telemetry and the copy for the next visit follow later.
+        let made = channels.clone();
+        brir::defer(move || if state().get("brirRawChannels") == made { persist::keep_generated() });
+    }
+    let ms = fix(now() - bar.started, 1);
+    let size = format!("{} samples @ {export_fs} Hz", brir::locale(frames));
+    bar.show(100.0, &format!("Complete: {room_name} ({size})"));
+    text_of("ashSynthTimerText", &format!("{ms} ms (100%)"));
+    toast::show(&format!("BRIR ready: {size} ({ms} ms)."), "success", Some("ashReadyToast"));
+    Ok(result.get("capture"))
+}
+
+/// Generate with the current settings; returns the captured pairs, if asked for.
+pub async fn generate(request: Request) -> R {
+    if !request.early {
+        EARLY_TIMER.set(None);
+        // One already running is most likely this one.
+        let early = EARLY.with_borrow(Clone::clone);
+        if let Some(early) = early {
+            let _ = early.wait().await;
+        }
+    }
+    RUNNING.set(RUNNING.get() + 1);
+    let button = id("ashSynthesizeBtn");
+    let slow = (!request.early).then(|| {
+        let button = button.clone();
+        Timeout::new(100, move || button.set("disabled", true))
+    });
+    let result = run(&request).await;
+    drop(slow);
+    RUNNING.set(RUNNING.get() - 1);
+    if !busy() {
+        button.set("disabled", false);
+    }
+    schedule_release(if request.capture.is_some() { 5000 } else { 120_000 });
+    result
+}
+
+/// `generate` for the button: failures are shown.
+async fn generate_shown(request: Request) -> J {
+    let early = request.early;
+    generate(request).await.unwrap_or_else(|e| {
+        warn("ASH synthesis failed:", &e);
+        if !early {
+            toast(&format!("ASH synthesis failed: {}", message(&e)), "error");
+        }
+        UNDEF
+    })
+}
+
+/// Generate a changed setting before Generate is pressed, once listener and room are
+/// loaded; their change handlers do that.
+fn schedule_early(tries: u32) {
+    EARLY_TIMER.set(Some(Timeout::new(150, move || {
+        if undo::paused() || !wanted() {
+            return;
+        }
+        if busy() || !loaded() {
+            if tries > 0 {
+                schedule_early(tries - 1);
+            }
+            return;
+        }
+        let run: J = wasm_bindgen_futures::future_to_promise(async {
+            generate_shown(Request { early: true, ..Default::default() }).await;
+            EARLY.set(None);
+            win().set("ashEarly", NULL);
+            DONE
+        }).into();
+        win().set("ashEarly", &run);
+        EARLY.set(Some(run));
+    })));
+}
+
+fn loaded() -> bool {
+    let sofa = ash().get("loadedListenerSofa");
+    sofa.truthy() && (data::own_room().is_some() || ash().at("loadedRoomIr.id").text() == value_of("ashSpaceSelect"))
+        && (value_of("ashListenerTypeSelect") == "user_sofa"
+            || data::chosen_listener().is_some_and(|l| sofa.str("loadedListenerKey").starts_with(&format!("{}|", l.str("id")))))
+}
+
+/// The room and the listener load with the first setting changed in the Room panel, a
+/// generation or surround, not at boot nor when the panels are looked at: a session
+/// with a finished BRIR never needs them, and a personal HRTF takes over 100 MB while
+/// it is read.
+pub fn want() -> J {
+    WANTED.with_borrow_mut(|w| w.get_or_insert_with(|| {
+        let _ = ash_host::start_gpu_when_idle();
+        let load: J = wasm_bindgen_futures::future_to_promise(async {
+            let room = async {
+                if !ash().bool("loadedRoomIr") {
+                    data::load_room().await;
+                }
+            };
+            futures_util::join!(room, data::load_listener());
+            schedule_release(120_000);
+            DONE
+        }).into();
+        win().set("ashDatasetsWanted", &load);
+        load
+    }).clone())
+}
+
+pub async fn want_loaded() {
+    if !ash().bool("loadedListenerSofa") {
+        let _ = want().wait().await;
+    }
+}
+
+/// What a generation changes, put back when this is dropped: the BRIR, the datasets,
+/// the texts. Toasts are off meanwhile.
+pub struct Aside {
+    state: Vec<(&'static str, J)>,
+    room: J,
+    listener: J,
+    texts: Vec<(J, String)>,
+    values: Vec<(&'static str, String)>,
+    auto: bool,
+    _paused: undo::Paused,
+}
+
+const CHOICES: [&str; 7] = ["ashSpaceCategorySelect", "ashSpaceSelect", "ashListenerTypeSelect", "ashDatasetSelect", "ashListenerSelect", "ashSampleRateSelect", "ashLfXoverSlider"];
+
+impl Aside {
+    pub fn new() -> Aside {
+        toast::quiet(true);
+        let s = state();
+        Aside {
+            state: ["sampleRate", "brirNumChannels", "brirLengthSamples", "brirRawChannels", "brirLoaded", "brirFileName", "brirExportScale",
+                "brirMaxAmpEst", "brirCropSamples", "brirProvenance", "brirGridSpectra", "brirTelemetry", "brirNormLinear", "brirFftSize",
+                "brirPreparedFromPreset", "brirTimeWindow"].into_iter().map(|k| (k, s.get(k))).collect(),
+            room: ash().get("loadedRoomIr"),
+            listener: ash().get("loadedListenerSofa"),
+            texts: ["ashRoomStatusPill", "ashListenerStatusPill", "ashSofaMetaBox", "ashLfXoverVal"].into_iter()
+                .map(|n| (id(n), id(n).str("textContent"))).collect(),
+            values: CHOICES.into_iter().map(|n| (n, value_of(n))).collect(),
+            auto: checked("ashLfAutoCheck"),
+            _paused: undo::Paused::new(),
+        }
+    }
+}
+
+impl Drop for Aside {
+    fn drop(&mut self) {
+        let s = state();
+        for (key, value) in &self.state {
+            s.set(key, value);
+        }
+        ash().set("loadedRoomIr", &self.room);
+        ash().set("loadedListenerSofa", &self.listener);
+        engine().set("brirBufferCacheKey", "");
+        for (name, value) in &self.values {
+            id(name).set("value", value.as_str());
+            match *name {
+                "ashSpaceCategorySelect" => data::fill_spaces(),
+                "ashListenerTypeSelect" => data::fill_datasets(),
+                "ashDatasetSelect" => data::fill_listeners(),
+                _ => {}
+            }
+        }
+        id("ashLfAutoCheck").set("checked", self.auto);
+        for (el, text) in &self.texts {
+            el.set("textContent", text.as_str());
+        }
+        files::sync_slots();
+        engine::schedule();
+        toast::quiet(false);
+    }
+}
+
+/// Ear pairs of speakers in several directions, from one run in the background.
+pub async fn capture_pairs(dirs: J, gains: J, rate: f64, progress: Option<Progress>) -> R {
+    want_loaded().await;
+    let _aside = Aside::new();
+    let rates = id("ashSampleRateSelect");
+    if rates.get("options").iter().any(|o| o.str("value").parse() == Ok(rate)) {
+        rates.set("value", num_text(rate));
+    }
+    // Both use the worker pool.
+    surround::grid_built().await;
+    let n = dirs.len();
+    let capture = generate(Request { background: true, capture: Some((dirs, gains)), progress, ..Default::default() }).await?;
+    if capture.get("pairs").len() < n {
+        return Err(error("ASH synthesis produced no speaker capture (check the listener and room)."));
+    }
+    Ok(capture)
+}
+
+// --- Panel ---
+
+const ELEVATIONS: [&[i32]; 3] = [
+    &[-30, -15, 0, 15, 30],
+    &[-45, -30, -15, -10, -5, 0, 5, 10, 15, 30, 45],
+    &[-50, -45, -40, -35, -30, -25, -20, -15, -10, -5, 0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50],
+];
+
+fn fill_elevations() {
+    let list = ELEVATIONS[number("advSpatialRes", 0.0, 2.0, 0.0) as usize];
+    for name in ["ashFlElevSelect", "ashFrElevSelect"] {
+        let select = id(name);
+        let before = select.str("value");
+        select.set("innerHTML", list.iter().map(|v| format!(r#"<option value="{v}">{}{v}°</option>"#, if *v > 0 { "+" } else { "" })).collect::<String>());
+        select.set("value", if before.parse().is_ok_and(|v| list.contains(&v)) { before } else { "0".into() });
+    }
+}
+
+fn sync_angle_preset() {
+    let (left, right) = (number("ashFlAzimSelect", 0.0, 355.0, 30.0) as i32, number("ashFrAzimSelect", 0.0, 355.0, 330.0) as i32);
+    let preset = id("ashSpeakerAngleSelect");
+    let wanted = if (360 - left) % 360 == right { left.to_string() } else { "custom".into() };
+    let known = preset.get("options").iter().any(|o| o.str("value") == wanted);
+    preset.set("value", if known { wanted } else { "custom".into() });
+}
+
+/// A file input of the panel; failures are shown as `what`.
+fn upload<F: std::future::Future<Output = R<String>> + 'static>(input: &str, what: &'static str, use_file: fn(J) -> F) {
+    files::file_input(input, move |files| spawn(async move {
+        match use_file(files.idx(0)).await {
+            Ok(done) => toast(&done, "success"),
+            Err(e) => toast(&format!("{what} error: {}", message(&e)), "error"),
+        }
+    }));
+}
+
+async fn own_listener(file: J) -> R<String> {
+    let name = file.str("name");
+    let sofa = data::parse_sofa(&file, &name).await?;
+    data::use_own_listener(&sofa, &name);
+    persist::keep_upload("userSofa", &file);
+    surround::listener_changed();
+    Ok(format!("Loaded local listener SOFA: {name}"))
+}
+
+async fn own_room(file: J) -> R<String> {
+    let name = file.str("name");
+    data::use_own_room(&file, &name).await?;
+    persist::keep_upload("customRoom", &file);
+    Ok(format!("Loaded custom room IR: {name}"))
+}
+
+async fn own_target(file: J) -> R<String> {
+    let name = file.str("name");
+    let npy = cores::parse_npy(file.ask("arrayBuffer", &[]).await?).await?;
+    persist::use_room_target(&npy, &name);
+    persist::keep_upload("userRoomTarget", &file);
+    id("ashRoomTargetSelect").set("value", "user");
+    Ok(format!("Loaded user room target FIR: {name} ({} taps)", ash().get("userRoomTargetFir").len()))
+}
+
+async fn own_sub(file: J) -> R<String> {
+    let name = file.str("name");
+    let npy = cores::parse_npy(file.ask("arrayBuffer", &[]).await?).await?;
+    persist::use_sub(&npy, &name);
+    persist::keep_upload("userSub", &file);
+    id("ashLfExtSelect").set("value", "user");
+    Ok(format!("Loaded user LF-extension BRIR: {name} ({} smp/ch)", ash().get("userSubChs").idx(0).len()))
+}
+
+async fn export_wav() {
+    if !state().bool("brirLoaded") {
+        generate_shown(Request::default()).await;
+    }
+    let s = state();
+    let float = value_of("ashExportBitDepthSelect") == "32f";
+    let Some(file) = cores::wav_4ch(&s.get("brirRawChannels"), sample_rate() as u32, float, true) else {
+        return toast("No 4-channel BRIR loaded or synthesized to export.", "warn");
+    };
+    let mut name = s.get("brirFileName").or("ASH_True_Stereo_4ch.wav".into()).text();
+    if !name.to_lowercase().ends_with(".wav") {
+        name += ".wav";
+    }
+    export::download(&export::blob(file, "audio/wav"), &name);
+    toast(&format!("Exported 4ch True-Stereo BRIR: {name}"), "success");
+}
+
+pub fn init() {
+    let restoring = || undo::paused() && !wanted();
+    for panel in doc().all("[data-drawer-panel=\"room\"]") {
+        panel.on("change", |e| if !undo::paused() && e.at("target.type").text() != "file" {
+            want();
+        });
+    }
+    // The blind test needs the listener only if it is an uploaded file.
+    for place in doc().all("#uiTabBtn-mushra, #mushraStudioSection") {
+        for kind in ["pointerdown", "focusin"] {
+            place.on_passive(kind, |_| if value_of("ashListenerTypeSelect") == "user_sofa" {
+                spawn(data::load_own_listener());
+            });
+        }
+    }
+    id("ashSyncCatalogBtn").on("click", |_| data::sync());
+    id("ashSpaceCategorySelect").on("change", |_| data::fill_spaces());
+    id("ashSpaceSelect").on("change", move |_| if restoring() { data::sync_crossover() } else {
+        data::forget_own_room();
+        spawn(data::load_room());
+    });
+    id("unloadRoomBtn").on("click", |_| {
+        data::forget_own_room();
+        if wanted() {
+            spawn(data::load_room());
+        }
+        toast("Unloaded the room file. Generate uses the room chosen in the Room panel.", "info");
+    });
+    id("ashListenerTypeSelect").on("change", |_| data::fill_datasets());
+    id("ashDatasetSelect").on("change", |_| data::fill_listeners());
+    id("ashListenerSelect").on("change", move |_| if !restoring() { spawn(data::load_listener()) });
+    for name in ["ashRoomTargetSelect", "ashDriverEarSelect", "ashLoudnessSelect", "ashLfExtSelect", "ashHpRolloffCheck", "ashLfXoverSlider"] {
+        // The session restore sets these too; that alone loads nothing.
+        id(name).on("change", move |_| if !restoring() { prefetch() });
+    }
+    id("ashDirectGainSlider").on("input", |_| {
+        text_of("ashDirectGainVal", &format!("{} dB", signed(number("ashDirectGainSlider", -1e3, 1e3, 0.0), 1)));
+    });
+    id("ashLfXoverSlider").on("input", |_| {
+        id("ashLfAutoCheck").set("checked", false);
+        text_of("ashLfXoverVal", &format!("{} Hz", value_of("ashLfXoverSlider")));
+    });
+    id("ashSpeakerAngleSelect").on("change", |_| {
+        if let Ok(angle) = value_of("ashSpeakerAngleSelect").parse::<i32>() {
+            id("ashFlAzimSelect").set("value", angle.to_string());
+            id("ashFrAzimSelect").set("value", ((360 - angle) % 360).to_string());
+        }
+    });
+    for name in ["ashFlAzimSelect", "ashFrAzimSelect"] {
+        id(name).on("change", |_| sync_angle_preset());
+    }
+    id("advSpatialRes").on("change", |_| fill_elevations());
+    fill_elevations();
+    sync_angle_preset();
+
+    let storage = win().get("localStorage");
+    let relay = id("advCorsProxy");
+    if let Some(saved) = storage.call("getItem", args!["ashCorsProxy"]).0.as_string() {
+        relay.set("value", saved);
+    }
+    relay.on("change", move |_| {
+        let value = value_of("advCorsProxy");
+        if value.trim().is_empty() {
+            storage.call("removeItem", args!["ashCorsProxy"]);
+        } else {
+            storage.call("setItem", args!["ashCorsProxy", value.trim()]);
+        }
+    });
+
+    upload("ashUserSofaInput", "SOFA parse", own_listener);
+    upload("ashCustomRoomInput", "Room IR", own_room);
+    upload("ashUserRoomTargetInput", "User room-target .npy", own_target);
+    upload("ashUserSubInput", "User LF-extension .npy", own_sub);
+
+    let button = id("ashSynthesizeBtn");
+    for kind in ["pointerdown", "focus"] {
+        button.on_passive(kind, |_| prewarm());
+    }
+    button.on("click", |_| {
+        let early = EARLY.with_borrow(Option::is_some);
+        if ASKED.get() || (busy() && !early) {
+            return;
+        }
+        ASKED.set(true);
+        spawn(async {
+            generate_shown(Request::default()).await;
+            ASKED.set(false);
+        });
+    });
+    for kind in ["input", "change"] {
+        doc().on(kind, |e| {
+            let el = e.get("target");
+            let name = el.str("id");
+            if (name.starts_with("ash") || name.starts_with("adv")) && el.str("type") != "file" && name != "advCorsProxy" {
+                schedule_early(80);
+            }
+        });
+    }
+    id("ashExport4chBtn").on("click", |_| spawn(export_wav()));
+
+    expose_async("synthesizeAsh4chBrir", |[opts, ..]| async move {
+        let dirs = opts.get("captureDirs");
+        let request = Request {
+            early: opts.bool("early"),
+            background: opts.bool("background"),
+            capture: (dirs.len() > 0).then(|| (dirs, opts.get("capturePairGainsDb"))),
+            progress: None,
+        };
+        Ok(generate_shown(request).await.into())
+    });
+    expose_async("wantAshDatasets", |_| async {
+        let _ = want().wait().await;
+        DONE
+    });
+    expose_async("captureSpeakerPairs", |[dirs, gains, rate, progress, ..]| async move {
+        let report: Option<Progress> = progress.is_fn().then(|| Rc::new(move |share: f64, label: &str| {
+            progress.invoke(args![share, label]);
+        }) as Progress);
+        Ok(capture_pairs(dirs, gains, rate.num(), report).await?.into())
+    });
+    win().set("ashDatasetsWanted", NULL);
+    win().set("ashEarly", NULL);
+}

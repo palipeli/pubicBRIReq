@@ -8,7 +8,7 @@
 //! `getMainCorrectionsActiveHandles`, `evalSingleBandResponseGrid`),
 //! registered on `window` from Rust. State authority remains the JS
 //! `state` object, reached through `window.__peqBridge` (defined in
-//! js/ash-worker-pool.js); recalculation/visual sync call the existing
+//! app/cores.rs); recalculation/visual sync call the existing
 //! global JS functions. This module is what allows deleting
 //! js/peq-workbench.js once gated (APO island + handlers + oracle).
 
@@ -284,19 +284,18 @@ fn preserve_with(window: &Window, f: impl FnOnce(&Window)) {
     }
 }
 
-fn structural_render_peq(window: &Window) {
-    sync_visuals(window);
-    preserve_with(window, |w| {
-        let _ = call_window(w, "renderUtilityPipelineList", &[]);
-        render_peq(w);
-    });
+/// Run `f` without the page jumping when the workbench changes its height.
+pub fn keep_scroll(f: impl FnOnce()) {
+    if let Some(w) = web_sys::window() {
+        preserve_with(&w, |_| f());
+    }
 }
 
 // ---------------------------------------------------------------------------
 // In-place row sync (syncPeqBandRowDomInPlace).
 // ---------------------------------------------------------------------------
 
-fn sync_row(window: &Window, stage_idx: usize, band_idx: usize) {
+pub fn sync_row(window: &Window, stage_idx: usize, band_idx: usize) {
     let Some(preset) = get_preset(window) else { return };
     let Some(pipe) = get_pipeline(&preset) else { return };
     let Some(stage) = stage_at(&pipe, stage_idx) else { return };
@@ -650,7 +649,7 @@ fn range_obj(range: Option<(usize, usize, usize)>) -> JsValue {
     }
 }
 
-fn allocate_band(window: &Window, initial_freq: f64) -> JsValue {
+pub fn allocate_band(window: &Window, initial_freq: f64) -> JsValue {
     let mut created_preset = false;
     let preset = match get_preset(window) {
         Some(p) => p,
@@ -789,7 +788,7 @@ fn allocate_band(window: &Window, initial_freq: f64) -> JsValue {
     out
 }
 
-fn rollback_allocation(window: &Window, stage_idx: usize, band_idx: usize, snapshot: &JsValue) {
+pub fn rollback_allocation(window: &Window, stage_idx: usize, band_idx: usize, snapshot: &JsValue) {
     if snapshot.is_null() || snapshot.is_undefined() || get_preset(window).is_none() {
         return;
     }
@@ -860,7 +859,7 @@ fn state_num(window: &Window, key: &str) -> f64 {
         .unwrap_or(f64::NAN)
 }
 
-fn active_handles(window: &Window, pad: &JsValue, plot_w: f64, plot_h: f64) -> JsValue {
+pub fn active_handles(window: &Window, pad: &JsValue, plot_w: f64, plot_h: f64) -> JsValue {
     let out = js_sys::Array::new();
     let out_js: JsValue = out.clone().into();
     let Some(preset) = get_preset(window) else { return out_js };
@@ -927,7 +926,6 @@ fn active_handles(window: &Window, pad: &JsValue, plot_w: f64, plot_h: f64) -> J
 }
 
 fn eval_single_band(window: &Window, stage_idx: usize, band_idx: usize) -> Result<JsValue, JsValue> {
-    let err = |msg: &str| -> JsValue { js_sys::Error::new(msg).into() };
     let Some(preset) = get_preset(window) else { return Ok(JsValue::NULL) };
     let Some(pipe) = get_pipeline(&preset) else { return Ok(JsValue::NULL) };
     let Some(stage) = stage_at(&pipe, stage_idx) else { return Ok(JsValue::NULL) };
@@ -944,40 +942,22 @@ fn eval_single_band(window: &Window, stage_idx: usize, band_idx: usize) -> Resul
     } else {
         num_or(&obj_get(&p, &format!("g{band_idx}")), 0.0)
     };
-    let coeffs = call_window(
-        window,
-        "computeBiquadCoeffs",
-        &[
-            JsValue::from_str(&raw_type),
-            JsValue::from_f64(num_or(&obj_get(&p, &format!("f{band_idx}")), 1000.0)),
-            JsValue::from_f64(gain_val),
-            JsValue::from_f64(num_or(&obj_get(&p, &format!("q{band_idx}")), 1.0)),
-            JsValue::from_f64(fs),
-        ],
-    )
-    .ok_or_else(|| err("ash-core unavailable (band response grid)"))?;
-    let freq_grid = call_bridge(window, "getFreqGrid", &[]).ok_or_else(|| err("freq grid unavailable"))?;
-    let grid_len = obj_get(&freq_grid, "length").as_f64().unwrap_or(0.0) as u32;
-    let out = js_sys::Float64Array::new_with_length(grid_len);
-    let out_js: JsValue = out.clone().into();
-    let ok = call_window(
-        window,
-        "evalBiquadGridDbFreqsWasm",
-        &[
-            coeffs,
-            freq_grid,
-            JsValue::from_f64(fs),
-            out_js.clone(),
-            JsValue::from_bool(false),
-        ],
-    )
-    .map(|v| v.as_bool() == Some(true))
-    .unwrap_or(false);
-    if ok {
-        Ok(out_js)
-    } else {
-        Err(err("ash-core unavailable (band response grid)"))
-    }
+    let code = match raw_type.as_str() {
+        "ls" => 1,
+        "hs" => 2,
+        "lp" => 3,
+        "hp" => 4,
+        "bp" => 5,
+        "no" | "notch" => 6,
+        "ap" => 7,
+        _ => 0,
+    };
+    let of = |key: &str, default: f64| num_or(&obj_get(&p, &format!("{key}{band_idx}")), default);
+    let c = ash_core::analyzer::design_biquad_rbj(code, of("f", 1000.0), gain_val, of("q", 1.0), fs);
+    let freqs = crate::app::grid();
+    let mut out = vec![0.0; freqs.len()];
+    ash_core::analyzer::eval_biquad_grid_db_freqs(&c, freqs, fs, &mut out, false);
+    Ok(js_sys::Float64Array::from(out.as_slice()).into())
 }
 
 // ---------------------------------------------------------------------------

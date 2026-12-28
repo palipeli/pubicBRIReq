@@ -1,6 +1,6 @@
 #!/bin/sh
 # Build the Spatial worker into vendor/spatial/ (classic no-modules wasm-bindgen
-# artifact, global `spatial`). Only js/spatial-worker.js loads it, and only while a
+# artifact, global `spatial`). Only js/worker.js loads it, and only while a
 # track plays or files are imported. Requires the wasm-bindgen CLI matching the
 # pinned crate (0.2.131).
 set -eu

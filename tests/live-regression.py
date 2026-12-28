@@ -236,7 +236,7 @@ def main():
               audioEngine.ctx = { state: 'running', sinkId: '', baseLatency: 0.01, get currentTime() { return time; },
                 getOutputTimestamp: () => ({ contextTime: time }) };
               requestAudioRecovery = () => { triggers++; return new Promise(() => {}); };
-              appCoreEx().wedge_reset();
+              wedgeReset();
               run(20, 0.25);
               const healthy = { triggers, signal: signal() };
               run(2, 0);
@@ -244,7 +244,7 @@ def main():
               run(1, 0.25);
               const flowing = signal();
               audioEngine.ctx = real; requestAudioRecovery = recover;
-              appCoreEx().wedge_reset();
+              wedgeReset();
               liveRoutingState.wedgeLastSampleTs = 0;
               return { healthy, frozen, flowing };
             }""")
@@ -314,7 +314,7 @@ def main():
               const suspendedState = ctx.state;
               liveRoutingState.autoSuspended = false;
               liveRoutingState.active = true; liveRoutingState.wantActive = true;
-              appCoreEx().wedge_reset();
+              wedgeReset();
               for (let i = 0; i < 40 && !liveRoutingState.recoveryPromise; i++) await sleep(100);
               const signal = () => document.getElementById('uiTabBtn-live').dataset.signal || '';
               const wedgeSignal = signal();

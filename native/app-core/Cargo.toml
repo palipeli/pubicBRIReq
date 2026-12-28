@@ -8,12 +8,12 @@ description = "MyBRIR app-logic core (WASM): undo hashing, live-routing decision
 crate-type = ["cdylib", "rlib"]
 
 [features]
+default = ["ffi"]
+# The flat extern "C" surface and the allocator of the standalone binary. Off when
+# another crate (ui-core) links this one as a library.
+ffi = []
 # Host-side seed compiler (src/bin/gen_assets.rs): seeds/*.json -> assets/*.rkyv.
 gen-assets = ["dep:serde"]
-# Rexie/getUserMedia-free IDB layer (src/idb.rs) as a SEPARATE wasm-bindgen
-# artifact (vendor/app-core/idb/); never linked into the raw extern "C"
-# artifact below, whose loader instantiates with no imports.
-idb = ["dep:rexie", "dep:wasm-bindgen", "dep:wasm-bindgen-futures"]
 
 [[bin]]
 name = "gen-assets"
@@ -26,9 +26,6 @@ rkyv.workspace = true
 rkyv_derive.workspace = true
 serde = { workspace = true, optional = true }
 serde_json.workspace = true
-rexie = { workspace = true, optional = true }
-wasm-bindgen = { workspace = true, optional = true }
-wasm-bindgen-futures = { workspace = true, optional = true }
 
 # WASM-only: replaces dlmalloc with talc's dynamic allocator (smaller +
 # faster per talc's wasm benchmarks; measured at adoption time).

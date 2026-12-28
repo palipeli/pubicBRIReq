@@ -262,3 +262,16 @@ pub fn stage_sources(room: &JsValue, sofa: &JsValue) -> Result<(), JsValue> {
         Ok(())
     })
 }
+
+/// Let go of the core, and of all that points into its memory. The page makes a
+/// fresh one when it needs it.
+pub fn forget_core() {
+    with(|h| {
+        h.release();
+        h.core = None;
+        h.ctl = 0;
+        h.shared_broken = false;
+        h.own = Buffers::default();
+    });
+    gpu::reset_caches();
+}

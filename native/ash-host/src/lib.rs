@@ -1,7 +1,7 @@
 //! ASH BRIR generation host: the orchestration of the ash-core engine (grid,
 //! room, calibration, EQ design, export), its worker pool and shared-memory
 //! jobs. The page (index.html) loads this as the `ashHost` global; workers load
-//! it from js/ash-worker.js. Dataset loading and UI stay on the page, reached
+//! it from js/worker.js. Dataset loading and UI stay on the page, reached
 //! through the hooks given to `configure`.
 
 mod core;
@@ -54,6 +54,11 @@ pub fn gpu_ready() -> bool {
 #[wasm_bindgen(js_name = setCore)]
 pub fn set_core(exports: JsValue, module: JsValue) -> Result<(), JsValue> {
     state::set_core(exports, module)
+}
+
+/// Let go of the main-thread instance, so that its memory can be collected.
+pub fn forget_core() {
+    state::forget_core();
 }
 
 /// Whether the core should be instantiated with shared memory.
@@ -138,7 +143,7 @@ pub fn terminate_workers() {
     pool::terminate_all();
 }
 
-/// Run the task loop of a worker (called by js/ash-worker.js).
+/// Run the task loop of a worker (called by js/worker.js).
 #[wasm_bindgen(js_name = workerStart)]
 pub fn worker_start(queued: js_sys::Array, core_url: String) {
     worker::start(queued, core_url);

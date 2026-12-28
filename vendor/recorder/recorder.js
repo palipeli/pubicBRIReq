@@ -46,7 +46,8 @@ let recorder = (function(exports) {
                 getDataViewMemory0().setInt32((arg0 >>> 0) + 4 * 0, ptr1, true);
             },
             __wbg___wbindgen_throw_a69a1cfc42edeaa0: function(arg0, arg1) {
-                throw new Error(getStringFromWasm0(arg0, arg1));
+                var v0 = getCachedStringFromWasm0(arg0, arg1);
+                throw new Error(v0);
             },
             __wbg__wbg_cb_unref_9baf4a35d4541521: function(arg0) {
                 arg0._wbg_cb_unref();
@@ -91,7 +92,8 @@ let recorder = (function(exports) {
                 return ret;
             },
             __wbg_getFileHandle_5f9da154b9cf88e9: function(arg0, arg1, arg2, arg3) {
-                const ret = arg0.getFileHandle(getStringFromWasm0(arg1, arg2), arg3);
+                var v0 = getCachedStringFromWasm0(arg1, arg2);
+                const ret = arg0.getFileHandle(v0, arg3);
                 return ret;
             },
             __wbg_getReader_f36d9c3c0e36276d: function(arg0) {
@@ -237,8 +239,9 @@ let recorder = (function(exports) {
                 return ret;
             },
             __wbindgen_generic_0000000000000004: function(arg0, arg1) {
-                // Cast intrinsic for `Ref(String) -> Externref`.
-                const ret = getStringFromWasm0(arg0, arg1);
+                var v0 = getCachedStringFromWasm0(arg0, arg1);
+                // Cast intrinsic for `Ref(CachedString) -> Externref`.
+                const ret = v0;
                 return ret;
             },
             __wbindgen_init_externref_table: function() {
@@ -298,6 +301,14 @@ let recorder = (function(exports) {
         return getUint8ArrayMemory0().subarray(ptr / 1, ptr / 1 + len);
     }
 
+    function getCachedStringFromWasm0(ptr, len) {
+        if (ptr === 0) {
+            return getFromExternrefTable0(len);
+        } else {
+            return getStringFromWasm0(ptr, len);
+        }
+    }
+
     let cachedDataViewMemory0 = null;
     function getDataViewMemory0() {
         if (cachedDataViewMemory0 === null || cachedDataViewMemory0.buffer.detached === true || (cachedDataViewMemory0.buffer.detached === undefined && cachedDataViewMemory0.buffer !== wasm.memory.buffer)) {
@@ -313,6 +324,8 @@ let recorder = (function(exports) {
         }
         return cachedFloat32ArrayMemory0;
     }
+
+    function getFromExternrefTable0(idx) { return wasm.__wbindgen_externrefs.get(idx); }
 
     function getStringFromWasm0(ptr, len) {
         ptr = ptr >>> 0;

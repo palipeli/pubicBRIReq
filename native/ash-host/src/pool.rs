@@ -9,7 +9,7 @@ use std::rc::Rc;
 use js_sys::{Array, Float32Array, Float64Array, Function, Int32Array, Object, Promise};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::{spawn_local, JsFuture};
-use web_sys::{ErrorEvent, Event, MessageEvent, Window, Worker};
+use web_sys::{ErrorEvent, Event, MessageEvent, Window, Worker, WorkerOptions};
 
 use crate::core::Core;
 use crate::js;
@@ -110,7 +110,11 @@ impl Rec {
 }
 
 fn spawn() -> Result<Rc<Rec>, JsValue> {
-    let worker = Worker::new(&state::with(|h| h.worker_url.clone()))?;
+    let worker = {
+        let options = WorkerOptions::new();
+        options.set_name("ash"); // js/worker.js boots by name
+        Worker::new_with_options(&state::with(|h| h.worker_url.clone()), &options)?
+    };
     let rec = Rc::new(Rec {
         worker,
         failed: Cell::new(false),

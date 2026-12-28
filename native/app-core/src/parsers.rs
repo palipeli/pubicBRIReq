@@ -43,10 +43,16 @@ pub fn parse_iem(raw: &str, channel: i32) -> Result<Value, ()> {
         {
             continue;
         }
-        let parts: Vec<f64> = trimmed
-            .split(|c: char| c.is_whitespace() || c == ',' || c == ';' || c == '|')
-            .map(js_number_token)
-            .collect();
+        // A run of separators is one (JS: split(/[\s,;|]+/)).
+        let separator = |c: char| c.is_whitespace() || c == ',' || c == ';' || c == '|';
+        let inner = trimmed.trim_matches(separator);
+        let mut parts: Vec<f64> = inner.split(separator).filter(|t| !t.is_empty()).map(js_number_token).collect();
+        if trimmed.starts_with(separator) {
+            parts.insert(0, 0.0);
+        }
+        if trimmed.ends_with(separator) {
+            parts.push(0.0);
+        }
         if parts.len() >= 2 && parts[0].is_finite() && parts[0] > 0.0 && parts[1].is_finite() {
             let (f, v1) = (parts[0], parts[1]);
             if parts.len() >= 3 && parts[2].is_finite() {
@@ -76,7 +82,7 @@ pub fn parse_iem(raw: &str, channel: i32) -> Result<Value, ()> {
     Ok(out)
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn parse_iem_json(
     text_ptr: usize,
     text_len: i32,
@@ -298,7 +304,7 @@ fn try_q_clause(b: &[u8], i: usize) -> Option<(f64, usize)> {
     Some((v, j))
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn parse_apo_json(
     text_ptr: usize,
     text_len: i32,
@@ -436,7 +442,7 @@ pub fn preset_load_transform(parsed: &Value) -> Result<(Value, bool), ()> {
     Ok((cloned, repaired))
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn normalize_peq_json(
     stage_ptr: usize,
     stage_len: i32,
@@ -452,7 +458,7 @@ pub extern "C" fn normalize_peq_json(
     write_json_text(&stage.to_string(), out_ptr, out_cap)
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn preset_load_json(
     preset_ptr: usize,
     preset_len: i32,
@@ -503,7 +509,7 @@ pub fn auditory_window_into(samples: &[f64], fs: f64, mode: i32, out: &mut [f64]
     }
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn auditory_window(
     in_ptr: usize,
     len: i32,
@@ -521,7 +527,7 @@ pub extern "C" fn auditory_window(
     1
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn next_power_of_2(n: i32) -> i32 {
     let mut p: i64 = 1;
     let target = n as i64;
@@ -533,7 +539,7 @@ pub extern "C" fn next_power_of_2(n: i32) -> i32 {
 
 /// WAV channel-layout decision from parseWavBuffer:
 /// 4 = first four direct, 2 = stereo ipsilateral map, 1 = mono duplicate.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn wav_layout_code(num_channels: i32) -> i32 {
     if num_channels >= 4 {
         4
@@ -555,6 +561,13 @@ mod tests {
         assert_eq!(v["right"].as_array().unwrap().len(), 3);
         let v2 = parse_iem("# c\n20 1.5\n100 -1\n1000 0\n", 1).unwrap();
         assert_eq!(v2["right"], Value::Null);
+    }
+
+    #[test]
+    fn iem_runs_of_separators_are_one() {
+        let v = parse_iem("20,  3\n100 \t 1.5\n1000 , 0\n", 0).unwrap();
+        assert_eq!(v["left"], parse_iem("20 3\n100 1.5\n1000 0\n", 0).unwrap()["left"]);
+        assert_eq!(v["left"].as_array().unwrap().len(), 3);
     }
 
     #[test]

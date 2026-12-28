@@ -62,22 +62,22 @@ pub fn bounds_band(
     }
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn graph_freq_at(i: i32, n: i32) -> f64 {
     freq_at(super::n32(i), super::n32(n))
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn graph_x_of_f(f: f64, f_min: f64, f_max: f64, width: f64) -> f64 {
     x_of_f(f, f_min, f_max, width)
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn graph_y_of_db(db: f64, y_min: f64, y_max: f64, height: f64) -> f64 {
     y_of_db(db, y_min, y_max, height)
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn graph_bounds_band(
     target_ptr: usize,
     n_in: i32,
@@ -186,7 +186,7 @@ pub fn nearest_handle(mx: f64, my: f64, points: &[[f64; 2]]) -> i32 {
     best
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn graph_zoom_y(y_min: f64, y_max: f64, zoom_in: i32, out_ptr: usize) -> i32 {
     if out_ptr == 0 {
         return 0;
@@ -202,7 +202,7 @@ pub extern "C" fn graph_zoom_y(y_min: f64, y_max: f64, zoom_in: i32, out_ptr: us
     1
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub extern "C" fn graph_pan_view(
     f_min: f64,
@@ -227,17 +227,17 @@ pub extern "C" fn graph_pan_view(
     1
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn graph_x_to_freq(x: f64, f_min: f64, f_max: f64, width: f64) -> f64 {
     x_to_freq(x, f_min, f_max, width)
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn graph_y_to_db(y: f64, y_min: f64, y_max: f64, height: f64) -> f64 {
     y_to_db(y, y_min, y_max, height)
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn graph_nearest_handle(mx: f64, my: f64, pts_ptr: usize, n_in: i32) -> i32 {
     let n = super::n32(n_in);
     if pts_ptr == 0 || n == 0 {

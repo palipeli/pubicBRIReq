@@ -4,8 +4,12 @@
 //! library, track list, spatial player, live panel, recorder and graph renderer. Opened standalone it shows a PEQ
 //! panel demo.
 
+#![recursion_limit = "256"]
+
+mod app;
 mod dom;
 mod graph_render;
+mod js;
 mod layout;
 mod live_island;
 mod meters;
@@ -47,6 +51,7 @@ fn main() {
         .unwrap_or(false);
     if served {
         let window = web_sys::window().expect("browser window");
+        app::init();
         theme::init(&window);
         peq_handlers::init(&window);
         peq_island::init(&window);
@@ -61,6 +66,7 @@ fn main() {
         track_list::init(&window);
         spatial::init(&window);
         recorder::init(&window);
+        app::begin();
     } else {
         leptos::mount::mount_to_body(|| view! { <App /> });
     }

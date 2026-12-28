@@ -1,2 +1,2 @@
-a5daf1cad56475911a67b9c64d016e074e6af9ebde7b1e7307b2a28c7d2591cd  briq-surround-128simd.wasm
-0348b651f32a63e86ecc75f56c2d083e8b8ce449e7a1f796cfdfb8802783ec62  briq-surround-512.wasm
+b81bf2c5714c7e3e773a2e8bc3aa21f6c12739b6dd5aae294a23bd5f246ba0bf  briq-surround-128simd.wasm
+06ea3886883d84ddef3691fd4bc5613071c05613b73086bfa8384af38562ea4f  briq-surround-512.wasm

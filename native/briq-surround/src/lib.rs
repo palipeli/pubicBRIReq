@@ -22,11 +22,11 @@
 mod multiply;
 mod convolver;
 pub mod fold;
-mod params;
+pub mod params;
 
 // talc dynamic WASM allocator (replaces dlmalloc in the shipped build;
 // host tests keep the system allocator via the cfg).
-#[cfg(all(not(target_feature = "atomics"), target_family = "wasm"))]
+#[cfg(all(feature = "ffi", not(target_feature = "atomics"), target_family = "wasm"))]
 #[global_allocator]
 static TALC: talc::wasm::WasmDynamicTalc = talc::wasm::new_wasm_dynamic_allocator();
 
@@ -374,42 +374,42 @@ fn ensure_engine() -> &'static mut Engine {
     }
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn abi_version() -> u32 {
     5
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn fft_n() -> i32 {
     convolver::FFTN as i32
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn partition_size() -> i32 {
     convolver::PART as i32
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn latency_samples() -> i32 {
     convolver::LATENCY as i32
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn params_ptr() -> *mut f32 {
     core::ptr::addr_of_mut!(PARAMS) as *mut f32
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn staging_ptr() -> *mut f32 {
     core::ptr::addr_of_mut!(STAGING) as *mut f32
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn max_frames() -> i32 {
     MAXF as i32
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn max_taps() -> i32 {
     MAXTAPS as i32
 }
@@ -418,7 +418,7 @@ pub extern "C" fn max_taps() -> i32 {
 /// [path][taps]) and returns its pointer (null on OOM). The host writes
 /// the IR there, then calls setParams + load_ir. Staging is retained
 /// (exact-size) for load_ir re-runs and replaced on the next reserve.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn ir_reserve(samples: u32) -> *mut f32 {
     let mut v: Vec<f32> = Vec::new();
     if v.try_reserve_exact(samples as usize).is_err() {
@@ -432,7 +432,7 @@ pub extern "C" fn ir_reserve(samples: u32) -> *mut f32 {
     ptr
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn init(sample_rate: f32) {
     let sr = if sample_rate > 0.0 { sample_rate } else { 48000.0 };
     unsafe {
@@ -443,7 +443,7 @@ pub extern "C" fn init(sample_rate: f32) {
     }
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn reset() {
     ensure_engine().reset();
 }
@@ -451,7 +451,7 @@ pub extern "C" fn reset() {
 /// Build convolution spectra from IR_STAGING, size the history ring,
 /// then reset streaming state. Caller uploads staging (ir_reserve),
 /// then PARAMS (taps word must be set), then load_ir.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn load_ir() {
     let taps = (read_params()[PARAM_TAPS] as i32).clamp(1, MAXTAPS as i32) as usize;
     let e = ensure_engine();
@@ -472,7 +472,7 @@ pub extern "C" fn load_ir() {
 /// Process one quantum. in_base points at staging slot 0 (8 input slots of
 /// MAXF words each follow); out_l/out_r point at staging output slots 8/9.
 /// The worklet always calls with frames == 128.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn process(in_base: usize, out_l: usize, out_r: usize, frames: i32) {
     let n = frames.clamp(0, MAXF as i32) as usize;
     if n == 0 {
@@ -580,7 +580,7 @@ fn speaker_active(s: usize, mode_code: i32, enhanced: bool) -> bool {
 
 /// Per-speaker linear gain (JS upmix71SpeakerGainLin for a resolved mode).
 /// chan flags: bit0 = present, bit1 = muted.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn speaker_gain_lin(
     mode_code: i32,
     spk: i32,
@@ -601,7 +601,7 @@ pub extern "C" fn speaker_gain_lin(
 /// Full routing matrix/gains/delays (JS computeUpmix71Routing).
 /// calib/gains_db: f64[8]; chan flags: u8[8] (bit0 present, bit1 muted);
 /// matrix_out f32[64], gains_out f32[8], delays_out f32[8].
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub extern "C" fn routing(
     mode_code: i32,
@@ -730,7 +730,7 @@ pub extern "C" fn routing(
 ///
 /// Separate from `ir_reserve` on purpose: estimating the peak while a BRIR is
 /// loaded must not overwrite the live IR staging area.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn peak_ir_reserve(samples: u32) -> *mut f32 {
     unsafe {
         PEAK_IR = vec![0.0; samples as usize];
@@ -751,7 +751,7 @@ pub extern "C" fn peak_ir_reserve(samples: u32) -> *mut f32 {
 /// ([speaker][ear][tap]) with `ir_reserve`, writes 16 linear channel weights at
 /// the start of the staging block, and passes taps, sample rate and band limits.
 /// Returns -120.0 when the inputs are missing.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn peak_db_from_ir(taps: u32, rate: f32, lo_hz: f32, hi_hz: f32) -> f32 {
     let taps = taps as usize;
     let staged = unsafe { core::ptr::addr_of!(PEAK_IR).as_ref() }.map(Vec::as_slice).unwrap_or(&[]);
@@ -821,7 +821,7 @@ pub extern "C" fn peak_db_from_ir(taps: u32, rate: f32, lo_hz: f32, hi_hz: f32) 
 
 /// Zeroed byte allocation (8-byte aligned), freed with `free_bytes`.
 /// Mirrors ash-core's allocation pair for the prep staging buffers.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn alloc_bytes(n: i32) -> usize {
     let words = (n.max(0) as usize).div_ceil(8);
     let mut v = vec![0u64; words.max(1)];
@@ -830,7 +830,7 @@ pub extern "C" fn alloc_bytes(n: i32) -> usize {
     ptr
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn free_bytes(ptr: usize, n: i32) {
     if ptr == 0 {
         return;
@@ -906,7 +906,7 @@ fn apply_window_gain(seg: &mut [f32], lo: usize, hi: usize, gain_lin: f64) {
 /// `center_only = 0`: FL/FR own windows plus the common center window
 /// (JS `applyFrontDirectAttenuationSegs`); `1`: center only
 /// (JS `applyCenterDirectAttenuationSegs`). `search_n` as JS computes it.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn prep_direct_attenuation(
     floats_ptr: *mut f32,
     taps: i32,
@@ -945,7 +945,7 @@ pub extern "C" fn prep_direct_attenuation(
 
 /// Center-pair symmetrization in place: both center ears take the mean
 /// (JS `symmetrizeCenterPairInFloats`).
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn prep_symmetrize(floats_ptr: *mut f32, taps: i32) {
     if floats_ptr.is_null() || taps <= 0 {
         return;
@@ -1055,7 +1055,7 @@ fn tail_decorrelate_seg(seg: &mut [f32], fs: f64, p: usize) {
 }
 
 /// Tail decorrelation over all 16 staged segments, in place.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn prep_tail_decorrelate(floats_ptr: *mut f32, taps: i32, fs: f64) {
     if floats_ptr.is_null() || taps <= 0 || !(fs > 0.0) {
         return;
@@ -1075,7 +1075,7 @@ pub extern "C" fn prep_tail_decorrelate(floats_ptr: *mut f32, taps: i32, fs: f64
 /// `lp` is [b0, b1, b2, a1, a2] f64. `out` holds `4 * out_taps` f32 and is
 /// zero-filled by the caller (routing sums accumulate into it).
 /// Returns `out_taps` on success, 0 on invalid arguments.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn collapsed_render(
     in_ptr: *const f32,
     taps: i32,
@@ -1170,7 +1170,7 @@ pub extern "C" fn collapsed_render(
 
 /// Neighbor-direction blend for one ear (mirrors JS `blendNeighborPair`):
 /// peak-aligns by integer shift, blends, restores the main segment's energy.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn blend_neighbor_pair(
     main_ptr: *const f32,
     neigh_ptr: *const f32,
@@ -1211,7 +1211,7 @@ pub extern "C" fn blend_neighbor_pair(
 
 /// Onset auto-calibration trims (mirrors JS `computeUpmix71CalibTrims`).
 /// Writes 8 fractional peaks and 8 trims as f64; returns the median peak.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn calib_trims(
     floats_ptr: *const f32,
     taps: i32,

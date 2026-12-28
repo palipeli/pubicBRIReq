@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Output worklet of the spatial player (js/spatial-worklet.js): every sample
+// Output worklet of the spatial player (js/worklet.js): every sample
 // once and in order, 12 ms fades on pause and seek, all blocks handed back.
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -7,9 +7,9 @@ import { fileURLToPath } from "node:url";
 
 const RATE = 48000, BLOCK = 2048, Q = 128;
 let Processor;
-const code = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../js/spatial-worklet.js"), "utf8");
+const code = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../js/worklet.js"), "utf8");
 new Function("registerProcessor", "AudioWorkletProcessor", "sampleRate", code)(
-  (_, c) => { Processor = c; }, class { constructor() { this.port = { postMessage: (m) => messages.push(m) }; } }, RATE);
+  (name, c) => { if (name === "spatial-out") Processor = c; }, class { constructor() { this.port = { postMessage: (m) => messages.push(m) }; } }, RATE);
 
 const messages = [];
 let failed = 0;

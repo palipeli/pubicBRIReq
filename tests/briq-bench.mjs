@@ -5,20 +5,12 @@
 // Usage: node tests/briq-bench.mjs [--root DIR] [--ops]
 import fs from "node:fs";
 import path from "node:path";
-import vm from "node:vm";
 const here = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
 const arg = (n) => { const i = process.argv.indexOf(n); return i > 0 ? process.argv[i + 1] : null; };
 const root = arg("--root") || here;
-const src = fs.readFileSync(path.join(root, "js/briq-worklet.js"), "utf8");
 const wasm = fs.readFileSync(path.join(root, "vendor/briq/briq-simd.wasm"));
-const preset = JSON.parse(fs.readFileSync(path.join(here, "test_suite/Michelle's RED tuning.effetune_preset"), "utf8"));
-const sandbox = { console, WeakMap, Map, Set, WebAssembly, Uint8Array, state: {}, window: {}, loadLivePrefs: () => ({}),
-  getEffeTuneIrStageParams: (p) => p?.pipeline?.find((s) => s.name === "IR Reverb")?.parameters || null };
-vm.createContext(sandbox);
-vm.runInContext(src + "\nthis.convert = pipelineToBriqChain;", sandbox);
-const pipeline = (preset.pipeline || preset.pluginStates || preset).map((s) => ({
-  ...s, name: s.name ?? s.nm, enabled: s.enabled ?? s.en, channel: s.channel ?? s.ch, parameters: s.parameters ?? s }));
-const { doc } = sandbox.convert({ pipeline }, true);
+// The reference preset as the page compiles it.
+const all = JSON.parse(fs.readFileSync(path.join(here, "tests/reference/briq-chain.json"), "utf8"));
 const wavName = fs.readdirSync(path.join(here, "test_suite")).find((f) => f.startsWith("BRIR"));
 const wav = fs.readFileSync(path.join(here, "test_suite", wavName));
 let o = 12, fmt, data;
@@ -58,7 +50,6 @@ function nsPerFrame(ex, q) {
   for (let r = 0; r < 7; r++) { const t = process.cpuUsage(); go(48000 * 2); const u = process.cpuUsage(t); runs.push((u.user + u.system) / 96); }
   return runs.sort((a, b) => a - b)[3];
 }
-const all = doc.chain;
 const full = await engine(all);
 console.log("chain:", all.map((s) => s.type).join(", "), "| ir", frames, "| memory", full.memory.buffer.byteLength / 1048576, "MB");
 for (const q of [128, 256, 512, 1024]) { const ns = nsPerFrame(full, q); console.log(`quantum ${q}: ${ns.toFixed(1)} ns/frame = ${(ns * 48000 / 1e7).toFixed(2)}% of a core`); }

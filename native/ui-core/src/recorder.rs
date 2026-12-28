@@ -218,7 +218,7 @@ impl Recorder {
         let options = if rate.is_undefined() { object(&[]) } else { object(&[("sampleRate", rate)]) };
         let ctx = construct(&self.window, "AudioContext", &[options])?;
         let node = async {
-            let module = format!("js/recorder-worklet.js?v={version}");
+            let module = format!("js/worklet.js?v={version}");
             wait(&reflect_get(&ctx, "audioWorklet"), "addModule", &[module.into()]).await?;
             let options = object(&[("numberOfOutputs", 0.into())]);
             let node = construct(&self.window, "AudioWorkletNode", &[ctx.clone(), "recorder-capture".into(), options])?;
@@ -253,7 +253,7 @@ impl Recorder {
         let stop_track = || {
             let _ = call_method(&track, "stop", &[]);
         };
-        let worker = construct(&self.window, "Worker", &[format!("js/recorder-worker.js?v={version}").into()])
+        let worker = construct(&self.window, "Worker", &[format!("js/worker.js?v={version}").into(), object(&[("name", "recorder".into())])])
             .inspect_err(|_| stop_track())?;
         let r = self.clone();
         let on_message = Closure::<dyn FnMut(JsValue)>::new(move |event: JsValue| {

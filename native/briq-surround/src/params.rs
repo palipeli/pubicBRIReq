@@ -317,7 +317,7 @@ fn write_text(text: &str, out_ptr: usize, out_cap: i32) -> i32 {
     bytes.len() as i32
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn upmix71_migrate_json(cfg_ptr: usize, cfg_len: i32, out_ptr: usize, out_cap: i32) -> i32 {
     let Some(mut cfg) = json_from(cfg_ptr, cfg_len) else {
         return -1;
@@ -326,7 +326,7 @@ pub extern "C" fn upmix71_migrate_json(cfg_ptr: usize, cfg_len: i32, out_ptr: us
     write_text(&cfg.to_string(), out_ptr, out_cap)
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub extern "C" fn upmix71_params_block(
     cfg_ptr: usize,
@@ -348,7 +348,7 @@ pub extern "C" fn upmix71_params_block(
     1
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn upmix71_auto_preamp_db(cfg_ptr: usize, cfg_len: i32, peak_db: f64) -> f64 {
     match json_from(cfg_ptr, cfg_len) {
         Some(cfg) => auto_preamp_db(&cfg, peak_db),
@@ -356,7 +356,7 @@ pub extern "C" fn upmix71_auto_preamp_db(cfg_ptr: usize, cfg_len: i32, peak_db: 
     }
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn upmix71_worst_case_db(matrix_ptr: usize, gains_ptr: usize) -> f64 {
     if matrix_ptr == 0 || gains_ptr == 0 {
         return 0.0;
@@ -370,7 +370,7 @@ pub extern "C" fn upmix71_worst_case_db(matrix_ptr: usize, gains_ptr: usize) -> 
     worst_case_db(&m, &g)
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn upmix71_round1_db(v: f64) -> f64 {
     round1_db(v)
 }

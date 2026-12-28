@@ -1,7 +1,7 @@
 #!/bin/sh
 # Build the ASH generation host into vendor/ash-host/. It is a classic
 # (no-modules) wasm-bindgen artifact exposing the global `ashHost`, loaded by
-# index.html and by the workers (js/ash-worker.js).
+# index.html and by the workers (js/worker.js).
 # Requires the wasm-bindgen CLI matching the pinned crate (0.2.131).
 set -eu
 cd "$(dirname "$0")"

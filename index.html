@@ -21,7 +21,9 @@
   <meta name="twitter:image:alt" content="MyBRIR logo and name above the left and right speaker responses drawn over their target. High-performance Rust DSP engine." />
   <link rel="icon" type="image/png" sizes="512x512" href="media/favicon.png" />
   <link rel="apple-touch-icon" href="media/favicon.png" />
-  <link rel="stylesheet" href="css/tailwind.css?v=20261227-10" />
+  <link rel="modulepreload" data-app href="vendor/ui-core/ui-core.js?v=20261228-3" />
+  <link rel="preload" as="fetch" crossorigin href="vendor/ui-core/ui-core_bg.wasm?v=20261228-3" />
+  <link rel="stylesheet" href="css/tailwind.css?v=20261228-3" />
   
   
   <style>
@@ -1452,6 +1454,7 @@
                     <p id="roomSlotLabel" class="text-[11px] font-mono text-slate-300/75 truncate mt-1">None loaded</p>
                   </div>
                   <div class="flex items-center gap-1.5 shrink-0">
+                    <button id="unloadRoomBtn" class="hidden lg-btn slot-btn slot-btn-icon" title="Unload the room file"><svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12" /></svg></button>
                     <label class="lg-btn slot-btn" title="Load a custom room (.sofa or .wav)"><input id="ashCustomRoomInput" type="file" accept=".sofa,.wav" class="hidden" />Upload</label>
                   </div>
                 </div>
@@ -2318,7 +2321,7 @@
                   <span id="brirAutoMapHint" class="text-[10px] font-mono text-sky-300"></span>
                 </div>
               
-                <!-- Virtual Surround info (updated by js/briq-surround.js) -->
+                <!-- Virtual Surround info (updated by app/surround.rs) -->
                 <div id="sumSurroundInfo" class="lg-subcard p-3 space-y-1.5 text-[11px] font-mono tabular-nums">
                   <div class="flex items-center justify-between border-b border-white/10 pb-1.5">
                     <span class="font-semibold text-amber-200">Virtual Surround</span>
@@ -2369,12 +2372,12 @@
                 <div id="utilityPipelineList" class="space-y-1.5 max-h-[340px] overflow-y-auto pr-1"></div>
                 <div class="flex flex-wrap items-center gap-1.5 mt-2.5">
                   <span class="text-[10px] font-mono text-slate-400">+ stage:</span>
-                  <button type="button" onclick="window.addPipelineStage('Volume')" class="lg-pill px-2 py-0.5 text-[10px] font-mono text-slate-200 hover:bg-white/10">Volume</button>
-                  <button type="button" onclick="window.addPipelineStage('IR Reverb')" class="lg-pill px-2 py-0.5 text-[10px] font-mono text-slate-200 hover:bg-white/10">IR Reverb</button>
-                  <button type="button" onclick="window.addPipelineStage('Tilt EQ')" class="lg-pill px-2 py-0.5 text-[10px] font-mono text-slate-200 hover:bg-white/10">Tilt EQ</button>
-                  <button type="button" onclick="window.addPipelineStage('Stereo Blend')" class="lg-pill px-2 py-0.5 text-[10px] font-mono text-slate-200 hover:bg-white/10">Blend</button>
-                  <button type="button" onclick="window.addPipelineStage('Stereo Balance')" class="lg-pill px-2 py-0.5 text-[10px] font-mono text-slate-200 hover:bg-white/10">Balance</button>
-                  <button type="button" onclick="window.addPipelineStage('Crossfeed Filter')" class="lg-pill px-2 py-0.5 text-[10px] font-mono text-slate-200 hover:bg-white/10">Crossfeed</button>
+                  <button type="button" data-add-stage="Volume" class="lg-pill px-2 py-0.5 text-[10px] font-mono text-slate-200 hover:bg-white/10">Volume</button>
+                  <button type="button" data-add-stage="IR Reverb" class="lg-pill px-2 py-0.5 text-[10px] font-mono text-slate-200 hover:bg-white/10">IR Reverb</button>
+                  <button type="button" data-add-stage="Tilt EQ" class="lg-pill px-2 py-0.5 text-[10px] font-mono text-slate-200 hover:bg-white/10">Tilt EQ</button>
+                  <button type="button" data-add-stage="Stereo Blend" class="lg-pill px-2 py-0.5 text-[10px] font-mono text-slate-200 hover:bg-white/10">Blend</button>
+                  <button type="button" data-add-stage="Stereo Balance" class="lg-pill px-2 py-0.5 text-[10px] font-mono text-slate-200 hover:bg-white/10">Balance</button>
+                  <button type="button" data-add-stage="Crossfeed Filter" class="lg-pill px-2 py-0.5 text-[10px] font-mono text-slate-200 hover:bg-white/10">Crossfeed</button>
                 </div>
               </div>
               </div>
@@ -3279,51 +3282,17 @@
     </div>
   </div>
 
-  <!--
-    Application JavaScript split from the former inline <script> block into js/.
-    Load order below is significant: these are classic (non-module) scripts sharing
-    one global scope/state, executed sequentially in this order, exactly as the
-    single inline script executed top-to-bottom. Do not add defer/async/type=module
-    and do not reorder without also refactoring the shared globals.
-      targets/state, dsp-utilities, brir-fft-and-parsers, calculation-engine,
-      pipeline-rendering, ui-wiring,
-      main-corrections, graph-interaction, export-handlers, audio engine/controls,
-      live-routing, briq, MUSHRA studio, ASH toolset/synthesis/worker-pool,
-      theme, layout, undo-redo, preset-library, briq-surround
-  -->
-  <script src="js/targets-and-state.js?v=20261227-10"></script>
-  <script src="js/brir-fft-and-parsers.js?v=20261227-10"></script>
-  <script src="js/calculation-engine.js?v=20261227-10"></script>
-  <script src="js/pipeline-rendering.js?v=20261227-10"></script>
-  <script src="js/ui-wiring.js?v=20261227-10"></script>
-  <script src="js/main-corrections.js?v=20261227-10"></script>
-  <script src="js/graph-interaction.js?v=20261227-10"></script>
-  <script src="js/export-handlers.js?v=20261227-10"></script>
-  <script src="js/audio-engine.js?v=20261227-10"></script>
-  <script src="js/audio-controls.js?v=20261227-10"></script>
-  <script src="js/live-routing.js?v=20261227-10"></script>
-  <script src="js/briq-worklet.js?v=20261227-10"></script>
-  <script src="js/mushra-loudness-and-generation.js?v=20261227-10"></script>
-  <script src="js/mushra-audition.js?v=20261227-10"></script>
-  <script src="js/ash-toolset.js?v=20261227-10"></script>
-  <script src="js/ash-synthesis.js?v=20261227-10"></script>
-  <script src="vendor/ash-host/ash_host.js?v=20261227-10"></script>
-  <script src="js/ash-worker-pool.js?v=20261227-10"></script>
-  <script src="js/undo-redo.js?v=20261227-10"></script>
-  <script src="js/briq-surround.js?v=20261227-10"></script>
-  <script src="js/briq-surround-synth.js?v=20261227-10"></script>
   <script type="module">
-    // Boot shim (ui-core: layout, islands, graph). The trunk glue only
-    // exports init; served pages must call it. The WASM URL is versioned
-    // too, so the service worker never pairs new glue with old WASM.
-    import init from "./vendor/ui-core/ui-core.js?v=20261227-10";
-    init({ module_or_path: "vendor/ui-core/ui-core_bg.wasm?v=20261227-10" });
+    // The whole application is native/ui-core. The WASM's address has the version too,
+    // so the service worker never pairs new glue with old WASM.
+    import init from "./vendor/ui-core/ui-core.js?v=20261228-3";
+    init({ module_or_path: "vendor/ui-core/ui-core_bg.wasm?v=20261228-3" });
   </script>
   <script>
     // Disk app-shell cache (sw.js): repeat loads serve versioned scripts /
     // WASM from Cache Storage instead of revalidating against the CDN on
     // every load. Registration failure (e.g. file://) is harmless — the
-    // fetch-controlled caches in js/ash-toolset.js/js/ash-worker-pool.js still apply.
+    // caches of the ASH datasets still apply.
     if ("serviceWorker" in navigator && /^https?:$/.test(location.protocol)) {
       navigator.serviceWorker.register("sw.js").catch(() => {});
       try { if (navigator.storage?.persist) navigator.storage.persist().catch(() => {}); } catch (_) {}

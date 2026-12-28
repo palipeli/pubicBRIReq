@@ -100,7 +100,7 @@ pub fn find_main_corrections_range(pipeline: &[Value]) -> Value {
     })
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn corrections_range_json(
     pipe_ptr: usize,
     pipe_len: i32,
@@ -174,7 +174,7 @@ pub fn partition_slots(pipeline: &[Value], indices: &[usize]) -> Value {
     })
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn corrections_partition_json(
     pipe_ptr: usize,
     pipe_len: i32,
@@ -240,7 +240,7 @@ pub fn collect_consolidation_bands(pipeline: &[Value], indices: &[usize]) -> Val
     json!({ "gainBands": gain_bands, "nonGainBands": non_gain_bands })
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn corrections_collect_json(
     pipe_ptr: usize,
     pipe_len: i32,
@@ -309,7 +309,7 @@ pub fn consolidated_write_plan(sorted_bands: &[Value]) -> Value {
     json!({ "neededBlocks": needed_blocks, "blocks": blocks })
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn corrections_write_plan_json(
     bands_ptr: usize,
     bands_len: i32,

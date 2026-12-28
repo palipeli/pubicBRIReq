@@ -41,7 +41,7 @@ Non-negotiable while migrating:
 |---|---|
 | Live idle CPU ≤ 5% of one core | Browser Task Manager, 3×60 s median, live input running, conditions card recorded. Headless numbers are relative A/B only. |
 | Analyzer idle heap ≤ 80 MB | `usedJSHeapSize` idle-visible via `tests/perf-idle.py` (cross-check `performance.memory` in Live details). |
-| Total WASM ≤ 2.5 MB | Sum of shipped `.wasm` bytes under `vendor/` (raw, on disk). Now 10,205,375 B, of which 1,821,393 B is the recorder and 1.83 MB the spatial player, loaded only while used — over budget (ash-core 1.91 MB dominates; briq-surround 774 KB, ui-core 1.25 MB, app-core 559 KB); size reduction (serde_json footprint, ash-core hdf5) is the main remaining budget work. Report per-binary sizes every phase. Audit script: `tests/r7-budget.py`. |
+| Total WASM ≤ 2.5 MB | Sum of shipped `.wasm` bytes under `vendor/` (raw, on disk). Now 11,457,456 B, **over budget**. At start the page loads only ui-core (2.63 MB, of which about 1.4 MB is what the JS used to be plus the linked cores); app-core (0.57 MB) is for tests; the recorder (1.82 MB) and the spatial player (1.83 MB) load only while used. `tests/r7-budget.py` lists all. |
 | Boot ≤ 1.5 s warm | Warm-cache load → interactive per `tests/perf-idle.py` load scenario (navigation timing). |
 | Zero allocations / zero `postMessage` in steady-state live processing (isolated origin) | briq alloc-counter test (`native/briq` `alloc_guard_tests`) + processor code path audit; SAB/rayon paths only when `crossOriginIsolated` (R5). |
 
@@ -92,29 +92,35 @@ transparencies and fonts; no card boxes. Stages, all done:
 
 Kept from this project although tempora removed them (not menu layout):
 watermark, graph zone strip, help pill, Live detail
-rows. Graph interaction (`js/graph-interaction.js`) is still JS.
+rows. 
 
-## Current state (pre-R1 snapshot — true until each port deletes it)
+## Current state (JS port finished 2026-12-28)
 
-- **Classic scripts, one global scope (legacy, being replaced).**
-  `index.html` loads classic `<script src="js/*.js">` tags in a fixed order
-  (targets-and-state first) —
-  all files share one global lexical scope until their port lands.
-  Renaming a global or reordering scripts can break everything silently —
-  check the load-order comment at the bottom of `index.html`. JS lines
-  remaining is reported every phase (baseline 2026-12-25: 20,575 lines in
-  `js/*.js` + 104 in `sw.js`).
-- **Preserve every element ID and handler binding** when restructuring HTML
-  until the owning panel is ported to Leptos. JS reads controls almost
-  exclusively by `getElementById`. The layout is static markup in
-  `index.html`; don't recreate duplicates of existing controls.
-- **Cache-busting:** script tags carry `?v=YYYYMMDD-N` (kept in sync with
-  `APP_ASSET_V` in `sw.js`, and with hard-coded `?v=` URLs in JS such as the
-  briq processor URL, and the ui-core WASM URL in its boot shim). Bump all of them together whenever remaining JS
-  behaviour changes, otherwise browsers may run a stale mix.
+- **All page code is Rust** in `native/ui-core` (panels in `src/`, everything else
+  in `src/app/`), one WASM module that links `app-core`, `ash-core` (analyzer
+  kernels), `briq` (compiler), `briq-surround` (params, routing) and `ash-host`
+  as libraries (`default-features = false`: their `ffi` feature holds the flat
+  exports and the allocator of the standalone binaries). Hand-written JS:
+  `js/worker.js` (boots every worker by its name) and `js/worklet.js` (all
+  `registerProcessor` classes). Generated: `sw.js` and the wasm-bindgen glue in
+  `vendor/`. Do not add JS files.
+- **Names on `window`** (`state`, `audioEngine`, `recalculateAll`, …) are set by
+  `expose`/`expose_async` (`src/js.rs`) for the tests, the console and
+  `__peqBridge`. App code calls the Rust functions.
+- **No ash-core instance at start.** Large jobs (SOFA, long BRIRs, generation)
+  run in a separate instance (`app/cores.rs`) that is dropped afterwards, because
+  WASM memory never shrinks. `ashMainCoreState.ex` is null while there is none.
+- **Reference JS:** `tests/reference/` holds unchanged copies of former app
+  scripts. The oracles compare Rust with them. They are not shipped: never edit
+  them, never load them in the page.
+- **Preserve every element ID**: the Rust code, the tests and saved settings use
+  them. The layout is static markup in `index.html`; don't recreate duplicates.
+- **Cache-busting:** `?v=YYYYMMDD-N` in `index.html` (ui-core reads the version of
+  everything else from `link[data-app]`) and `APP_ASSET_V` in
+  `native/sw-core/src/lib.rs` (then its `build.sh`). Bump both together.
 - Tailwind is a **static build** (`css/tailwind.css`, built by
   `css/build.sh` from `css/input.css` + `tailwind.config.js`, which scans
-  `index.html`, `js/*.js` and `native/ui-core/src/*.rs` text) until R4. There is no runtime
+  `index.html`, `js/*.js` and `native/ui-core/src/**/*.rs` text). There is no runtime
   generation: a class constructed at runtime that never appears literally
   in a scanned file gets no CSS. Re-run `css/build.sh` after changing class
   strings, and run `tests/tailwind-coverage.py`. The WASM cores ship
@@ -122,7 +128,7 @@ rows. Graph interaction (`js/graph-interaction.js`) is still JS.
   hard-require the simd128 probe.
 - **Rust workspace** (`native/Cargo.toml`): shared dep pins + common
   release profile. Members: `app-core`, `ash-core`, `ash-host`, `briq`,
-  `mybrir`, `briq-surround`, `spatial`, `sw-core`, `recorder`, and (R0) `ui-core` — `ui-core` is built by trunk as a bin
+  `mybrir`, `briq-surround`, `spatial`, `sw-core`, `recorder`, and `ui-core` — `ui-core` is built by trunk as a bin
   crate and is **not** in `default-members`, so per-crate and umbrella
   builds are unaffected. `mybrir` is the umbrella shim (one core per role
   binary, flat exports preserved because cores collide on
@@ -136,46 +142,46 @@ rows. Graph interaction (`js/graph-interaction.js`) is still JS.
 
 | Task | File(s) |
 |---|---|
-| Speaker targets, `TARGET_BOUNDS_DB`, default target (`olive_all`), `state` | `js/targets-and-state.js` (+ option list in `index.html`) — rkyv port in R1 |
-| Analyzer chain math, target RMSE/adherence | Rust only: ash-core `analyze_chain` (`native/ash-core/src/analyze_chain.rs`, incl. surround aggregate + post-stage relocation) via `analyzeChainWasm` in `js/ash-worker-pool.js`, golden-gated by `tests/analyze-chain-golden.json` in `tests/r2-oracle.mjs`. `js/calculation-engine.js` (139 lines) retains only the DOM finish, `isPipelineStageEffectivelyEnabled`, and `accumulateBiquadDbGridFreqs`; pre-boot recalcs no-op until the load-gated recalc |
-| Graph drawing incl. ±2.5 dB bounds band (gated on `speakerTarget && targetBounds !== false`) | Rust only: ui-core `src/graph_render.rs` (registered as `window.renderCanvas`; ResizeObserver; boot stub in `js/calculation-engine.js`) |
+| Speaker targets, bounds | `native/app-core/seeds/targets.json`, then the `gen-assets` bin (+ option list in `index.html`); default target and `state`: ui-core `src/app/state.rs` |
+| Analyzer chain math, target RMSE/adherence | ash-core `src/analyze_chain.rs`, called in process by ui-core `src/app/calc.rs` (also the DOM finish); golden: `tests/analyze-chain-golden.json` in `tests/r2-oracle.mjs` |
+| Graph drawing incl. ±2.5 dB bounds band | ui-core `src/graph_render.rs` |
 | Playback spectrum, its detail (bands per octave) and the player-bar meters | ui-core `src/spectrum.rs` (own canvas `#spectrumCanvas` at 1 px per CSS px, so a frame never redraws the graph) and `src/meters.rs` (`#playerMeters`, `analyserPeak`; also turns the Spatial menu icon, which as a CSS animation cost about 100 Mcycles/s in the GPU process), both drawn by the meter tick in `js/audio-engine.js` at the display rate (`meterFps`, default 10). Keep per-sample loops out of that tick: they made V8 optimize and discard it several times a second |
-| Legend toggles, zoom/pan/hover, EQ node editing (drag, Shift shelf, delete, filter menu) | `js/graph-interaction.js`; node badges and shapes in ui-core `graph_render.rs` + `peq.rs` `NODE_SHAPES`; curves without data are hidden by `isCurveAvailable` in `js/calculation-engine.js` |
-| Bounds button handler (dedicated, `aria-pressed`) + speaker-target select handler | `js/mushra-audition.js` |
-| Playback DSP (EffeTune chain application, BRIR convolver) | `js/audio-engine.js`, IR prep in `js/brir-fft-and-parsers.js` |
-| Realtime WASM engine (briq program compiler + worklet bridge) | `js/briq-worklet.js`, processor `js/briq-processor.js`; Rust core `native/briq/` (compiler in `src/compiler.rs`), built to `vendor/briq/` by `native/mybrir/build.sh` (role-briq; `native/briq/build.sh` fallback) |
-| ASH catalog/SOFA/EQ-FIR fetching, sinc resampling | `js/ash-toolset.js` |
+| Legend toggles, zoom/pan/hover, EQ node editing (drag, Shift shelf, delete, filter menu), bounds button, target select | ui-core `src/app/graph.rs`; node badges and shapes in `graph_render.rs` + `peq.rs` `NODE_SHAPES` |
+| Auto EQ, Simplify | ui-core `src/app/corrections.rs` |
+| Playback graph, meter tick, BRIR convolver | ui-core `src/app/engine.rs`; IR prep in ash-core, called by `app/brir.rs` |
+| Realtime WASM engine | ui-core `src/app/briq.rs` (program, nodes, offline render), processor in `js/worklet.js`; core `native/briq/` → `vendor/briq/` |
+| ASH catalog/SOFA/EQ-FIR fetching, resampling | ui-core `src/app/ash_data.rs` |
+| Uploaded room file | `own_room` in ui-core `src/app/ash_data.rs`: a room without a catalog id. Every generation uses it, across reloads, until it is unloaded or a catalog room is chosen; MUSHRA rooms come from the catalog. Gate: `tests/own-room.py` (network) |
 | ASH catalog | built in (app-core), identical to the pinned upstream commit's files; only the Sync button downloads and parses them (app-core `src/csv.rs`) |
-| When room/listener datasets load (first setting changed in the Room panel, Generate, surround on; never at boot, nor when a panel is only opened or clicked) | `wantAshDatasets` in `js/ash-synthesis.js`; an uploaded SOFA by `loadPersistedUserSofa` in `js/ash-toolset.js`. WASM memory never shrinks: decode large files through `ashDecodeCore` (`js/ash-worker-pool.js`), not the main core |
-| ASH synthesis pipeline (must follow upstream order) | Rust: `native/ash-host/src/synth.rs` (job, grid, room, EQ, render) + `grid.rs`/`room.rs`; `js/ash-synthesis.js` keeps inputs, progress, state and export |
-| Worker pool, job sharing, shared memory | `native/ash-host/src/{pool,shared,worker,state}.rs` → `vendor/ash-host/` via `native/ash-host/build.sh` (wasm-bindgen no-modules, global `ashHost`); set up in `js/ash-worker-pool.js` |
+| When room/listener datasets load (first setting changed in the Room panel, Generate, surround on; never at boot, nor when a panel is only opened or clicked) | `want_loaded` in ui-core `src/app/ash_synth.rs`; an uploaded SOFA in `ash_data.rs`. WASM memory never shrinks: decode large files in an instance of their own (`app/cores.rs`) |
+| ASH synthesis pipeline (must follow upstream order) | Rust: `native/ash-host/src/synth.rs` (job, grid, room, EQ, render) + `grid.rs`/`room.rs`; inputs, progress, state and export in ui-core `src/app/ash_synth.rs` |
+| Worker pool, job sharing, shared memory | `native/ash-host/src/{pool,shared,worker,state}.rs` → `vendor/ash-host/` via `native/ash-host/build.sh` (wasm-bindgen no-modules, global `ashHost`, for the workers; the page links the crate); set up in ui-core `src/app/cores.rs` |
 | App-shell disk cache (service worker: cache-first for `?v=`-versioned scripts/WASM, SWR for unversioned vendor assets; `APP_ASSET_V` must stay in sync with the `index.html` cache-buster, bump both together) | `sw.js` (repo root) is **generated** by `native/sw-core/build.sh` from `native/sw-core/src/lib.rs` (embedded-wasm `initSync` glue — do not hand-edit; registration inline in `index.html` unchanged) |
-| ASH worker script (not a page `<script>`) | `js/ash-worker.js` (boot shim: loads ash-host, `workerStart`) |
-| ASH WASM core (Rust, ABI 2: tempora's engine plus `analyze_chain` and SOFA parsing; rebuild via `native/mybrir/build.sh` role-ash → `vendor/ash-core/`, `native/ash-core/build.sh` fallback) | `native/ash-core/src/`; main-thread instance in `js/ash-worker-pool.js` |
+| Worker script | `js/worker.js` (workers named `ash`, `recorder`, `spatial`) |
+| ASH WASM core (Rust, ABI 2: tempora's engine plus `analyze_chain` and SOFA parsing; rebuild via `native/mybrir/build.sh` role-ash → `vendor/ash-core/`, `native/ash-core/build.sh` fallback) | `native/ash-core/src/`; the page's temporary instances in ui-core `src/app/cores.rs` |
 | ASH WebGPU (spectrum averaging, DF calibration, uploads; started by `wantAshDatasets` or a generation, given back by `releaseCaches`, never at boot) | `native/ash-host/src/gpu.rs`; CPU fallback logs a warning |
-| App-logic WASM core (undo hash, live-routing decisions, MUSHRA bias math, share-link codec, rkyv data assets) | `native/app-core/src/lib.rs` + `src/assets.rs` → `vendor/app-core/` (seeds in `native/app-core/seeds/`, archives in `native/app-core/assets/`, regenerated by `tests/r1-export-seeds.mjs` + the `gen-assets` bin) |
-| Rexie IDB layer (same DB/stores as the JS persist layer; primary path for `persistIdb*` in `js/undo-redo.js` since R7 finale, raw-IDB fallback retained) | `native/app-core/src/idb.rs` (feature `idb`) → `vendor/app-core/idb/` via `native/app-core/build.sh` |
-| R2 pure ports (parsers, main-corrections helpers, MUSHRA helpers, exporters, undo decisions) | `native/app-core/src/{parsers,corrections,mushra,exporters,undo}.rs` → `vendor/app-core/app-core.wasm`; all behind `tests/r2-oracle.mjs` (JS originals still serve) |
-| Live routing (sink switching, recovery ladder, device lists, meters, wake lock) | Split: ui-core `live_island.rs` owns device-list refresh, latency readout, 1 Hz details/labels tick, devicechange and battery wiring (registered on `window`; JS implementations deleted); `js/live-routing.js` retains the recovery ladder, start/stop, wedge detector, and meter tap. Pure decisions in app-core `src/live.rs` (wired via `appLive*` wrappers; JS mirrors deleted — core-down defaults/aborts). Undo decisions (`poll/coalesce/diff` in app-core `src/undo.rs`) likewise wired via `appUndo*` wrappers. SAB/MSTP are feature-detected capability flags only — transports land in R5 (SAB) / with worker capture; the MediaStreamSource path remains the explicit fallback. Performance note: the 30 fps meter loop deliberately stays JS (reflective Rust per-frame calls would cost more); Rust owns only 1 Hz/event-driven cold paths |
-| Wedge detector and recovery timing | app-core `src/wedge.rs` (state and all limits; `wedge_sample` over the `extern "C"` ABI); `detectAndRecoverWedge` in `js/live-routing.js` only reads the clocks, every ~250 ms from the meter loop, with ui-core's 1 Hz tick as backup. Gate: `tests/wedge-bench.py` (injected faults; `--root` for A/B) |
-| Live input recorder | UI `native/ui-core/src/recorder.rs`; encoders (`encode.rs`: FLAC, WAV/RF64, MP3, Opus, Vorbis) and worker (`web.rs`) in `native/recorder/` → `vendor/recorder/` via its `build.sh`; boot shims `js/recorder-worker.js`, `js/recorder-worklet.js` (browsers without `MediaStreamTrackProcessor`). Owner rule: no memory while not recording, so the worker, WASM and track copy exist only during a recording and nothing of it is precached or preloaded. It writes to the origin's private file system, never to memory. Source "Live input" is the raw input before gain, BRIR and EQ; source "Spatial player" is its binaural sound before volume, EQ and effects (the renderer's preamp, solo, mute and gains are in it): the Spatial worker copies each block that was heard to the recorder's worker (`native/spatial/src/tape.rs`), so the page and the audio thread do nothing for it. Gates: `cargo test -p recorder`, `tests/recorder.py`, `tests/spatial-record.py TRACK` |
-| File player | `js/audio-controls.js`: a track is only shown (name, length, position) until it is played, and again during live input, because the `<audio>` element and the 22 MB bundled file leave 15 MB behind for good (`parkAudioFile`, `wakeAudioFile`, `trackFile`). Gate: `tests/file-player.py` |
-| Track list and its persistence | ui-core `src/track_list.rs` (list in localStorage `mybrirTracks`, audio in IndexedDB `files` under `track:<id>`); playback in `js/audio-controls.js`, which calls `onAudioTracksChanged` |
-| UI (Leptos CSR, trunk) | `native/ui-core/` → `vendor/ui-core/` via `native/ui-core/build.sh`, loaded by a module boot shim in `index.html`: layout (`src/layout.rs`), room drawer (`src/room_drawer.rs`), system theme (`src/theme.rs`), PEQ/APO (`src/peq_island.rs`, `src/peq_handlers.rs`), preset library (`src/preset_library.rs`), Live panel (`src/live_island.rs`), graph renderer (`src/graph_render.rs`); state via `__peqBridge` in `js/ash-worker-pool.js`. JS remaining: see `tests/r7-budget.py`; the ≤250-line shim budget is not met (ASH toolset, live ladder, MUSHRA, briq-surround, audio engine, graph interaction are still JS) |
-| briq-surround (upmix, surround; formerly upmix71) config params (migration, routing block assembly, auto-preamp, worst-case) | `native/briq-surround/src/params.rs` → `vendor/briq-surround/` behind `tests/r6-oracle.mjs` (JS `briq-surround.js` orchestration still serves; routing/speaker gains were already core exports) |
+| App logic (undo, live-routing decisions, MUSHRA math, share links, data assets) | `native/app-core/src/`, linked into ui-core; `vendor/app-core/app-core.wasm` exists for the oracles only (seeds in `native/app-core/seeds/`, archives in `assets/`, made by the `gen-assets` bin) |
+| Saved state (IndexedDB, localStorage) | ui-core `src/app/persist.rs`; undo history `app/undo.rs`. Gate: `tests/r1-idb.py` |
+| Parsers, corrections, MUSHRA, exporters, undo rules | `native/app-core/src/`, gated by `tests/r2-oracle.mjs` |
+| Live routing (sink switching, recovery ladder, wedge detector, meters, wake lock) | ui-core `src/app/live.rs`; device lists, latency readout and 1 Hz details in `src/live_island.rs`; decisions in app-core `src/live.rs` |
+| Wedge detector and recovery timing | app-core `src/wedge.rs` (state and all limits; `wedge_sample` over the `extern "C"` ABI); `detectAndRecoverWedge` in ui-core `src/app/live.rs` only reads the clocks, every ~250 ms from the meter loop, with ui-core's 1 Hz tick as backup. Gate: `tests/wedge-bench.py` (injected faults; `--root` for A/B) |
+| Live input recorder | UI `native/ui-core/src/recorder.rs`; encoders (`encode.rs`: FLAC, WAV/RF64, MP3, Opus, Vorbis) and worker (`web.rs`) in `native/recorder/` → `vendor/recorder/` via its `build.sh`; boot in `js/worker.js` and `js/worklet.js` (browsers without `MediaStreamTrackProcessor`). Owner rule: no memory while not recording, so the worker, WASM and track copy exist only during a recording and nothing of it is precached or preloaded. It writes to the origin's private file system, never to memory. Source "Live input" is the raw input before gain, BRIR and EQ; source "Spatial player" is its binaural sound before volume, EQ and effects (the renderer's preamp, solo, mute and gains are in it): the Spatial worker copies each block that was heard to the recorder's worker (`native/spatial/src/tape.rs`), so the page and the audio thread do nothing for it. Gates: `cargo test -p recorder`, `tests/recorder.py`, `tests/spatial-record.py TRACK` |
+| File player | ui-core `src/app/controls.rs`: a track is only shown (name, length, position) until it is played, and again during live input, because the `<audio>` element and the 22 MB bundled file leave 15 MB behind for good (`parkAudioFile`, `wakeAudioFile`, `trackFile`). Gate: `tests/file-player.py` |
+| Track list and its persistence | ui-core `src/track_list.rs` (list in localStorage `mybrirTracks`, audio in IndexedDB `files` under `track:<id>`); playback in `src/app/controls.rs`, which calls `onAudioTracksChanged` |
+| UI panels (Leptos) | `native/ui-core/` → `vendor/ui-core/` via its `build.sh`: layout (`src/layout.rs`), room drawer, theme, PEQ/APO (`peq_island.rs`, `peq_handlers.rs`), preset library, Live panel, graph renderer; state via `__peqBridge` (`src/app/bridge.rs`) |
+| briq-surround (upmix, surround; formerly upmix71) | page side ui-core `src/app/surround.rs`; params, routing and preamp in `native/briq-surround/src/`. Gates: `tests/r6-oracle.mjs`, `tests/briq-surround-*.mjs`, `tests/briq-surround-wasm.py` (against the former WebAudio stage in `tests/reference/surround-stage.js`) |
 | Spatial player (E-AC-3 JOC object audio): playlists, transport, renderer settings, visualiser | ui-core `src/spatial/{mod,model,scene}.rs` (settings in `state.spatial`, library in IDB `spatialLibraryV1`, audio in files `spatialTrack:<key>`); markup `#spatialSection` and the drawer panels `playlist`/`renderer`/`spatial-details` in `index.html`. The room layer redraws only when the view changes, the sound layer in the meter tick; both give their memory back while the player is out of view |
-| Spatial decoding and the 12-speaker binaural fold | `native/spatial/` (media reader, object positions, player, worker; fold in `native/briq-surround/src/fold.rs`) → `vendor/spatial/`; boot shims `js/spatial-worker.js`, `js/spatial-worklet.js`. The worker, both WASM modules and the track exist only while a track is loaded and are given back 60 s after a pause. Gates: `cargo test -p spatial`, `tests/spatial-worklet.mjs`, `tests/spatial-player.py TRACK` (no object-audio track is in the repo) |
+| Spatial decoding and the 12-speaker binaural fold | `native/spatial/` (media reader, object positions, player, worker; fold in `native/briq-surround/src/fold.rs`) → `vendor/spatial/`; boot in `js/worker.js`, output in `js/worklet.js`. The worker, both WASM modules and the track exist only while a track is loaded and are given back 60 s after a pause. Gates: `cargo test -p spatial`, `tests/spatial-worklet.mjs`, `tests/spatial-player.py TRACK` (no object-audio track is in the repo) |
 | E-AC-3 JOC decoder | OpenJOC (Apache-2.0) at a pinned commit plus `native/openjoc/openjoc.patch` (settings in the C interface, FFTs, SIMD-friendly loops, no duplicate parsing or copies) → `vendor/openjoc/` via `native/openjoc/build.sh`. Compare every change with the previous build: `tests/openjoc-pcm.mjs OLD.wasm NEW.wasm FILE.eac3` |
-| Room sets for surround and the spatial player | `captureSpeakerPairs` in `js/briq-surround-synth.js`; the player keeps the plain HRIR pairs in IDB `spatialHrirV1`, so a known listener starts without the ASH datasets |
-| Which sound gets the BRIR | `js/audio-engine.js`: files and live input enter through `fileInputBus`/`liveInputBus`; what is binaural already goes through `binauralBus` and a second briq node with the same effects and no BRIR (`syncBinauralChain`), which exists only while needed. briq-surround takes the files, and the live input only if switched on there (`syncUpmix71Wiring`). Gate: `tests/routing.py [TRACK]` |
-| Graph geometry + interaction math (freq grid, axis mapping, ±2.5 dB bounds, zoom/pan/inverse/hit-test) | app-core `src/graph.rs` wired into `js/graph-interaction.js` via `appGraph*` wrappers (JS formulas deleted; null = no-op), oracle Parts 4–5; rasterizer in ui-core `graph_render.rs` (JS deleted; pixel-identical vs the former JS renderer, verified by canvas sampling) |
+| Room sets for surround and the spatial player | `hrirs` and `generate` in ui-core `src/app/surround.rs`; the player keeps the plain HRIR pairs in IDB `spatialHrirV1`, so a known listener starts without the ASH datasets |
+| Which sound gets the BRIR | ui-core `src/app/engine.rs`: files and live input enter through `fileInputBus`/`liveInputBus`; what is binaural already goes through `binauralBus` and a second briq node with the same effects and no BRIR (`syncBinauralChain`), which exists only while needed. briq-surround takes the files, and the live input only if switched on there (`syncUpmix71Wiring`). Gate: `tests/routing.py [TRACK]` |
+| Graph geometry (freq grid, axis mapping, bounds, zoom, hit-test) | app-core `src/graph.rs`, oracle Parts 4–5 |
 | WASM build system (cargo workspace, umbrella roles, ABI freeze) | `native/Cargo.toml` (workspace: shared dep pins + common release profile; member profiles removed), `native/mybrir/`, `tests/abi-inventory.py` + `tests/abi-inventory.txt` (export freeze, regenerate after intentional ABI changes); phased spec in `WORKSPACE-PLAN.md` |
 | Advanced-settings controls (`adv*` IDs read by the synthesis job) | markup in `index.html`, Room drawer → Advanced settings; the basic ones and their preview graph (ui-core `room_preview.rs`) are on the Room home view |
 | Rail tabs, side/bottom drawers, Display/Summing/Effects popovers (portaled to `<body>`), MUSHRA hand-off | ui-core `src/layout.rs`; markup and layout CSS in `index.html` |
 | Room picker, RT60 sort, speaker map, previous/next room of a type | ui-core `src/room_drawer.rs` (views of the existing selects; sets them with `change` events) |
 | Theme (follows the system) | inline resolver in `index.html` `<head>` + ui-core `src/theme.rs` |
-| MUSHRA generation/LUFS | `js/mushra-loudness-and-generation.js` (RNG/shuffle/score/BS.1770/biquad/specs pure helpers ported in app-core `src/mushra.rs`) |
-| MUSHRA deck/reveal | `js/mushra-audition.js` |
+| MUSHRA | ui-core `src/app/mushra.rs`; pure helpers in app-core `src/mushra.rs` |
 
 ## Invariants — do not break
 
@@ -199,22 +205,18 @@ rows. Graph interaction (`js/graph-interaction.js`) is still JS.
    generation with an error (WebGPU failures fall back to WASM with a
    console warning).
 2. **Playback semantics (briq mandatory, owner decision 2026-12-24):** IR preparation
-   (`prepareBrirEffeTune`, `js/brir-fft-and-parsers.js`) mirrors upstream `prepareIr`
+   (ash-core `prepare_ir`) mirrors upstream `prepareIr`
    (leading-silence slice, energy normalization, preset `dw/de/dl/pd/dc/co/dt/tr`).
-   Realtime playback/live runs the briq Rust/WASM core (`js/briq-worklet.js`, built from
+   Realtime playback/live runs the briq Rust/WASM core (ui-core `src/app/briq.rs`, built from
    `native/briq/` into `vendor/briq/`) via `pipelineToBriqChain` + the f32 IR
    channels from that same preparation; the WebAudio mirror branch
    (`buildDspBranch`/`prepareBrirConvolverBuffers`) was deleted — load/conversion
    failures throw, rebuilds keep the previous branch playing and surface
-   `engineInfo.kind === "error"` (no silent fallback, no audio cut). The JS
-   analyzer math in `js/calculation-engine.js` is unaffected (graph math, not
-   audio nodes) and remains the analyzer engine until/unless ported behind
-   its oracle (R2). The Equalizer APO overlay is compiled into the briq chain
+   `engineInfo.kind === "error"` (no silent fallback, no audio cut). The Equalizer APO overlay is compiled into the briq chain
    (end position). briq-surround and the spatial player run before a second briq
    chain without the BRIR, and never touch the BRIR chain of the other sources
-   (owner decision 2026-12-27); `window.__forceWebAudioEngine` selects only the
-   briq-surround JS mirror. MUSHRA renders/audition use `renderBriqOffline`
-   (js/briq-worklet.js) exclusively. Param-only preset
+   (owner decision 2026-12-27). MUSHRA renders/audition use `renderBriqOffline`
+   (`src/app/briq.rs`) exclusively. Param-only preset
    edits patch the live node via `setParam` (no recreation), and an update that
    changes nothing in the chain does nothing; structural/IR/
    latency changes rebuild. In a real-time context the convolver runs in step with the
@@ -249,10 +251,7 @@ rows. Graph interaction (`js/graph-interaction.js`) is still JS.
    `Michelle's RED tuning`).
 8. The ASH built-in catalog (`js/ash-catalog.js`, deleted in the R7
    finale) is served from the app-core rkyv archive
-   (`catalog_spaces_json`/`catalog_datasets_json` via `appCatalog*` in
-   `js/ash-worker-pool.js`, refreshed by `refreshAshCuratedCatalog` in
-   `js/ash-toolset.js`). Regenerate via `tests/r1-export-seeds.mjs` +
-   the `gen-assets` bin; `tests/r1-assets.mjs` gates rkyv vs seed JSON.
+   (`src/assets.rs`). Edit the seeds and run the `gen-assets` bin; `tests/r1-assets.mjs` gates rkyv vs seed JSON.
 
 ## Validation (always run before declaring done)
 
@@ -445,3 +444,38 @@ input. The figures above never loaded a listener, so they missed all of this.
   (-129 dB from the CPU's) already for the first one.
 - `tests/upmix-localization.py` does not run since before 2.4.0 (`computeRadix2FFT`
   is gone).
+
+## JS port, measured 2026-12-28 (2.4.1 against 2.5.0, the all-Rust page)
+
+Conditions: Apple M1, headless Chromium, old and new served locally and run in
+turn; medians of 5 for the start, of 3 rounds for CPU.
+
+| | 2.4.1 | Rust page |
+|---|---|---|
+| Hand-written app JS | 27 files | 2 files, 393 lines |
+| Start: requests / bytes (decoded) | 34 / 6.47 MB | 8 / 4.12 MB |
+| First graph, empty cache / warm | 338 / 164 ms | 304 / 150 ms |
+| JS heap | 4.8 MB | 3.4 MB |
+| Memory: loaded / 3 BRIRs / released | 94 / 445 / 174 MB | 78 / 362 / 166 MB |
+| Live input with graph: CPU, Mcycles/s | 10.9%, 119 | 10.8%, 119 |
+
+- Live CPU is level with 2.4.1 (three alternating rounds, `--warm 60`, median
+  Mcycles/s): graph 119 / 119, without spectrum 110 / 106, Live tab 111 / 112, hidden
+  69 / 69, through surround 157 / 146 (memory there 151 / 108 MB). Settled live memory
+  is level too (86-91 MB). Charts: `tests/build-compare-charts.py` -> `test_suite/perf-*.png`.
+- The first Rust page used up to 9% more on the Live tab: `J::get` in the meter tick
+  (lookup by name, handles, garbage), 2,700 instead of 840 calls into JS a second.
+  Code that runs several times a second reads through the typed getters of
+  `src/app/quick.rs` and calls Rust directly, never through `window`. `opt-level = 3`
+  for ui-core made no clear difference (+0.8 MB).
+- In the first minute the larger module costs about 5% more while V8 optimises it:
+  compare builds with `--warm 60`.
+- **Simplify** gives other filters than before: rejected trials used to overwrite
+  the working bands (shared JS objects). Without that sharing the old code gives
+  the same result as the Rust one.
+- **Removed:** the WebAudio stage of briq-surround (`__forceWebAudioEngine`), the
+  fallback of its WASM one; a failure now shows as an error.
+- Not checked: playback of a real E-AC-3 JOC track (`tests/spatial-player.py TRACK`,
+  `tests/spatial-record.py TRACK`).
+- Personal HRTF (synthetic SOFA, 41 MB, `tests/hrtf-memory.py`): 18 s after a
+  generation 194 MB (207 before), reloaded with live input 108 MB (113).

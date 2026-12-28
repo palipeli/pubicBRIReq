@@ -4,8 +4,8 @@
 //! All FFI entrypoints borrow linear-memory slices directly without
 //! intermediate `.to_vec()` clones to minimize peak WASM heap growth.
 
-mod analyze_chain;
-mod analyzer;
+pub mod analyze_chain;
+pub mod analyzer;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 mod dfsoa;
 mod cells;
@@ -15,7 +15,7 @@ mod dsp;
 
 // talc dynamic WASM allocator (replaces dlmalloc in the shipped build;
 // host tests keep the system allocator via the cfg).
-#[cfg(all(not(target_feature = "atomics"), target_family = "wasm"))]
+#[cfg(all(feature = "ffi", not(target_feature = "atomics"), target_family = "wasm"))]
 #[global_allocator]
 static TALC: talc::wasm::WasmDynamicTalc = talc::wasm::new_wasm_dynamic_allocator();
 mod fft;
@@ -31,7 +31,7 @@ mod session;
 mod sofa;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 mod sos_pair;
-mod spectrum;
+pub mod spectrum;
 mod sub;
 
 use dsp::*;
@@ -98,12 +98,12 @@ fn n32(v: i32) -> usize {
     v.max(0) as usize
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn abi_version() -> u32 {
     2
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn init() {
     unsafe {
         let ptr = core::ptr::addr_of_mut!(SESS);
@@ -115,7 +115,7 @@ pub extern "C" fn init() {
 }
 
 /// Zeroed byte allocation (8-byte aligned). Pair with `free_bytes`.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn alloc_bytes(n: i32) -> usize {
     let words = (n.max(0) as usize).div_ceil(8);
     let mut v = vec![0u64; words.max(1)];
@@ -124,7 +124,7 @@ pub extern "C" fn alloc_bytes(n: i32) -> usize {
     ptr
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn free_bytes(ptr: usize, n: i32) {
     if ptr == 0 {
         return;
@@ -159,7 +159,7 @@ unsafe fn half_or_empty<'a>(ptr: usize) -> &'a [f64] {
 /// N, factor, FIR length, mode (0 enhanced, 1 simple, 2 = only write the
 /// inverse magnitude to `inv_ptr` for the parametric fit). Returns the length
 /// of the FIR at `eq_ptr()`.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub extern "C" fn eq_design(
     avg_ptr: usize,
@@ -186,7 +186,7 @@ pub extern "C" fn eq_design(
 }
 
 /// Prepare `eq_factor`: same inputs as `eq_design`, whose factor is ignored.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn eq_basis(avg_ptr: usize, params_ptr: usize, adj_ptr: usize, ctf_ptr: usize) {
     unsafe {
         let p = eq_params(params_ptr);
@@ -196,40 +196,40 @@ pub extern "C" fn eq_basis(avg_ptr: usize, params_ptr: usize, adj_ptr: usize, ct
 
 /// A basis designed on the GPU (js/ash-webgpu.js), `[remainder][partial length]`
 /// complex, `len` floats.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn eq_basis_load(ptr: usize, len: i32, fir_len: i32, simple: i32) {
     let a = unsafe { std::slice::from_raw_parts(ptr as *const Complex<f32>, n32(len) / 2) };
     sess().chain.basis = Some(minphase::FactorBasis::from_split(a, n32(fir_len), simple != 0));
 }
 
 /// Calibration FIR for a factor, as part 0 of the EQ.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn eq_factor(factor: f64) {
     sess().eq_factor(factor);
 }
 
 /// Set one of the FIRs the EQ is the product of (0 = calibration); length 0 = none.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn eq_part(part: i32, ptr: usize, len: i32) {
     let fir = if len > 0 { unsafe { sl_f32_c(ptr, n32(len)) } } else { &[] };
     sess().chain.set_part(n32(part), fir.to_vec());
 }
 
 /// Convolve the parts into the EQ at `eq_ptr()`; returns its length.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn eq_combine() -> i32 {
     let s = sess();
     s.eq_combine();
     s.chain.eq.len() as i32
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn eq_ptr() -> usize {
     sess().chain.eq.as_ptr() as usize
 }
 
 /// Length of the FIR at `eq_ptr()`.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn eq_len() -> i32 {
     sess().chain.eq.len() as i32
 }
@@ -237,7 +237,7 @@ pub extern "C" fn eq_len() -> i32 {
 // ---------------- HRIR grid (grid.rs) ----------------
 
 /// `[25][72]` nearest measurement indices for positions `[n][3]`.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn nearest_grid(pos_ptr: usize, n: i32, fix_kind: i32, fix_az: f32, fix_el: f32, out_ptr: usize) {
     let (pos, out) = unsafe { (sl_f32_c(pos_ptr, n32(n) * 3), std::slice::from_raw_parts_mut(out_ptr as *mut i32, ELEVS * AZIMS)) };
     grid::nearest_grid(pos, fix_kind, fix_az, fix_el, out);
@@ -245,7 +245,7 @@ pub extern "C" fn nearest_grid(pos_ptr: usize, n: i32, fix_kind: i32, fix_az: f3
 
 /// See `Session::pairs_load`; `up` 0 = no resampling. Returns the resident
 /// cells, `[n][ear][256]`.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub extern "C" fn pairs_load(
     ir_ptr: usize,
@@ -270,7 +270,7 @@ pub extern "C" fn pairs_load(
 
 /// Peak-align 44.1 kHz measurements into `out_ptr`, `[n][2][256]`, without
 /// touching the resident ones.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn align_pairs(ir_ptr: usize, n: i32, n_recv: i32, ir_len: i32, keep: i32, lp_ptr: usize, lp_nsec: i32, out_ptr: usize) {
     let (n, nr, len) = (n32(n), n32(n_recv), n32(ir_len));
     unsafe {
@@ -279,7 +279,7 @@ pub extern "C" fn align_pairs(ir_ptr: usize, n: i32, n_recv: i32, ir_len: i32, k
 }
 
 /// Weighted dB sum over the resident cells, `[32769]`.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 pub extern "C" fn pairs_db_sum(weight_ptr: usize, n: i32, out_ptr: usize) {
     unsafe { sess().pairs_db_sum(sl_i32_c(weight_ptr, n32(n)), sl_f32(out_ptr, 32769)) }
@@ -287,7 +287,7 @@ pub extern "C" fn pairs_db_sum(weight_ptr: usize, n: i32, out_ptr: usize) {
 
 /// Diffuse-field EQ and LF suppression (`nsec` 0 = none) of the resident
 /// cells; returns them.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn pairs_finish(fir_ptr: usize, fir_len: i32, sos_ptr: usize, nsec: i32, zero_phase: i32) -> usize {
     unsafe { sess().pairs_finish(sl_f32_c(fir_ptr, n32(fir_len)), sl_f64_c(sos_ptr, n32(nsec) * 5), zero_phase != 0) }
     sess().pairs.as_ptr() as usize
@@ -295,7 +295,7 @@ pub extern "C" fn pairs_finish(fir_ptr: usize, fir_len: i32, sos_ptr: usize, nse
 
 /// Mean dB `[32769]` (and correction magnitudes, 0 = none) -> 256-tap EQ and
 /// `[2][32769]` dB curves (plain, leveled).
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn grid_eq(avg_ptr: usize, adj_ptr: usize, fir_ptr: usize, curves_ptr: usize) {
     unsafe {
         let adj = if adj_ptr == 0 { &[] } else { sl_f64_c(adj_ptr, 32769) };
@@ -303,7 +303,7 @@ pub extern "C" fn grid_eq(avg_ptr: usize, adj_ptr: usize, fir_ptr: usize, curves
     }
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn min_phase_db(db_ptr: usize, fraction: f64, len: i32, out_ptr: usize) {
     unsafe { sess().min_phase_db(sl_f64_c(db_ptr, 32769), fraction, n32(len), sl_f64(out_ptr, 32769)) }
 }
@@ -311,7 +311,7 @@ pub extern "C" fn min_phase_db(db_ptr: usize, fraction: f64, len: i32, out_ptr: 
 // ---------------- main-thread engine (engine.rs) ----------------
 
 /// Allocate and return the dataset grid `[25][72][2][256]`.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn engine_grid_ptr() -> usize {
     let e = &mut sess().engine;
     e.ready = 0;
@@ -322,7 +322,7 @@ pub extern "C" fn engine_grid_ptr() -> usize {
 /// Buffer `[25][72][2][256 + modes]` for grid cells high-passed by
 /// `filter_pairs`; call `engine_cells_ready` once it and `engine_stats_ptr()`
 /// are filled. After `engine_grid_ptr`.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn engine_cells_alloc(sos_ptr: usize, nsec: i32, fb: i32) -> usize {
     let e = &mut sess().engine;
     e.set_model(unsafe { sl_f64_c(sos_ptr, n32(nsec) * 5) }, fb != 0);
@@ -331,19 +331,19 @@ pub extern "C" fn engine_cells_alloc(sos_ptr: usize, nsec: i32, fb: i32) -> usiz
 }
 
 /// `[25][72][2][3]`: see `engine::filter_with_stats`.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn engine_stats_ptr() -> usize {
     sess().engine.stats_ptr()
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn engine_cells_ready() {
     sess().engine.ready = (1 << ELEVS) - 1;
 }
 
 /// High-pass `n` cells of 256 samples into `out_ptr`, `[n][256 + modes]`, and
 /// their stats into `stats_ptr`, `[n][3]`.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn filter_pairs(src_ptr: usize, n: i32, sos_ptr: usize, nsec: i32, fb: i32, out_ptr: usize, stats_ptr: usize) {
     let (s, n) = (sess(), n32(n));
     unsafe {
@@ -361,7 +361,7 @@ pub extern "C" fn filter_pairs(src_ptr: usize, n: i32, sos_ptr: usize, nsec: i32
 
 /// Set the FFT length, azimuth groups (72 bytes) and room normalization; returns the filtered
 /// room buffer `[groups][2][nfft]` to fill.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn engine_room_ptr(groups: i32, nfft: i32, group_ptr: usize, gain: f64) -> usize {
     let e = &mut sess().engine;
     e.room_gain = gain;
@@ -377,7 +377,7 @@ pub extern "C" fn engine_room_ptr(groups: i32, nfft: i32, group_ptr: usize, gain
 
 /// Like `engine_room_ptr`, but the room and `engine_sample_ptr()` keep old
 /// contents: the caller writes every sample, then calls `engine_room_gain`.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn engine_room_alloc(groups: i32, nfft: i32, group_ptr: usize) -> usize {
     let e = &mut sess().engine;
     e.nfft = n32(nfft);
@@ -389,7 +389,7 @@ pub extern "C" fn engine_room_alloc(groups: i32, nfft: i32, group_ptr: usize) ->
 }
 
 /// Set the room normalization and apply it to the sample.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn engine_room_gain(gain: f64) {
     let e = &mut sess().engine;
     e.room_gain = gain;
@@ -398,7 +398,7 @@ pub extern "C" fn engine_room_gain(gain: f64) {
 
 /// `[nfft]`: normalized left-ear room at azimuth 30 before the high-pass; fill it after
 /// `engine_room_ptr` (zero without a room).
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn engine_sample_ptr() -> usize {
     sess().engine.sample.as_mut_ptr() as usize
 }
@@ -406,7 +406,7 @@ pub extern "C" fn engine_sample_ptr() -> usize {
 /// `sos`: align-LP, sub-LP, HP sections back to back (`sub_ptr` 0 = no sub).
 /// `elevs`: bit per elevation index to filter now. Writes `[band level, crop
 /// index]`. With `defer_base`, call `engine_finish_base` for the crop index.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub extern "C" fn engine_prepare(
     gain: f64,
@@ -441,13 +441,13 @@ pub extern "C" fn engine_prepare(
     }
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn engine_finish_base(level: f64, crop_db: f64) -> usize {
     sess().finish_base(level, crop_db)
 }
 
 /// Buffers for the calibration: 0 = cells, 1 = bases, 2 = sub.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn engine_ptr(what: i32) -> usize {
     let e = &sess().engine;
     match what {
@@ -458,7 +458,7 @@ pub extern "C" fn engine_ptr(what: i32) -> usize {
 }
 
 /// Bytes at `engine_ptr(what)`.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn engine_len(what: i32) -> i32 {
     let e = &sess().engine;
     (4 * match what {
@@ -469,26 +469,26 @@ pub extern "C" fn engine_len(what: i32) -> i32 {
 }
 
 /// Factor still to be applied to the cells.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn engine_scale() -> f64 {
     sess().engine.scale
 }
 
 /// Number that changes whenever the sub does.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn engine_sub_revision() -> u32 {
     sess().engine.sub_revision()
 }
 
 /// Complete the CPU cells for peak search, render and WASM calibration.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn engine_filter_cells(elevs: i32) {
     sess().engine.filter_cells(elevs as u32);
 }
 
 /// Linear map from raw HRIR to filtered samples and tail coefficients.
 /// Each input impulse gives one contiguous row for the GPU matrix product.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn engine_cell_matrix(out_ptr: usize) {
     let Some(m) = &sess().engine.model else { return };
     let mut impulses = vec![0.0f32; HRIR * HRIR];
@@ -501,7 +501,7 @@ pub extern "C" fn engine_cell_matrix(out_ptr: usize) {
 
 /// Mode table for js/ash-webgpu.js: number of modes, then spectra
 /// `[nb][32769]` (complex) of each mode from sample 256 on, if `out_ptr`.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn engine_modes(out_ptr: usize) -> i32 {
     let s = sess();
     let Some(m) = &s.engine.model else { return 0 };
@@ -516,7 +516,7 @@ pub extern "C" fn engine_modes(out_ptr: usize) -> i32 {
     m.nb as i32
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn engine_peak(dirs_ptr: usize, n_dirs: i32, crop: i32, legacy_ptr: usize, legacy_elems: i32, floor: f32) -> f32 {
     let dirs = unsafe { sl_i32_c(dirs_ptr, n32(n_dirs) * 2) };
     let legacy = unsafe { sl_f64_c(legacy_ptr, n32(legacy_elems)) };
@@ -525,7 +525,7 @@ pub extern "C" fn engine_peak(dirs_ptr: usize, n_dirs: i32, crop: i32, legacy_pt
 
 /// One non-silent input for worker convolution at engine_out_ptr().
 /// Returns the length of the common FIR at eq_ptr().
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn engine_render_input(elev: i32, az: i32, ear: i32, crop: i32) -> i32 {
     let s = sess();
     let (ei, ai, ch) = (n32(elev), n32(az), n32(ear));
@@ -535,7 +535,7 @@ pub extern "C" fn engine_render_input(elev: i32, az: i32, ear: i32, crop: i32) -
 }
 
 /// Render directions to `out_ptr` (0 = `engine_out_ptr()`), `[dir][ear][crop]`; returns the peak.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn engine_render(dirs_ptr: usize, n_dirs: i32, crop: i32, legacy_ptr: usize, legacy_elems: i32, out_ptr: usize) -> f32 {
     let dirs = unsafe { sl_i32_c(dirs_ptr, n32(n_dirs) * 2) };
     let legacy = unsafe { sl_f64_c(legacy_ptr, n32(legacy_elems)) };
@@ -545,14 +545,14 @@ pub extern "C" fn engine_render(dirs_ptr: usize, n_dirs: i32, crop: i32, legacy_
 
 /// One output channel of `engine_render` from an `engine_render_input`;
 /// returns its peak.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn render_channel(input_ptr: usize, len: i32, eq_ptr: usize, eq_len: i32, out_ptr: usize) -> f32 {
     let n = n32(len);
     unsafe { sess().render_channel(sl_f32_c(input_ptr, n), sl_f32_c(eq_ptr, n32(eq_len)), sl_f32(out_ptr, n)) }
 }
 
 /// See `Engine::parts` for two directions: `[cell, room, sub at each of `places`][dir][ear][crop]`.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn engine_parts(dirs_ptr: usize, crop: i32, places: i32, out_ptr: usize) {
     let crop = n32(crop);
     unsafe { sess().engine.parts(sl_i32_c(dirs_ptr, 4), crop, sl_f32(out_ptr, 4 * (2 + n32(places)) * crop)) }
@@ -560,25 +560,25 @@ pub extern "C" fn engine_parts(dirs_ptr: usize, crop: i32, places: i32, out_ptr:
 
 /// See `Engine::early_parts`: `[n + 72 + places][2][512]` samples and
 /// `[..][2][4]` bounds.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn engine_early_parts(dirs_ptr: usize, n: i32, crop: i32, taps: i32, places: i32, out_ptr: usize, bounds_ptr: usize) {
     let (n, all) = (n32(n), n32(n) + AZIMS + n32(places));
     unsafe { sess().engine.early_parts(sl_i32_c(dirs_ptr, 2 * n), n32(crop), n32(taps), sl_f32(out_ptr, all * 1024), sl_f32(bounds_ptr, all * 8)) }
 }
 
 /// See `Session::engine_gains`, `[n][4]`.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn engine_gains(gains_ptr: usize, n: i32, crop_db: f64, out_ptr: usize) {
     unsafe { sess().engine_gains(sl_f64_c(gains_ptr, n32(n)), crop_db, sl_f64(out_ptr, 4 * n32(n))) }
 }
 
 /// See `Session::sub_places`.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn engine_sub_places(ptr: usize, n: i32) {
     sess().sub_places(unsafe { sl_f64_c(ptr, 2 * n32(n)) });
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn engine_place_ptr(p: i32) -> usize {
     sess().engine.place_ptr(n32(p))
 }
@@ -586,20 +586,20 @@ pub extern "C" fn engine_place_ptr(p: i32) -> usize {
 /// Stage the inputs of two directions for an EQ of `taps`, to be transformed by
 /// `transform_block`. Writes `[transform length, samples per block, blocks per
 /// channel, samples per channel, input address, spectrum address]`.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn engine_inputs_begin(dirs_ptr: usize, crop: i32, taps: i32, out_ptr: usize) {
     let v = sess().engine.inputs_begin(unsafe { sl_i32_c(dirs_ptr, 4) }, n32(crop), n32(taps));
     unsafe { std::slice::from_raw_parts_mut(out_ptr as *mut i32, 6) }.copy_from_slice(&v.map(|v| v as i32));
 }
 
 /// Every staged block has been transformed (`ok` 0: drop them).
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn engine_inputs_end(ok: i32) {
     sess().engine.inputs_end(ok != 0);
 }
 
 /// Half spectrum of `len` samples, zero-padded to `n`.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn transform_block(ptr: usize, len: i32, n: i32, out_ptr: usize) {
     let n = n32(n);
     let out = unsafe { std::slice::from_raw_parts_mut(out_ptr as *mut Complex<f32>, n / 2 + 1) };
@@ -609,7 +609,7 @@ pub extern "C" fn transform_block(ptr: usize, len: i32, n: i32, out_ptr: usize) 
 /// Prepare rendering two directions with the current EQ through
 /// `convolve_spectra`. Writes `[transform length, first output sample, samples
 /// per block, blocks per channel]`.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn engine_render_begin(dirs_ptr: usize, crop: i32, out_ptr: usize) {
     let b = sess().engine_render_begin(unsafe { sl_i32_c(dirs_ptr, 4) }, n32(crop));
     let out = unsafe { std::slice::from_raw_parts_mut(out_ptr as *mut i32, 4) };
@@ -617,18 +617,18 @@ pub extern "C" fn engine_render_begin(dirs_ptr: usize, crop: i32, out_ptr: usize
 }
 
 /// Spectra of the inputs, `[channel][block]`.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn engine_inputs_ptr() -> usize {
     sess().engine.spectra().0
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn engine_eq_spectrum_ptr() -> usize {
     sess().engine.spectra().1
 }
 
 /// Samples `from..from + len` of the inverse of two half spectra; returns their peak.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn convolve_spectra(input_ptr: usize, eq_ptr: usize, n: i32, from: i32, out_ptr: usize, len: i32) -> f32 {
     let (s, n) = (sess(), n32(n));
     let half = |ptr: usize| unsafe { std::slice::from_raw_parts(ptr as *const Complex<f32>, n / 2 + 1) };
@@ -641,19 +641,19 @@ pub extern "C" fn convolve_spectra(input_ptr: usize, eq_ptr: usize, n: i32, from
     max_abs_f32(out)
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn engine_out_ptr() -> usize {
     sess().chain.out.as_ptr() as usize
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn engine_release_inputs() {
     let s = sess();
     s.engine.release_inputs();
     s.chain.release_curve();
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn engine_replay_floor() -> f64 {
     sess().engine.replay_floor
 }
@@ -661,7 +661,7 @@ pub extern "C" fn engine_replay_floor() -> f64 {
 /// One room pair `[2][nfft]`, zero from `len` on, in place (see room.rs).
 /// `spec_ptr` `[2][32769]` complex and `sample_ptr` `[nfft]` may be 0. Writes
 /// `[dB sum, bin count, length of the result]`.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[allow(clippy::too_many_arguments)]
 pub extern "C" fn room_pair(
@@ -696,7 +696,7 @@ pub extern "C" fn room_pair(
 
 /// Worker: high-pass one room pair in place (`nsec` 0 = none) and write both
 /// ears' interleaved 65536-point half spectra to `spec_ptr` (0 = skip).
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn room_filter(pair_ptr: usize, nfft: i32, sos_ptr: usize, nsec: i32, fb: i32, spec_ptr: usize) {
     let n = n32(nfft);
     let pair = unsafe { sl_f32(pair_ptr, 2 * n) };
@@ -714,7 +714,7 @@ pub extern "C" fn room_filter(pair_ptr: usize, nfft: i32, sos_ptr: usize, nsec: 
 }
 
 /// Worker: calibration dB sum over cells (see `Session::df_sum`).
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[allow(clippy::too_many_arguments)]
 pub extern "C" fn df_sum(
@@ -743,26 +743,26 @@ pub extern "C" fn df_sum(
     }
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn set_smooth(ptr: usize, n: i32) {
     let data = unsafe { sl_f32_c(ptr, n32(n)) };
     sess().set_smooth(data);
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn gaussian_chunk(kernel_ptr: usize, kernel_len: i32, start: i32, end: i32, out_ptr: usize) {
     let kernel = unsafe { sl_f32_c(kernel_ptr, n32(kernel_len)) };
     let out = unsafe { sl_f32(out_ptr, (n32(end)).saturating_sub(n32(start))) };
     sess().gaussian_chunk(kernel, n32(start), n32(end), out);
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn set_ctf_ref(ptr: usize, len: i32, nch: i32, nsamp: i32) {
     let data = unsafe { sl_f32_c(ptr, n32(len)) };
     sess().set_ctf_ref(data, n32(nch), n32(nsamp));
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn ctf_db_sum_dirs(dir_ptr: usize, n: i32, out_ptr: usize) {
     let dirs = unsafe { sl_i32_c(dir_ptr, n32(n)) };
     let out = unsafe { sl_f32(out_ptr, DF_HALF) };
@@ -771,7 +771,7 @@ pub extern "C" fn ctf_db_sum_dirs(dir_ptr: usize, n: i32, out_ptr: usize) {
 
 // ---------------- stateless kernels ----------------
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn fft_forward(re_ptr: usize, im_ptr: usize, n: i32, inverse: i32) {
     let nn = n32(n);
     let re = unsafe { sl_f32(re_ptr, nn) };
@@ -781,7 +781,7 @@ pub extern "C" fn fft_forward(re_ptr: usize, im_ptr: usize, n: i32, inverse: i32
 
 /// Packed real FFT (test/glue convenience): real x (len <= n) -> half
 /// spectrum (len n/2+1).
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn rfft_forward(x_ptr: usize, n: i32, out_re_ptr: usize, out_im_ptr: usize) {
     let nn = n32(n);
     let x = unsafe { sl_f32_c(x_ptr, nn) };
@@ -793,7 +793,7 @@ pub extern "C" fn rfft_forward(x_ptr: usize, n: i32, out_re_ptr: usize, out_im_p
     sess().fft_cache = cache;
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn irfft_half(half_re_ptr: usize, half_im_ptr: usize, n: i32, out_ptr: usize) {
     let nn = n32(n);
     let m = (nn / 2).max(1);
@@ -806,7 +806,7 @@ pub extern "C" fn irfft_half(half_re_ptr: usize, half_im_ptr: usize, n: i32, out
 }
 
 /// Fast one-shot linear real convolution `a * b` -> `out[0..out_len]`.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn convolve_f32(
     a_ptr: usize,
     a_len: i32,
@@ -838,14 +838,14 @@ pub extern "C" fn convolve_f32(
     }
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn sos_filter_inplace(ptr: usize, n: i32, sos_ptr: usize, nsec: i32) {
     let buf = unsafe { sl_f32(ptr, n32(n)) };
     let sos = unsafe { sl_f64_c(sos_ptr, n32(nsec) * 5) };
     dsp_sos_filter_inplace(buf, sos, None);
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn sos_filtfilt_inplace(ptr: usize, n: i32, sos_ptr: usize, nsec: i32) {
     let buf = unsafe { sl_f32(ptr, n32(n)) };
     let sos = unsafe { sl_f64_c(sos_ptr, n32(nsec) * 5) };
@@ -854,7 +854,7 @@ pub extern "C" fn sos_filtfilt_inplace(ptr: usize, n: i32, sos_ptr: usize, nsec:
 }
 
 /// Filter two equal-length channels with the same cascade (`fb` = zero-phase).
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn sos_filter_pair_inplace(l_ptr: usize, r_ptr: usize, n: i32, sos_ptr: usize, nsec: i32, fb: i32) {
     let l = unsafe { sl_f32(l_ptr, n32(n)) };
     let r = unsafe { sl_f32(r_ptr, n32(n)) };
@@ -863,7 +863,7 @@ pub extern "C" fn sos_filter_pair_inplace(l_ptr: usize, r_ptr: usize, n: i32, so
     dsp_sos_filter_pair_inplace(l, r, sos, fb != 0, &mut scratch);
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn gaussian_smooth_full(data_ptr: usize, n: i32, kernel_ptr: usize, kernel_len: i32, out_ptr: usize) {
     let nn = n32(n);
     let data = unsafe { sl_f32_c(data_ptr, nn) };
@@ -884,7 +884,7 @@ pub extern "C" fn gaussian_smooth_full(data_ptr: usize, n: i32, kernel_ptr: usiz
     }
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn resample_poly(
     in_ptr: usize,
     n_in: i32,
@@ -904,7 +904,7 @@ pub extern "C" fn resample_poly(
 
 /// Scale and optionally resample both ears, with planar output.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn engine_export_pair(
     l: usize, r: usize, len: i32, gain: f64, taps: usize, up: i32, down: i32, out: usize, frames: i32,
 ) {
@@ -917,7 +917,7 @@ pub extern "C" fn engine_export_pair(
 }
 
 /// 4-channel windowed spectra mapped to the log frequency grid (reuses session FFT cache).
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub extern "C" fn analyze_spectra(
     c0: usize,
@@ -998,7 +998,7 @@ fn analyze_spectra_impl(
 
 /// Like `analyze_spectra`, but applies the js/brir-fft-and-parsers.js auditory window internally
 /// (mode 0=full, 1=20 ms, 2=50 ms) instead of requiring pre-windowed input.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub extern "C" fn analyze_spectra_windowed(
     c0: usize,
@@ -1032,7 +1032,7 @@ pub extern "C" fn analyze_spectra_windowed(
     sess().fft_cache = cache;
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn smooth_gaussian_octave(data_ptr: usize, n: i32, fraction: f64, out_ptr: usize) {
     let nn = n32(n);
     let data = unsafe { sl_f64_c(data_ptr, nn) };
@@ -1042,7 +1042,7 @@ pub extern "C" fn smooth_gaussian_octave(data_ptr: usize, n: i32, fraction: f64,
     sess().fft_cache = cache;
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub extern "C" fn level_spectrum_ends(
     data_ptr: usize,
@@ -1062,7 +1062,7 @@ pub extern "C" fn level_spectrum_ends(
     sess().fft_cache = cache;
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn build_min_phase_filter(
     data_ptr: usize,
     n: i32,
@@ -1080,7 +1080,7 @@ pub extern "C" fn build_min_phase_filter(
     sess().fft64_cache = cache;
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn rfft_magnitude(x_ptr: usize, len: i32, nfft: i32, out_ptr: usize) {
     let nn = n32(nfft);
     let x = unsafe { sl_f32_c(x_ptr, n32(len)) };
@@ -1097,7 +1097,7 @@ pub extern "C" fn rfft_magnitude(x_ptr: usize, len: i32, nfft: i32, out_ptr: usi
     }
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn build_parametric_eq(
     data_ptr: usize,
     n: i32,
@@ -1112,7 +1112,7 @@ pub extern "C" fn build_parametric_eq(
     parametric::build_parametric_eq(data, low_hz, high_hz, out)
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub extern "C" fn normalize_band_db_sum(
     packed_ptr: usize,
@@ -1148,7 +1148,7 @@ pub extern "C" fn normalize_band_db_sum(
     }
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn align_sub_brir(
     sub_ptr: usize,
     brir_ptr: usize,
@@ -1166,7 +1166,7 @@ pub extern "C" fn align_sub_brir(
     sess().align_sub_brir(sub, brir, lp, f_crossover, nn, out);
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn octave_smoothing(
     in_ptr: usize,
     len: i32,
@@ -1181,7 +1181,7 @@ pub extern "C" fn octave_smoothing(
     spectrum::octave_smoothing(input, step_oct, octaves, power != 0, out);
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn lufs(c0: usize, c1: usize, len: i32, fs: i32, coeff_ptr: usize) -> f64 {
     let n = n32(len);
     if n == 0 {
@@ -1285,7 +1285,7 @@ pub extern "C" fn lufs(c0: usize, c1: usize, len: i32, fs: i32, coeff_ptr: usize
 
 /// Biquad magnitude dB over a grid with caller trig tables.
 /// coeffs: f64 [b0,b1,b2,a1,a2]; out: f64[n] (accumulate if `accumulate != 0`).
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub extern "C" fn eval_biquad_grid_db(
     coeff_ptr: usize,
@@ -1308,7 +1308,7 @@ pub extern "C" fn eval_biquad_grid_db(
 }
 
 /// Biquad magnitude dB over a grid, trig computed from frequencies.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub extern "C" fn eval_biquad_grid_db_freqs(
     coeff_ptr: usize,
@@ -1330,7 +1330,7 @@ pub extern "C" fn eval_biquad_grid_db_freqs(
 /// locked/target/weights/freqs: f64[n]; bands: f64[4*n_bands] laid out
 /// [freq, gain, q, type_code]; is1k: i32[n] 0/1 mask (ignored unless
 /// use_anchor != 0); out: f64[4] = [loss, outCount, maxErrIdx, maxErrSigned].
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub extern "C" fn fit_eval_bands(
     locked_ptr: usize,
@@ -1366,7 +1366,7 @@ pub extern "C" fn fit_eval_bands(
 /// Full RBJ design (js/dsp-utilities.js computeBiquadCoeffs):
 /// type_code 0=pk 1=ls 2=hs 3=lp 4=hp 5=bp 6=notch 7=ap (else identity).
 /// out: f64[5] = [b0,b1,b2,a1,a2].
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn design_biquad(type_code: i32, f0: f64, gain_db: f64, q: f64, fs: f64, out_ptr: usize) -> i32 {
     if out_ptr == 0 {
         return 0;
@@ -1377,7 +1377,7 @@ pub extern "C" fn design_biquad(type_code: i32, f0: f64, gain_db: f64, q: f64, f
 }
 
 /// First-order bilinear shelf design: out f64[3] = [b0, b1, a1].
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn first_order_shelf(fc: f64, gain_db: f64, fs: f64, out_ptr: usize) -> i32 {
     if out_ptr == 0 {
         return 0;
@@ -1390,7 +1390,7 @@ pub extern "C" fn first_order_shelf(fc: f64, gain_db: f64, fs: f64, out_ptr: usi
 /// PCHIP batch eval (js/dsp-utilities.js createLogPchipInterpolator):
 /// freqs/dbs are the raw point arrays (filter/sort/dedup inside),
 /// queries are linear frequencies, out f64[nq].
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn pchip_eval_batch(
     freq_ptr: usize,
     db_ptr: usize,
@@ -1415,7 +1415,7 @@ pub extern "C" fn pchip_eval_batch(
 /// Coordinate-descent optimizer (js/main-corrections.js
 /// optimizeCoordinateDescent): bands f64[4*n] mutated in place,
 /// out f64[4] = best [loss, outCount, maxErrIdx, maxErrSigned].
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub extern "C" fn fit_optimize(
     locked_ptr: usize,
@@ -1454,7 +1454,7 @@ pub extern "C" fn fit_optimize(
 /// semantics). meta_out: f64[8] = [sampleRate, numChannels, numFrames,
 /// audioFormat, bitsPerSample, dataOffset, frameBytes, bytesPerSample].
 /// Returns analyzer::WAV_OK (0) or a WAV_ERR_* code.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn wav_info(data_ptr: usize, data_len: i32, meta_out: usize) -> i32 {
     let n = n32(data_len);
     if data_ptr == 0 || meta_out == 0 {
@@ -1467,7 +1467,7 @@ pub extern "C" fn wav_info(data_ptr: usize, data_len: i32, meta_out: usize) -> i
 
 /// WAV planar decode into out f32[channels*frames]
 /// (see analyzer::wav_decode; format_code from analyzer::format_code).
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub extern "C" fn wav_decode(
     data_ptr: usize,
@@ -1503,7 +1503,7 @@ pub extern "C" fn wav_decode(
 
 /// Maps (audioFormat, bitsPerSample) to a wav_decode format code, or -1
 /// when unsupported (mirrors the JS decode-branch set).
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn wav_format_code(audio_format: i32, bits: i32) -> i32 {
     analyzer::format_code(audio_format.max(0) as u32, bits.max(0) as u32).unwrap_or(-1)
 }
@@ -1511,7 +1511,7 @@ pub extern "C" fn wav_format_code(audio_format: i32, bits: i32) -> i32 {
 /// 4-channel WAV encode (js/ash-synthesis.js `encode4chWavBuffer` bytes).
 /// in_ptr: f32[4*frames] channel-major; out_ptr: u8[capacity].
 /// Returns total bytes written, 0 on invalid arguments/short buffer.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn wav_encode_4ch(
     in_ptr: usize,
     frames: i32,
@@ -1532,14 +1532,14 @@ pub extern "C" fn wav_encode_4ch(
 
 /// Single-point first-order shelf magnitude dB
 /// (js/dsp-utilities.js evalFirstOrderIirMagDb).
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn eval_first_order_db(b0: f64, b1: f64, a1: f64, f: f64, fs: f64) -> f64 {
     analyzer::eval_first_order_db(b0, b1, a1, f, fs)
 }
 
 /// Complex biquad response on a grid (js/briq-surround.js LFE complex loop):
 /// out_re/out_im/out_mag_sq f64[n], coeffs f64[5].
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub extern "C" fn eval_biquad_complex_freqs(
     coeff_ptr: usize,
@@ -1566,7 +1566,7 @@ pub extern "C" fn eval_biquad_complex_freqs(
 /// Cached-curve refit descent (js/main-corrections.js refitBands):
 /// curves f64[n_bands*n_pts] and bands f64[4*n_bands] mutated in place;
 /// indices i32[] (empty = all); out f64[2] = [rmse, maxAbs].
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub extern "C" fn fit_refit(
     curves_ptr: usize,
@@ -1605,7 +1605,7 @@ pub extern "C" fn fit_refit(
 
 /// DF-average stage 1 (js/ash-synthesis.js): results f64[n_res*half],
 /// out_avg_mag f64[half]. Returns used count (0 on bad args via out len).
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn df_average(results_ptr: usize, n_res: i32, half: i32, out_ptr: usize) -> i32 {
     let nr = n32(n_res);
     let h = n32(half);
@@ -1619,7 +1619,7 @@ pub extern "C" fn df_average(results_ptr: usize, n_res: i32, half: i32, out_ptr:
 
 /// DF-average stage 2 (invert): sm_df f64[half]; ctf_adj/retain_db f64[half]
 /// or null; out_inv f64[half].
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn df_invert(
     sm_ptr: usize,
     ctf_adj_ptr: usize,
@@ -1642,7 +1642,7 @@ pub extern "C" fn df_invert(
 
 /// Crop abs-normalize: sig f64[n] -> out_abs f64[n]; returns peak (f64 boxed
 /// via out_peak[0]).
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn crop_abs_normalize(sig_ptr: usize, n: i32, out_ptr: usize, peak_out: usize) -> i32 {
     let nn = n32(n);
     if sig_ptr == 0 || out_ptr == 0 || peak_out == 0 {
@@ -1657,7 +1657,7 @@ pub extern "C" fn crop_abs_normalize(sig_ptr: usize, n: i32, out_ptr: usize, pea
 }
 
 /// In-place f64 scaling over WASM-staged buffers (LF division loops).
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn scale_f64_inplace(ptr: usize, n: i32, scale: f64) -> i32 {
     if ptr == 0 {
         return 0;
@@ -1668,7 +1668,7 @@ pub extern "C" fn scale_f64_inplace(ptr: usize, n: i32, scale: f64) -> i32 {
 }
 
 /// In-place f64 division (LF-division loops; division rounding kept).
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn div_f64_inplace(ptr: usize, n: i32, divisor: f64) -> i32 {
     if ptr == 0 {
         return 0;
@@ -1681,7 +1681,7 @@ pub extern "C" fn div_f64_inplace(ptr: usize, n: i32, divisor: f64) -> i32 {
 }
 
 /// Export scaling f64 -> f32.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn scale_to_f32(src_ptr: usize, n: i32, scale: f64, out_ptr: usize) -> i32 {
     let nn = n32(n);
     if src_ptr == 0 || out_ptr == 0 {
@@ -1694,7 +1694,7 @@ pub extern "C" fn scale_to_f32(src_ptr: usize, n: i32, scale: f64, out_ptr: usiz
 }
 
 /// Room fade/delay in place on an f32 channel (fade win f64[nFft]).
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn fade_delay_inplace(ch_ptr: usize, n: i32, fade_ptr: usize, fade_len: i32, delay: i32) -> i32 {
     let nn = n32(n);
     if ch_ptr == 0 || fade_ptr == 0 {
@@ -1709,7 +1709,7 @@ pub extern "C" fn fade_delay_inplace(ch_ptr: usize, n: i32, fade_ptr: usize, fad
 /// NPY header probe (js/ash-toolset.js parseNpyArrayBuffer): meta f64[16]
 /// = [major, dataOffset, dtypeCode, nElems, nDims, descrLen, shape...],
 /// descr_out receives the descr bytes. Returns analyzer::NPY_* codes.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn npy_info(data_ptr: usize, data_len: i32, meta_out: usize, descr_out: usize, descr_cap: i32) -> i32 {
     let n = n32(data_len);
     if data_ptr == 0 || meta_out == 0 {
@@ -1726,7 +1726,7 @@ pub extern "C" fn npy_info(data_ptr: usize, data_len: i32, meta_out: usize, desc
 }
 
 /// NPY payload decode: kind 4 -> out f32[n], kind 8 -> out f64[n].
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn npy_decode(data_ptr: usize, data_len: i32, data_offset: i32, kind: i32, out_ptr: usize, n_out: i32) -> i32 {
     let n = n32(data_len);
     let no = n32(n_out);
@@ -1746,7 +1746,7 @@ pub extern "C" fn npy_decode(data_ptr: usize, data_len: i32, data_offset: i32, k
 
 /// SOFA (HDF5) info probe: meta f64[16] per sofa::sofa_info, strs receives
 /// Type\\0Units\\0. Returns sofa::SOFA_* codes.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn sofa_info(data_ptr: usize, data_len: i32, meta_out: usize, strs_out: usize, strs_cap: i32) -> i32 {
     let n = n32(data_len);
     if data_ptr == 0 || meta_out == 0 {
@@ -1763,7 +1763,7 @@ pub extern "C" fn sofa_info(data_ptr: usize, data_len: i32, meta_out: usize, str
 }
 
 /// SOFA dataset decode as f32: which 0=Data.IR, 1=SourcePosition, 2=Data.Delay.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn sofa_decode_f32(data_ptr: usize, data_len: i32, which: u32, out_ptr: usize, n_out: i32) -> i32 {
     let n = n32(data_len);
     let no = n32(n_out);
@@ -1776,7 +1776,7 @@ pub extern "C" fn sofa_decode_f32(data_ptr: usize, data_len: i32, which: u32, ou
 }
 
 /// `rows` measurements of Data.IR from `start` on, as f32 (sofa::sofa_ir_rows).
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn sofa_ir_rows(data_ptr: usize, data_len: i32, start: u32, rows: u32, out_ptr: usize, n_out: i32) -> i32 {
     if data_ptr == 0 || out_ptr == 0 {
         return 0;
@@ -1787,7 +1787,7 @@ pub extern "C" fn sofa_ir_rows(data_ptr: usize, data_len: i32, start: u32, rows:
 }
 
 /// SOFA dataset decode as f64 (see sofa_decode_f32).
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn sofa_decode_f64(data_ptr: usize, data_len: i32, which: u32, out_ptr: usize, n_out: i32) -> i32 {
     let n = n32(data_len);
     let no = n32(n_out);
@@ -1801,7 +1801,7 @@ pub extern "C" fn sofa_decode_f64(data_ptr: usize, data_len: i32, which: u32, ou
 
 /// Tilt cascade: coeffs f64[7*3] = [b0,b1,a1] per shelf, plus scalar trim dB.
 /// Writes (not accumulates) the full cascade dB curve into out f64[n].
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn eval_tilt_grid_db(
     coeff_ptr: usize,
     nsec: i32,
@@ -1819,7 +1819,7 @@ pub extern "C" fn eval_tilt_grid_db(
 }
 
 /// Crossfeed grid contribution. Writes out f64[n].
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn eval_crossfeed_grid_db(
     x_gain_sq: f64,
     b0: f64,
@@ -1839,7 +1839,7 @@ pub extern "C" fn eval_crossfeed_grid_db(
 /// idx_ll/idx_rr select the telemetry ears; mag_sq: f32[4*gn] mapped
 /// [LL,LR,RL,RR]; grid: f64[gn]; out: f64[10] (see analyzer::brir_telemetry;
 /// energies written in the order the channels were passed).
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub extern "C" fn brir_telemetry(
     c0: usize,
@@ -1875,7 +1875,7 @@ pub extern "C" fn brir_telemetry(
 /// [nch][len] (out capacity nch*len, filled [nch][out_frames]);
 /// meta: f64[2+2*nch] = [leading, startFrame, initialGains, finalGains].
 /// Returns out_frames.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub extern "C" fn prepare_ir(
     in_ptr: usize,
@@ -1901,7 +1901,7 @@ pub extern "C" fn prepare_ir(
 }
 
 /// Kaiser-windowed sinc lowpass design (js/ash-toolset firwin). Returns n.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn kaiser_lowpass(n: i32, cutoff: f64, beta: f64, out_ptr: usize) -> i32 {
     let nn = n32(n);
     if nn == 0 {
@@ -1913,7 +1913,7 @@ pub extern "C" fn kaiser_lowpass(n: i32, cutoff: f64, beta: f64, out_ptr: usize)
 }
 
 /// Butterworth SOS design (js/ash-toolset). Returns section count.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn butterworth_sos(cutoff: f64, fs: f64, order: i32, hp: i32, out_ptr: usize) -> i32 {
     let max_sec = (((order.max(1) as usize) + 1) / 2).max(1);
     let out = unsafe { sl_f64(out_ptr, max_sec * 5) };
@@ -1921,7 +1921,7 @@ pub extern "C" fn butterworth_sos(cutoff: f64, fs: f64, order: i32, hp: i32, out
 }
 
 /// ITU-R BS.1770 K-weighting coefficients, flattened [s1, s2] (5 each).
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn bs1770_coeffs(fs: f64, out_ptr: usize) {
     let out = unsafe { sl_f64(out_ptr, 10) };
     analyzer::bs1770_coeffs(fs, out);

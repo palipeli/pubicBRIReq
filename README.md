@@ -2,7 +2,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue.svg" alt="License: AGPL-3.0"></a>
-  <img src="https://img.shields.io/badge/version-2.4.1-blue.svg" alt="Version 2.4.1">
+  <img src="https://img.shields.io/badge/version-2.5.0-blue.svg" alt="Version 2.5.0">
   <img src="https://img.shields.io/badge/build-cargo%20%2B%20trunk-dea584.svg" alt="Build: cargo + trunk (Rust/WASM cores ship prebuilt in vendor/)">
   <img src="https://img.shields.io/badge/core-Rust%20%E2%86%92%20WASM-dea584.svg" alt="Rust/WASM engine core">
   <img src="https://img.shields.io/badge/DSP-BRIQ%20Rust%2FWASM-dea584.svg" alt="BRIQ Rust/WASM DSP">
@@ -38,7 +38,15 @@ A single browser page with no runtime dependencies that calibrates your headphon
 
 Open the **Spatial** tab and import an `.ec3`, `.m4a` or `.mp4` file with E-AC-3 JOC audio. More in [Spatial player](#spatial-player).
 
-## What's new in 2.4.1
+## What's new in 2.5.0
+
+- **The whole app now runs in Rust:** 27 JavaScript files are gone. Two small ones remain, which the browser needs to start workers and audio processors.
+- **Lighter to load:** 8 requests and 4.1 MB at the start instead of 34 and 6.5 MB.
+- **Less memory:** 78 instead of 95 MB once loaded, 108 instead of 151 MB for live input through Virtual Surround, 364 instead of 441 MB after generating three BRIRs. Live input takes the same CPU as before, about 7% less through Virtual Surround (Apple M1, headless Chromium).
+- **Your own room file stays in use:** every generation uses an uploaded room, also after a reload, until you unload it or choose a room from the catalog.
+- **Simplify gives different filters than before:** rejected attempts no longer change the bands it is working on.
+
+From 2.4.1:
 
 - **A personal HRTF no longer fills the memory:** with a 34 MB SOFA file, a click in the Room panel after a reload took the tab to over 400 MB. Now looking at the panel loads nothing (108 MB); the file is read when you change a Room setting or generate.
 - **Reading a SOFA file takes about half the memory,** and after a generation the tab is back near 210 MB in 16 seconds; it used to stay near 300 MB for two minutes. Quick edits stay quick (Apple M1, headless Chromium).
@@ -131,9 +139,9 @@ Much of the synthesis speed comes from contributions by **tempora** (the 1.0.0 o
 - **Shared memory and WebGPU** (`native/ash-host`, ported from tempora's `ui-redesign`): one main-thread engine builds the HRIR grid and room in shared WASM memory once the service worker has made the page cross-origin isolated (from the second load), and spectrum averaging and diffuse-field calibration run on WebGPU where an adapter exists, with a logged WASM fallback.
 - **Deterministic cold start**: versioned scripts/WASM are served from a disk app-shell cache (Rust service worker precache on install + Cache Storage), catalog listeners/rooms from a parsed-dataset IndexedDB cache, and worker spawning overlaps dataset staging — so the first BRIR generation after a reload is as fast as a warm one regardless of CDN state, with no change to resident memory. The ash-core module also warms (fetch+compile, instance dropped) during listener load, and the prewarm pair spawns immediately instead of on idle.
 - **Idle memory**: one-shot parsers and generation data are released instead of held — h5wasm is torn down after each SOFA parse (~30 MiB in heap snapshots), listener/room IRs are dropped to descriptors after synthesis and startup auto-load (reloaded from the parsed cache on demand), surround grid/BRIR-set data builds only on intent and drops on disable, the main-thread ash-core initializes lazily, the CTF reference matrix is unpinned once staged into workers, undo history keeps only the newest channel sets resident (older ones reload from their IDB blobs), and room sector data reloads on demand. Progress/meter DOM writes are throttled to ~10 fps so the main thread stays calm during generation and routing; the playback spectrum and the meters share one display rate (5–60 fps, 10 by default), and the spectrum draws only while audio plays on the graph, with 3 to 24 bands per octave.
-- **Off the main thread**: spectrum shaping, room-band normalization, sub-BRIR alignment, CTF reference averaging and parametric fitting run in the worker pool; the full analyzer chain (including octave smoothing) runs in a main-thread ash-core instance.
+- **Off the main thread**: spectrum shaping, room-band normalization, sub-BRIR alignment, CTF reference averaging and parametric fitting run in the worker pool; the full analyzer chain (including octave smoothing) is linked into the page's own module, so no separate core is loaded at start.
 
-The briq-surround virtual-surround peak estimator (`computeUpmix71PeakDbFromIr`) was ported to the Rust/WASM core by **Shubham Mahajan** ([@imshubhamsocial](https://github.com/imshubhamsocial)), with an independent JS oracle test and the original JS path retained as fallback.
+The briq-surround virtual-surround peak estimator (`computeUpmix71PeakDbFromIr`) was ported to the Rust/WASM core by **Shubham Mahajan** ([@imshubhamsocial](https://github.com/imshubhamsocial)), with an independent JS oracle test.
 
 ## Quick start
 
@@ -144,7 +152,7 @@ python3 -m http.server 8123
 # open http://127.0.0.1:8123/index.html
 ```
 
-Press play — the template track loads by itself. First visit needs internet (ASH datasets, cached in IndexedDB; the built-in ASH catalog ships inside app-core and covers offline/catalog failures). To rebuild the cores yourself you need a Rust toolchain + trunk 0.22.3: `sh native/mybrir/build.sh` builds every core into `vendor/`, `sh native/ash-host/build.sh` builds the worker pool and WebGPU host, `sh native/ui-core/build.sh` builds the Leptos UI, and `sh native/sw-core/build.sh` regenerates `sw.js` (see `AGENTS.md`).
+Press play — the template track loads by itself. First visit needs internet (ASH datasets, cached in IndexedDB; the built-in ASH catalog ships inside the page's module and covers offline/catalog failures). To rebuild the cores yourself you need a Rust toolchain + trunk 0.22.3: `sh native/mybrir/build.sh` builds every core into `vendor/`, `sh native/ash-host/build.sh` builds the worker pool and WebGPU host, `sh native/ui-core/build.sh` builds the Leptos UI, and `sh native/sw-core/build.sh` regenerates `sw.js` (see `AGENTS.md`).
 
 ---
 
@@ -249,31 +257,16 @@ Press **Record** on the Live tab and pick what to capture:
 <summary><strong>Project layout &amp; deeper notes</strong></summary>
 
 ```
-index.html          All markup + CSS (theme tokens, panels) + script load order
-js/                 Remaining orchestration scripts sharing one global scope (DSP/UI cores moved to Rust; see AGENTS.md)
-  targets-and-state.js        Speaker targets, ±2.5 dB bounds, app state
-  brir-fft-and-parsers.js     4ch BRIR WAV parser, FFT, IR preparation
-  calculation-engine.js       Analyzer DOM finish only — chain math lives in ash-core analyze_chain
-  main-corrections.js         Auto EQ / main-corrections solving
-  graph-interaction.js        Canvas zoom/pan/hover/EQ-drag (math in app-core graph module)
-  audio-engine.js             Playback graph, media/live input buses, meter tick
-  mushra-loudness-and-generation.js  MUSHRA generation + BS.1770 matching
-  mushra-audition.js          MUSHRA deck/reveal
-  ash-toolset.js              ASH fetchers (built-in catalog served from app-core rkyv)
-  ash-synthesis.js            ASH 4ch BRIR synthesis (upstream order) + WAV export
-  ash-worker.js               Worker boot shim (loads ash-host)
-  ash-worker-pool.js          ash-host setup, app-core bridges, toasts
-  live-routing.js             Live input, output sink recovery ladder, wedge detector
-  briq-worklet.js             BRIQ DSP bridge (native/briq, vendor/briq/)
-  recorder-worker.js          Recorder worker boot shim (loads native/recorder while recording)
-  recorder-worklet.js         Recorder capture where MediaStreamTrackProcessor is missing
-  briq-processor.js           briq AudioWorklet processor (not a page script)
+index.html          All markup + CSS (theme tokens, panels) 
+js/                 The only hand-written JavaScript: what the browser requires to be JS
+  worker.js                   Boot of all workers (generation, recorder, spatial)
+  worklet.js                  AudioWorklet processors around the WASM cores
 native/             Rust workspace (cargo + trunk; built binaries land in vendor/)
   ash-core/                   Synthesis kernels + analyze_chain (extern "C" ABI)
   briq/                       Realtime DSP engine (AudioWorklet core)
-  app-core/                   Analyzer adjuncts: parsers, exporters, undo/live/graph decisions, rexie IDB, rkyv catalog/targets
+  app-core/                   Analyzer adjuncts: parsers, exporters, undo/live/graph decisions, rkyv catalog/targets (linked into ui-core)
   ash-host/                   Generation orchestration, worker pool, shared memory, WebGPU (wasm-bindgen)
-  ui-core/                    Layout (tabs, drawers, popovers, room picker), Leptos panels (PEQ/APO, preset library, live), theme, graph renderer, playback spectrum + meters
+  ui-core/                    The page: state, files, analyzer, playback, live input, generation, MUSHRA, surround (src/app/), layout (tabs, drawers, popovers, room picker), Leptos panels (PEQ/APO, preset library, live), theme, graph renderer, playback spectrum + meters
   briq-surround/              7.1 upmix DSP + config params, 12-speaker fold
   spatial/                    Spatial player worker (media reader, playback)
   openjoc/                    patch and build of the E-AC-3 JOC decoder

@@ -3,7 +3,7 @@
 //! - `stream`: the readable side of a `MediaStreamTrackProcessor`, i.e. the
 //!   captured samples themselves, independent of any `AudioContext`;
 //! - `port` and `rate`: blocks of planar f32 channels from the capture worklet
-//!   (js/recorder-worklet.js), where that processor does not exist, then null.
+//!   (js/worklet.js), where that processor does not exist, then null.
 //!
 //! Both end when the page stops the track or the device disappears. The worker
 //! reports `{frames, rate, bytes}` about once per second, then `{done, …}`,

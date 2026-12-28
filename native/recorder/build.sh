@@ -1,6 +1,6 @@
 #!/bin/sh
 # Build the live input recorder into vendor/recorder/ (classic no-modules
-# wasm-bindgen artifact, global `recorder`). Only js/recorder-worker.js loads
+# wasm-bindgen artifact, global `recorder`). Only js/worker.js loads
 # it, and only while recording. Requires the wasm-bindgen CLI matching the
 # pinned crate (0.2.131).
 set -eu

@@ -188,7 +188,7 @@ function makeJsContext() {
   ctx.window = ctx;
   ctx.globalThis = ctx;
   vm.createContext(ctx);
-  for (const f of ["js/targets-and-state.js", "js/brir-fft-and-parsers.js", "js/calculation-engine.js"]) {
+  for (const f of ["tests/reference/targets-and-state.js", "tests/reference/brir-fft-and-parsers.js", "tests/reference/calculation-engine.js"]) {
     vm.runInContext(fs.readFileSync(path.join(ROOT, f), "utf8"), ctx, { filename: f });
   }
   GRID_SIZE_REF = vm.runInContext("GRID_SIZE", ctx);
@@ -549,9 +549,9 @@ const peqStage = (bands, extra = {}) => {
     try { vm.runInContext(fs.readFileSync(path.join(ROOT, f), "utf8"), jctx, { filename: f }); }
     catch (e) { console.log(`  (load ${f}: ${e.message?.slice(0, 80)} — continuing)`); }
   };
-  loadJs("js/targets-and-state.js");
-  loadJs("js/brir-fft-and-parsers.js");
-  loadJs("js/mushra-loudness-and-generation.js");
+  loadJs("tests/reference/targets-and-state.js");
+  loadJs("tests/reference/brir-fft-and-parsers.js");
+  loadJs("tests/reference/mushra-loudness-and-generation.js");
   // js/peq-workbench.js deleted in R7 (handlers in ui-core peq_handlers.rs);
   // findMainCorrectionsRange is transcribed inline at its use site below.
   const jfn = (name) => vm.runInContext(name, jctx);
@@ -1231,12 +1231,12 @@ const peqStage = (bands, extra = {}) => {
     return xa3.live_effective_meter_fps(e.p, e.len, ps ? 1 : 0, charging == null ? -1 : (charging ? 1 : 0));
   };
   try {
-    vm.runInContext(fs.readFileSync(path.join(ROOT, "js", "targets-and-state.js"), "utf8"), L, { filename: "js/targets-and-state.js" });
+    vm.runInContext(fs.readFileSync(path.join(ROOT, "tests", "reference", "targets-and-state.js"), "utf8"), L, { filename: "js/targets-and-state.js" });
   } catch (e) {
     console.log(`  (load targets-and-state.js: ${e.message?.slice(0, 120)} — continuing)`);
   }
   try {
-    vm.runInContext(fs.readFileSync(path.join(ROOT, "js", "live-routing.js"), "utf8"), L, { filename: "js/live-routing.js" });
+    vm.runInContext(fs.readFileSync(path.join(ROOT, "tests", "reference", "live-routing.js"), "utf8"), L, { filename: "js/live-routing.js" });
   } catch (e) {
     console.log(`  (load live-routing.js: ${e.message?.slice(0, 120)} — continuing)`);
   }

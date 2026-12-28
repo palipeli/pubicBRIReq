@@ -15,7 +15,7 @@ use web_sys::{
     CanvasRenderingContext2d, Element, HtmlCanvasElement, HtmlElement, Path2d, Window,
 };
 
-use crate::{dom, peq};
+use crate::{app::quick, dom, peq};
 
 pub const PAD_TOP: f64 = 28.0;
 pub const PAD_RIGHT: f64 = 20.0;
@@ -171,15 +171,24 @@ pub fn size() -> (f64, f64) {
     SIZE_CACHE.with(|c| c.borrow().as_ref().map_or((0.0, 0.0), |(_, w, h)| (*w, *h)))
 }
 
-pub fn freq_range(window: &Window) -> (f64, f64) {
-    (state_num(window, "fMin", 20.0), state_num(window, "fMax", 20000.0))
+pub fn freq_range() -> (f64, f64) {
+    quick::state(|s| (s.f_min(), s.f_max())).unwrap_or((20.0, 20000.0))
+}
+
+thread_local!(static LIGHT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) });
+
+/// The theme changed (`theme.rs`).
+pub fn set_light(light: bool) {
+    LIGHT.set(Some(light));
 }
 
 pub fn is_light(window: &Window) -> bool {
-    window
-        .document()
-        .and_then(|d| d.document_element())
-        .is_some_and(|r| dom::attr(&r, "data-theme") == "light")
+    LIGHT.get().unwrap_or_else(|| {
+        let root = window.document().and_then(|d| d.document_element());
+        let light = root.is_some_and(|r| dom::attr(&r, "data-theme") == "light");
+        LIGHT.set(Some(light));
+        light
+    })
 }
 
 /// Fill (top, middle, bottom) and contour of the playback spectrum.

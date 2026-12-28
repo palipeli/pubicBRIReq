@@ -149,19 +149,16 @@ impl Preview {
     }
 
     /// The two room targets that are filters rather than datasets
-    /// (as in js/ash-synthesis.js).
-    async fn local_target(&self, key: &str) -> Option<Vec<f64>> {
-        let shelves: [(&str, f64, f64, f64); 2] = match key {
-            "bk1974" => [("ls", 120.0, 2.5, 0.707), ("hs", 4000.0, -2.0, 0.45)],
-            "tilt1db" => [("ls", 250.0, 3.0, 0.45), ("hs", 4000.0, -3.0, 0.45)],
+    /// (as in app/ash_synth.rs).
+    fn local_target(&self, key: &str) -> Option<Vec<f64>> {
+        let shelves: [(i32, f64, f64, f64); 2] = match key {
+            "bk1974" => [(1, 120.0, 2.5, 0.707), (2, 4000.0, -2.0, 0.45)],
+            "tilt1db" => [(1, 250.0, 3.0, 0.45), (2, 4000.0, -3.0, 0.45)],
             _ => return None,
         };
         let mut curve = vec![0.0; POINTS];
         for (kind, f0, gain, q) in shelves {
-            let c = self
-                .call("computeBiquadCoeffs", &[kind.into(), f0.into(), gain.into(), q.into(), FS.into()])
-                .await?;
-            let k = ["b0", "b1", "b2", "a1", "a2"].map(|n| dom::reflect_get(&c, n).as_f64().unwrap_or(0.0));
+            let k = ash_core::analyzer::design_biquad_rbj(kind, f0, gain, q, FS);
             for (i, v) in curve.iter_mut().enumerate() {
                 *v += db(biquad_power(&k, freq(i)));
             }
@@ -171,7 +168,7 @@ impl Preview {
 
     async fn response(&self, kind: &str, key: &str) -> Option<Vec<f64>> {
         let curve = match kind {
-            "room" if key == "bk1974" || key == "tilt1db" => self.local_target(key).await?,
+            "room" if key == "bk1974" || key == "tilt1db" => self.local_target(key)?,
             "lf" => {
                 if key == "none" {
                     return None;

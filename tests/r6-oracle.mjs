@@ -87,7 +87,7 @@ J.globalThis = J;
 J.self = J;
 vm.createContext(J);
 try {
-  vm.runInContext(fs.readFileSync(path.join(ROOT, "js", "briq-surround.js"), "utf8"), J, { filename: "js/briq-surround.js" });
+  vm.runInContext(fs.readFileSync(path.join(ROOT, "tests", "reference", "briq-surround.js"), "utf8"), J, { filename: "js/briq-surround.js" });
 } catch (e) {
   console.log(`  (load briq-surround.js: ${e.message?.slice(0, 100)} — continuing)`);
 }

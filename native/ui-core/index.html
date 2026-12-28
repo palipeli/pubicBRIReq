@@ -22,8 +22,8 @@
     <!-- wasm-opt needs explicit feature enables for rustc's bulk-memory
          output (trunk passes none by default; same flag set as the
          scalar app-core build in native/mybrir/build.sh). -->
-    <link data-trunk rel="rust" data-bin="ui-core" data-wasm-opt="z"
-      data-wasm-opt-params="--enable-bulk-memory --enable-bulk-memory-opt --enable-sign-ext --enable-nontrapping-float-to-int --enable-mutable-globals --enable-multivalue --enable-reference-types" />
+    <link data-trunk rel="rust" data-bin="ui-core" data-wasm-opt="3"
+      data-wasm-opt-params="--enable-simd --enable-bulk-memory --enable-bulk-memory-opt --enable-sign-ext --enable-nontrapping-float-to-int --enable-mutable-globals --enable-multivalue --enable-reference-types" />
   </head>
   <body></body>
 </html>

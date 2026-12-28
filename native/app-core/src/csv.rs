@@ -59,7 +59,7 @@ pub fn csv_json(text: &str, wanted: &str) -> String {
 
 /// The JSON is made once and kept between the two calls of `appCallText` (size,
 /// then text).
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn csv_rows_json(text_ptr: usize, text_len: i32, wanted_ptr: usize, wanted_len: i32, out_ptr: usize, out_cap: i32) -> i32 {
     static mut LAST: String = String::new();
     // SAFETY: WASM without threads.

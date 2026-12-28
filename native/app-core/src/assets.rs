@@ -255,8 +255,17 @@ fn write_json<F: FnOnce() -> Result<String, rkyv::rancor::Error>>(
     bytes.len() as i32
 }
 
+/// The rooms, and the listeners by dataset (dummy heads or human), as JSON.
+pub fn spaces_text() -> Option<String> {
+    catalog().ok().map(|c| spaces_to_json(&c))
+}
+
+pub fn datasets_text(human: bool) -> Option<String> {
+    catalog().ok().map(|c| datasets_to_json(if human { &c.human } else { &c.dummy }))
+}
+
 /// kind: unused placeholder for future filtered queries (0 = all spaces).
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn catalog_spaces_json(out_ptr: usize, out_cap: i32) -> i32 {
     write_json(
         || Ok(spaces_to_json(&catalog()?)),
@@ -266,7 +275,7 @@ pub extern "C" fn catalog_spaces_json(out_ptr: usize, out_cap: i32) -> i32 {
 }
 
 /// kind: 0 = dummy datasets, 1 = human datasets.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn catalog_datasets_json(kind: i32, out_ptr: usize, out_cap: i32) -> i32 {
     write_json(
         || {
@@ -278,7 +287,7 @@ pub extern "C" fn catalog_datasets_json(kind: i32, out_ptr: usize, out_cap: i32)
     )
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn targets_json(out_ptr: usize, out_cap: i32) -> i32 {
     write_json(|| Ok(targets_to_json(&targets()?)), out_ptr, out_cap)
 }

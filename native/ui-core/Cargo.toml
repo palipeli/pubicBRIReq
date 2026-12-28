@@ -10,11 +10,22 @@ path = "src/main.rs"
 
 [dependencies]
 leptos.workspace = true
+app-core = { path = "../app-core", default-features = false }
+briq = { path = "../briq", default-features = false, features = ["wasm_simd"] }
+ash-host = { path = "../ash-host" }
+briq-surround = { path = "../briq-surround", default-features = false }
+ash-core = { path = "../ash-core", default-features = false, features = ["wasm_simd"] }
 serde.workspace = true
 serde_json.workspace = true
 wasm-bindgen.workspace = true
 wasm-bindgen-futures.workspace = true
 js-sys.workspace = true
-web-sys = { workspace = true, features = ["Event", "EventInit", "MutationObserver", "MutationObserverInit", "Path2d", "HtmlSelectElement", "CanvasGradient", "CssStyleDeclaration", "DomRect", "Blob", "BlobPropertyBag", "MessageChannel", "MessagePort"] }
+rexie.workspace = true
+wide.workspace = true
+web-sys = { workspace = true, features = ["Event", "EventInit", "MutationObserver", "MutationObserverInit", "Path2d", "HtmlSelectElement", "CanvasGradient", "CssStyleDeclaration", "DomRect", "Blob", "BlobPropertyBag", "MessageChannel", "MessagePort", "Performance", "AnalyserNode", "AudioNode", "BaseAudioContext"] }
+gloo-timers = { version = "0.4.1", features = ["futures"] }
+gloo-events = "0.3.1"
+futures-util = { version = "0.3.34", default-features = false, features = ["std", "async-await", "async-await-macro", "channel"] }
+futures-channel = "0.3.34"
 
 # Release profile lives in the workspace root (native/Cargo.toml).

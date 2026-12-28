@@ -2,7 +2,7 @@
 //! binaural fold run in a worker (`native/spatial`) that exists only while a
 //! track is loaded; a small audio worklet plays its blocks into the EffeTune
 //! chain, whose own BRIR stages are bypassed meanwhile (`__spatialPlaying`,
-//! js/audio-engine.js).
+//! app/engine.rs).
 
 mod model;
 mod scene;
@@ -83,7 +83,6 @@ struct Spatial {
     seeking: Cell<bool>,
     /// Moments of the block being heard: when to show them (page clock, ms).
     moments: RefCell<VecDeque<(f64, Vec<f32>)>>,
-    module: RefCell<JsValue>,
     /// HRIR pairs of a listener, at 44.1 kHz.
     pairs: RefCell<Option<(String, Vec<f32>)>>,
     scene: RefCell<Option<Scene>>,
@@ -471,28 +470,8 @@ impl Spatial {
     /// The listener's HRIRs in the twelve directions, from the grid that
     /// Virtual Surround uses too.
     async fn read_pairs(&self) -> Result<Vec<f32>, JsValue> {
-        let mut grid = self.call("getUpmix71GridIfReady", &[]);
-        if !grid.is_object() {
-            self.status("Preparing the listener's HRIRs…");
-            grid = self.wait("buildUpmix71GridBackground", &[]).await?;
-        }
-        if !grid.is_object() {
-            return Err("The listener's HRIRs are not available. Pick a listener in the Room drawer, then play again.".into());
-        }
-        let mut pairs = Vec::new();
-        for (azimuth, elevation) in model::DIRECTIONS {
-            let row = Array::from(&reflect_get(&grid, &(((elevation + 60.0) / 5.0).round() as u32).to_string()));
-            // The grid counts counterclockwise.
-            let cell = row.get((-azimuth).rem_euclid(360.0) as u32 / 5);
-            for ear in ["L", "R"] {
-                let ir = Float32Array::new(&reflect_get(&cell, ear)).to_vec();
-                pairs.extend(ir);
-            }
-        }
-        if pairs.is_empty() || pairs.len() % 24 != 0 {
-            return Err("The HRIR grid is incomplete.".into());
-        }
-        self.bridge("releaseHrirGrid", &[]);
+        self.status("Preparing the listener's HRIRs…");
+        let pairs = crate::app::surround::hrirs(&model::DIRECTIONS).await?.to_vec();
         Ok(pairs)
     }
 
@@ -630,7 +609,7 @@ impl Spatial {
 
     fn new_worker(self: &Rc<Self>, on_message: impl Fn(&Rc<Self>, &JsValue, JsValue) + 'static) -> Result<JsValue, JsValue> {
         let class: js_sys::Function = reflect_get(&self.js(), "Worker").dyn_into()?;
-        let worker = js_sys::Reflect::construct(&class, &Array::of1(&self.asset("js/spatial-worker.js").into()))?;
+        let worker = js_sys::Reflect::construct(&class, &Array::of2(&self.asset("js/worker.js").into(), &object(&[("name", "spatial".into())])))?;
         let (a, w) = (self.clone(), worker.clone());
         let on = Closure::<dyn FnMut(JsValue)>::new(move |e: JsValue| {
             let data = reflect_get(&e, "data");
@@ -705,11 +684,7 @@ impl Spatial {
         call_method(&self.bridge("getAudioEl", &[]), "pause", &[]);
         self.call("stopUpmix71McTransport", &[]);
         let irs = self.speaker_set().await?;
-        if *self.module.borrow() != ctx {
-            let added = call_method(&reflect_get(&ctx, "audioWorklet"), "addModule", &[self.asset("js/spatial-worklet.js").into()]);
-            settle(added.unwrap_or(JsValue::UNDEFINED)).await?;
-            self.module.replace(ctx.clone());
-        }
+        crate::app::add_worklet(&crate::js::J(ctx.clone())).await?;
         if session != self.session.get() {
             return Ok(());
         }
@@ -1956,7 +1931,6 @@ pub fn init(window: &Window) {
         duration: Cell::new(0.0),
         seeking: Cell::new(false),
         moments: RefCell::default(),
-        module: RefCell::new(JsValue::NULL),
         pairs: RefCell::default(),
         scene: RefCell::new(Scene::new(room, sound, bars)),
         selected: Cell::new(0),

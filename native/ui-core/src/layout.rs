@@ -11,6 +11,13 @@ use web_sys::{Document, Element, HtmlElement, MutationObserver, MutationObserver
 
 use crate::dom::{self, attr, each, set_hidden};
 
+thread_local!(static TAB: std::cell::RefCell<String> = std::cell::RefCell::new("analyze".into()));
+
+/// Whether the tab `id` is shown.
+pub fn tab_is(id: &str) -> bool {
+    TAB.with_borrow(|t| t == id)
+}
+
 const TAB_KEY: &str = "biriUiActiveTab";
 const DRAWER_KEY: &str = "mybrirOpenDrawers";
 const NARROW: &str = "(max-width: 1023px)";
@@ -219,6 +226,7 @@ fn activate_tab(layout: &Shared, saved: &str, focus_button: bool) {
         let shown = attr(&panel, "data-ui-tab-panel").split_whitespace().any(|t| t == id);
         set_hidden(&panel, !shown);
     }
+    TAB.set(id.to_string());
     dom::reflect_set(&dom::window_js(&window), "__uiActiveTab", &JsValue::from_str(id));
     if let Some(app) = dom::by_id(&doc, "app") {
         let _ = app.set_attribute("data-tab", id);

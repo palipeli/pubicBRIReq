@@ -80,10 +80,17 @@ def main():
                 page.evaluate("document.getElementById('uiTabBtn-mushra').click()")
                 page.click("#mushraGenerateBtn")
                 page.wait_for_function("document.querySelectorAll('#mushraStudioSection input[type=range]').length >= 8", timeout=90000)
-                # Test scores: the hidden reference first, the anchor last.
+                # Test scores: the hidden reference first, the anchor last. The names show only
+                # after revealing, so the blind titles are put back for the picture.
+                page.click("#mushraRevealBtn")
                 page.evaluate("""() => { const rest = [81, 72, 57, 47, 41, 38, 33, 29, 24, 18]; let n = 0;
-                    for (const s of mushraState.stimuli) s.score = /Hidden Reference/.test(s.name) ? 94 : /Anchor/.test(s.name) ? 4 : rest[n++ % 10];
-                    renderMushraDeck(); }""")
+                    document.querySelectorAll('#mushraDeckGrid .lg-subcard').forEach((card, i) => {
+                      const title = card.querySelector('.truncate'), name = title.textContent, slider = card.querySelector('input[type=range]');
+                      slider.value = /Hidden Reference/.test(name) ? 94 : /Anchor/.test(name) ? 4 : rest[n++ % 10];
+                      slider.dispatchEvent(new Event('input', { bubbles: true }));
+                      title.textContent = 'Blind Stimulus ' + 'ABCDEFGHIJKL'[i];
+                      card.querySelector('p')?.remove();
+                    }); }""")
                 shot("mushra-deck.webp")
                 page.click("#mushraRevealBtn")
                 page.wait_for_timeout(500)

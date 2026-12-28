@@ -16,7 +16,7 @@ NAMES = {"app-specific tag 16": "V8+WASM", "app-specific tag 14": "PartitionAllo
          "untagged (VM_ALLOCATE)": "untagged"}
 
 
-CORE = "Math.round(ashMainCoreState.ex.memory.buffer.byteLength / 104857.6) / 10"
+CORE = "Math.round((ashMainCoreState.ex?.memory.buffer.byteLength ?? 0) / 104857.6) / 10"
 
 
 def cdp_engines(cdp):

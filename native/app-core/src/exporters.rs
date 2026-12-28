@@ -128,7 +128,7 @@ pub fn export_preset(preset: Option<&Value>, timestamp_ms: i64) -> PresetExport 
     PresetExport { preset: obj, filename, wet_levels }
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn preset_export_json(
     preset_ptr: usize,
     preset_len: i32,
@@ -247,7 +247,7 @@ pub fn export_apo(preset: Option<&Value>, overlay: &Value) -> String {
     lines.join("\n")
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn apo_export_text(
     preset_ptr: usize,
     preset_len: i32,
@@ -283,7 +283,7 @@ pub fn export_csv(freqs: &[f64], curves: [&[f64]; 7]) -> String {
     s
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub extern "C" fn csv_export_text(
     freq_ptr: usize,

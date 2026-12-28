@@ -26,7 +26,7 @@ const seedCatalog = JSON.parse(
 const expectedSpaces = seedCatalog.spaces;
 const expectedTuples = { dummy: seedCatalog.dummy, human: seedCatalog.human };
 
-const tsSrc = fs.readFileSync(path.join(ROOT, "js", "targets-and-state.js"), "utf8");
+const tsSrc = fs.readFileSync(path.join(ROOT, "tests", "reference", "targets-and-state.js"), "utf8");
 function extractLiteral(anchor) {
   const start = tsSrc.indexOf(anchor);
   let i = tsSrc.indexOf("{", start);

@@ -8,7 +8,10 @@ description = "Virtual-7.1 upmix + binaural fold core (rustfft, AudioWorklet WAS
 crate-type = ["cdylib", "rlib"]
 
 [features]
-default = []
+default = ["ffi"]
+# The flat extern "C" surface and the allocator of the standalone binary. Off when
+# another crate (ui-core) links this one as a library.
+ffi = []
 wasm_simd = ["rustfft/wasm_simd", "realfft/wasm_simd"]
 
 [dependencies]

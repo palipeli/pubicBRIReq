@@ -13,7 +13,7 @@ wasm-bindgen-futures.workspace = true
 js-sys.workspace = true
 web-sys = { workspace = true, features = [
     "DedicatedWorkerGlobalScope", "ErrorEvent", "Event", "MessageChannel", "MessageEvent",
-    "MessagePort", "Response", "Window", "Worker",
+    "MessagePort", "Response", "Window", "Worker", "WorkerOptions",
 ] }
 
 # Release profile lives in the workspace root (native/Cargo.toml).

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Virtual-7.1 upmix gates (experimental, js/briq-surround.js):
+"""Virtual-7.1 upmix gates (experimental, native/ui-core/src/app/surround.rs):
   1. WASM worklet stage vs WebAudio mirror stage offline-equivalence
      (RMS residual must be <= -80 dB rel, settled-parameter renders).
   2. UI smoke: enable with synthetic test HRTFs -> stage wired, BRIR bypass
@@ -130,7 +130,7 @@ async () => {
 
 ORACLE_JS = r"""
 async () => {
-  // E-APO semantics oracle: direct time-domain convolution of the js/briq-surround.js
+  // E-APO semantics oracle: direct time-domain convolution of the native/ui-core/src/app/surround.rs
   // routing (window.__upmix71.routingInfo) vs mirror + WASM stage renders.
   const fs = 48000, len = 4096, TAPS = 256;
   const floats = new Float32Array(16 * TAPS);
@@ -395,7 +395,7 @@ async () => {
   };
   const main = mk(100, 112, 1.0);
   const neigh = mk(104, 118, 0.9);
-  const out = window.__upmix71.blendNeighborPair(main, neigh, 0.4, fs);
+  const out = await window.__upmix71.blendNeighborPair(main, neigh, 0.4, fs);
   const peakOf = (a) => { let p = 0, v = -1; for (let i = 0; i < 480; i++) { const x = Math.abs(a[i]); if (x > v) { v = x; p = i; } } return p; };
   const energy = (a) => { let e = 0; for (const v of a) e += v * v; return e; };
   return {
@@ -470,7 +470,7 @@ async () => {
   const params = window.__upmix71.computeParams(fs, TAPS);
   const offExpM = new OfflineAudioContext(2, len, fs);
   const expanded = await render(window.__upmix71.buildMirrorStage(offExpM, window.__upmix71.buffersFromFloats(offExpM, floats, TAPS), params));
-  const collapsedInfo = window.__upmix71.getStageRenderData({ floats, taps: TAPS, rate: fs, key: "test-collapse" });
+  const collapsedInfo = await window.__upmix71.getStageRenderData({ floats, taps: TAPS, rate: fs, key: "test-collapse" });
   const offColM = new OfflineAudioContext(2, len, fs);
   const collapsedMirror = await render(window.__upmix71.buildMirrorStage(offColM, window.__upmix71.buffersFromFloats(offColM, collapsedInfo.floats, collapsedInfo.taps), collapsedInfo.params));
   let collapsedWasmRel = null, collapsedWasmErr = null;
@@ -506,7 +506,7 @@ async () => {
       calFloats[base + pk] += (ipsiEar[s] === -1 || ipsiEar[s] === ear) ? 1.0 : 0.35;
     }
   }
-  const calib = window.__upmix71.computeCalibTrims({ floats: calFloats, taps: 1024, rate: fs });
+  const calib = await window.__upmix71.computeCalibTrims({ floats: calFloats, taps: 1024, rate: fs });
   const aligned = [0, 1, 2, 4, 5, 6, 7].map((s) => calib.peaks[s] + calib.trims[s]);
   const spread = Math.max(...aligned) - Math.min(...aligned);
 
@@ -692,7 +692,7 @@ async () => {
   };
   const offExp = new OfflineAudioContext(2, len, fs);
   const expanded = await render(window.__upmix71.buildMirrorStage(offExp, window.__upmix71.buffersFromFloats(offExp, floats, TAPS), params));
-  const collapsedInfo = window.__upmix71.getStageRenderData({ floats, taps: TAPS, rate: fs, key: "test-lfe" });
+  const collapsedInfo = await window.__upmix71.getStageRenderData({ floats, taps: TAPS, rate: fs, key: "test-lfe" });
   const offCol = new OfflineAudioContext(2, len, fs);
   const collapsed = await render(window.__upmix71.buildMirrorStage(offCol, window.__upmix71.buffersFromFloats(offCol, collapsedInfo.floats, collapsedInfo.taps), collapsedInfo.params));
   let wasmRel = null, wasmErr = null;
@@ -772,15 +772,6 @@ async () => {
     info: window.__upmix71.stageInfo(),
   };
   const offProbe = await probeRms("off");
-  // Mirror backend through the same realtime wiring.
-  window.__forceWebAudioEngine = true;
-  document.getElementById("upmix71EnableBtn").click();
-  await new Promise(r => setTimeout(r, 2500));
-  const mirrorInfo = window.__upmix71.stageInfo();
-  const mirrorProbe = await probeRms("mirror");
-  document.getElementById("upmix71EnableBtn").click();
-  await new Promise(r => setTimeout(r, 800));
-  window.__forceWebAudioEngine = false;
   // Room-BRIR mode: 4096-tap synthetic set through the partitioned WASM engine.
   const BTAPS = 4096;
   const bfloats = new Float32Array(16 * BTAPS);
@@ -837,21 +828,18 @@ async () => {
   const presetDomGainEdit = { sl: state.upmix71.channels.SL.gainDb, sel: presetSel.value, method: state.upmix71.method };
   await pickPreset("reference");
   const presetDom = { tslike: presetDomTslike, reference: presetDomRef, gainEdit: presetDomGainEdit };
-  // Prep gate: with nothing prepared, ON must fail fast with ZERO synthesis
-  // or grid-build calls (toggling never triggers generation).
-  window.__upmix71.setPrepBlocked(true);
-  upmix71TestHrirs = null; upmix71GridCache = null; upmix71FloatCache = null; upmix71IrCache = null;
-  upmix71BrirSetData = null; state.upmix71.source = "hrir"; state.upmix71.brirSetMeta = null;
-  let synthCalls = 0, gridCalls = 0;
-  const origSynth = synthesizeAsh4chBrir, origGrid = buildAshHrirGridDataset;
-  synthesizeAsh4chBrir = async (...a) => { synthCalls++; return origSynth(...a); };
-  buildAshHrirGridDataset = async (...a) => { gridCalls++; return origGrid(...a); };
+  // Prep gate: with nothing prepared (no HRTF set, datasets unreachable), ON must fail
+  // without a generation: no new BRIR and no generation workers.
+  window.__upmix71.setTestHrirs(null);
+  state.upmix71.source = "hrir"; state.upmix71.brirSetMeta = null;
+  let workers = 0;
+  const RealWorker = Worker, before = state.brirRawChannels;
+  window.Worker = class extends RealWorker { constructor(...a) { super(...a); if (a[1]?.name === "ash") workers++; } };
   document.getElementById("upmix71EnableBtn").click();
   await new Promise(r => setTimeout(r, 1500));
-  const gate = { enabled: state.upmix71.enabled, synthCalls, gridCalls };
-  synthesizeAsh4chBrir = origSynth; buildAshHrirGridDataset = origGrid;
-  window.__upmix71.setPrepBlocked(false);
-  return { on, off, onProbe, offProbe, mirrorInfo, mirrorProbe, brirInfo, brirProbe, gate, dfGraph, presetDom };
+  const gate = { enabled: state.upmix71.enabled, workers, sameBrir: state.brirRawChannels === before };
+  window.Worker = RealWorker;
+  return { on, off, onProbe, offProbe, brirInfo, brirProbe, gate, dfGraph, presetDom };
 }
 """
 
@@ -870,9 +858,10 @@ def main():
             ])
             page = browser.new_page()
             page.on("pageerror", lambda e: errors.append(str(e)))
+            page.route(lambda url: not url.startswith(f"http://127.0.0.1:{PORT}/"), lambda r: r.abort())
             page.goto(URL, wait_until="domcontentloaded")
             page.wait_for_timeout(4000)
-            page.evaluate("document.querySelector('.intro-x')?.click()")
+            page.add_script_tag(path=os.path.join(ROOT, "tests/reference/surround-stage.js"))
             res = page.evaluate(RENDER_JS)
             print(f"wasm-vs-mirror: {res}")
             oracle = page.evaluate(ORACLE_JS)
@@ -891,11 +880,6 @@ def main():
             print(f"blend: {blend}")
             collapse_eff = page.evaluate(COLLAPSE_EFF_JS)
             print(f"collapse/efficient/calibration: {collapse_eff}")
-            try:
-                diag = page.evaluate("window.__upmix71.diagnoseCenter()")
-                print(f"center-diagnostic: {diag}")
-            except Exception as e:
-                print(f"center-diagnostic unavailable: {e}")
             loc = page.evaluate(LOCALIZE_JS)
             print(f"localize: {loc}")
             ui = page.evaluate(UI_JS)
@@ -921,11 +905,9 @@ def main():
         fails.append(f"channel rows = {on['rows']}, expected 8")
     if ui["off"]["enabled"]:
         fails.append("disable smoke failed: still enabled")
-    for key in ("onProbe", "offProbe", "mirrorProbe", "brirProbe"):
+    for key in ("onProbe", "offProbe", "brirProbe"):
         if not (ui[key]["rms"] > 0.02):
             fails.append(f"realtime audio silent at {key}: rms={ui[key]['rms']}")
-    if ui["mirrorInfo"]["backend"] != "mirror":
-        fails.append(f"forced mirror backend not selected: {ui['mirrorInfo']}")
     if ui["brirInfo"]["backend"] != "wasm" or not ui["brirInfo"].get("collapsed") or not (4096 <= ui["brirInfo"]["taps"] <= 4118):
         fails.append(f"BRIR mode backend/collapsed/taps wrong: {ui['brirInfo']}")
     expect_conv = {-180: 180, -135: 135, -90: 90, -30: 30, 0: 0, 30: 330, 90: 270, 135: 225, 180: 180}
@@ -942,7 +924,7 @@ def main():
     if pd.get("gainEdit") != {"sl": -4, "sel": "reference", "method": "A"}:
         fails.append(f"gain edit after preset re-applied/reset preset (toast regression): {pd.get('gainEdit')}")
     gate = ui.get("gate", {})
-    if gate.get("enabled") or gate.get("synthCalls") != 0 or gate.get("gridCalls") != 0:
+    if gate.get("enabled") is not False or gate.get("workers") != 0 or not gate.get("sameBrir"):
         fails.append(f"prep gate failed (toggle triggered generation or enabled unprepared): {gate}")
     for spk, m in loc.items():
         if not (m["ipsiPk"] > m["contraPk"] * 1.3 and m["ipsiAt"] < m["contraAt"]):

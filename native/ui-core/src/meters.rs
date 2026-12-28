@@ -1,14 +1,13 @@
 //! Player-bar level meters: bars and dB readouts on one small canvas over
 //! their (static) tracks and labels, so a meter frame changes no styles, no
-//! text and no layout. `js/audio-engine.js` calls
-//! `window.drawPlayerMeters(analyserL, analyserR, show, repaintText)` from the
-//! meter tick; it returns the higher peak. `window.analyserPeak(analyser)` is
-//! the Live tab's input level.
+//! text and no layout. The meter tick in `app/engine.rs` calls `draw`.
+
+use std::cell::RefCell;
 
 use wasm_bindgen::prelude::*;
-use web_sys::{CanvasGradient, CanvasRenderingContext2d, HtmlCanvasElement, HtmlElement, Window};
+use web_sys::{AnalyserNode, CanvasGradient, CanvasRenderingContext2d, HtmlCanvasElement, HtmlElement, Window};
 
-use crate::{dom, graph_render as graph};
+use crate::{app::{quick, simd}, dom, graph_render as graph};
 
 const FLOOR_DB: f64 = -60.0;
 const COLOURS: [[&str; 3]; 2] = [["#34d399", "#67e8f9", "#fcd34d"], ["#34d399", "#fdba74", "#fb7185"]];
@@ -25,27 +24,14 @@ fn readout(db: f64) -> String {
 
 /// Highest absolute sample an analyser holds.
 #[derive(Default)]
-struct PeakReader {
-    js: Option<js_sys::Float32Array>,
-    samples: Vec<f32>,
-}
+struct PeakReader(Vec<f32>);
 
 impl PeakReader {
-    fn read(&mut self, analyser: &JsValue) -> f64 {
-        let size = dom::reflect_get(analyser, "fftSize").as_f64().unwrap_or(0.0) as u32;
-        if self.js.as_ref().map(|b| b.length()) != Some(size) {
-            self.js = Some(js_sys::Float32Array::new_with_length(size));
-            self.samples.resize(size as usize, 0.0);
-        }
-        let Some(js) = &self.js else { return 0.0 };
-        dom::call_method(analyser, "getFloatTimeDomainData", &[js.into()]);
-        js.copy_to(&mut self.samples);
-        peak(&self.samples)
+    fn read(&mut self, analyser: &AnalyserNode) -> f64 {
+        self.0.resize(analyser.fft_size() as usize, 0.0);
+        analyser.get_float_time_domain_data(&mut self.0);
+        f64::from(simd::peak(&self.0))
     }
-}
-
-fn peak(samples: &[f32]) -> f64 {
-    samples.iter().fold(0.0f32, |p, s| p.max(s.abs())) as f64
 }
 
 struct Row {
@@ -197,31 +183,45 @@ impl Ring {
     }
 }
 
-pub fn init(window: &Window) {
-    let win = dom::window_js(window);
-    let mut reader = PeakReader::default();
-    let peak_of = Closure::wrap(Box::new(move |analyser: JsValue| reader.read(&analyser)) as Box<dyn FnMut(JsValue) -> f64>);
-    dom::reflect_set(&win, "analyserPeak", peak_of.as_ref());
-    peak_of.forget();
+struct Panel {
+    window: Window,
+    meters: Option<Meters>,
+    ring: Option<Ring>,
+    reader: PeakReader,
+}
 
+thread_local!(static PANEL: RefCell<Option<Panel>> = const { RefCell::new(None) });
+
+/// One frame of the player bar's meters; returns the higher peak.
+pub fn draw(analysers: [Option<&AnalyserNode>; 2], show: bool, repaint_text: bool) -> f64 {
+    PANEL.with_borrow_mut(|p| {
+        let Some(p) = p else { return 0.0 };
+        let peaks = analysers.map(|a| a.map_or(0.0, |a| p.reader.read(a)));
+        if let (true, Some(m)) = (show, &mut p.meters) {
+            m.frame(&p.window, peaks, repaint_text);
+        }
+        if let (Some(ring), true) = (&mut p.ring, quick::spatial_playing()) {
+            ring.step(js_sys::Date::now());
+        }
+        peaks[0].max(peaks[1])
+    })
+}
+
+/// The input level of the Live tab.
+pub fn peak(analyser: &AnalyserNode) -> f64 {
+    PANEL.with_borrow_mut(|p| p.as_mut().map_or(0.0, |p| p.reader.read(analyser)))
+}
+
+pub fn init(window: &Window) {
     let mut meters = Meters::new(window);
     if let Some(m) = &mut meters {
         m.frame(window, [0.0; 2], true);
     }
-    let (w, mut reader) = (window.clone(), PeakReader::default());
-    let (mut ring, js) = (Ring::new(window), win.clone());
-    let draw = Closure::wrap(Box::new(move |left: JsValue, right: JsValue, show: bool, repaint_text: bool| {
-        let peaks = [reader.read(&left), reader.read(&right)];
-        if let (true, Some(m)) = (show, &mut meters) {
-            m.frame(&w, peaks, repaint_text);
-        }
-        if let (Some(ring), true) = (&mut ring, dom::bool_prop(&js, "__spatialPlaying")) {
-            ring.step(js_sys::Date::now());
-        }
-        peaks[0].max(peaks[1])
-    }) as Box<dyn FnMut(JsValue, JsValue, bool, bool) -> f64>);
-    dom::reflect_set(&win, "drawPlayerMeters", draw.as_ref());
-    draw.forget();
+    PANEL.set(Some(Panel { window: window.clone(), meters, ring: Ring::new(window), reader: PeakReader::default() }));
+    // For the console and the tests.
+    let read = Closure::wrap(Box::new(|analyser: AnalyserNode| peak(&analyser)) as Box<dyn FnMut(AnalyserNode) -> f64>);
+    dom::reflect_set(&dom::window_js(window), "analyserPeak", read.as_ref());
+    read.forget();
 }
 
 #[cfg(test)]
@@ -241,7 +241,7 @@ mod tests {
         assert_eq!(level(1.0), (0.0, 1.0));
         assert_eq!(level(0.0), (-96.0, 0.0));
         assert!((level(0.0316227766).1 - 0.5).abs() < 1e-6);
-        assert_eq!(peak(&[0.25, -0.75, 0.5]), 0.75);
+        
         assert_eq!(readout(level(0.5).0), "-6.0");
         assert_eq!(readout(level(0.0).0), "-∞");
     }

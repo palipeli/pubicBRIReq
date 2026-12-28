@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""R1 rexie IDB gate: the wasm-bindgen artifact in vendor/app-core/idb/
-must interoperate with the existing JS IndexedDB layer (same database
+"""R1 rexie IDB gate: the page's store (ui-core app/persist.rs)
+keeps the layout of earlier versions (same database
 `pubicBriqPersistV1`, stores kv/files/brirBlobs) — writes via rexie are
 readable via raw indexedDB and vice versa.
 
@@ -30,9 +30,8 @@ try:
         page.wait_for_timeout(1500)
         out = page.evaluate("""async () => {
           const r = {};
-          const idb = await import('/vendor/app-core/idb/app_core.js');
-          await idb.default(new URL('/vendor/app-core/idb/app_core_bg.wasm', location.href).href);
-          r.hasApi = ['idb_put','idb_get','idb_delete','idb_clear','idb_get_all_keys'].every(k => typeof idb[k] === 'function');
+          const idb = { idb_put: persistIdbPut, idb_get: persistIdbGet, idb_get_all_keys: persistIdbKeys,
+            idb_delete: (store, key) => persistIdbPut(store, key, null) };
           // rexie write -> raw IDB read
           await idb.idb_put('kv', '__r1probe__', { n: 42, s: 'rexie', arr: [1, 2.5, null] });
           r.rawRead = await new Promise((resolve, reject) => {
@@ -67,13 +66,8 @@ try:
           r.keys = await idb.idb_get_all_keys('kv');
           await idb.idb_delete('kv', '__r1probe__');
           await idb.idb_delete('kv', '__r1probeBuf__');
-          // clear on the (fresh-profile, empty) files store
-          await idb.idb_put('files', '__r1probe__', { x: 1 });
-          await idb.idb_clear('files');
-          r.afterClear = await idb.idb_get('files', '__r1probe__');
           return r;
         }""")
-        check("rexie glue exports api", out.get("hasApi") is True)
         check("rexie write readable via raw IDB",
               out.get("rawRead") == {"n": 42, "s": "rexie", "arr": [1, 2.5, None]}, str(out.get("rawRead")))
         check("raw IDB write readable via rexie", out.get("rexieRead") == {"fromJs": True}, str(out.get("rexieRead")))
@@ -82,7 +76,6 @@ try:
         check("get_all_keys includes probe, excludes deleted",
               "__r1probe__" in (out.get("keys") or []) and "__r1probe2__" not in (out.get("keys") or []),
               str(out.get("keys")))
-        check("clear empties store (null after)", out.get("afterClear") is None, str(out.get("afterClear")))
         check("zero pageerrors", len(errors) == 0, " | ".join(errors[:3]))
         browser.close()
 finally:

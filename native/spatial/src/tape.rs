@@ -5,7 +5,7 @@ use crate::player::BLOCK;
 
 /// Samples per piece.
 pub const PIECE: usize = BLOCK;
-/// Fades at a cut, as js/spatial-worklet.js makes them: 12 ms.
+/// Fades at a cut, as js/worklet.js makes them: 12 ms.
 const FADE_S: f64 = 0.012;
 
 pub struct Tape {

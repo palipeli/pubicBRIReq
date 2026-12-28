@@ -1,51 +1,32 @@
 //! MyBRIR app-logic core (WASM, ABI 1): pure decision/math helpers that
-//! used to live as JS loops in js/undo-redo.js, js/live-routing.js,
-//! js/mushra-loudness-and-generation.js and js/preset-library.js.
-//! Plain extern "C" surface over linear memory (same pattern as the DSP
-//! cores); JS keeps all DOM/device/timer side effects and applies the
-//! decisions returned here.
+//! was once JS. The page (ui-core) links it as a library; the binary with the
+//! extern "C" surface exists for the oracle tests.
 
 // talc dynamic WASM allocator (replaces dlmalloc in the shipped build;
 // host tests keep the system allocator via the cfg).
-#[cfg(all(not(target_feature = "atomics"), target_family = "wasm"))]
+#[cfg(all(feature = "ffi", not(target_feature = "atomics"), target_family = "wasm"))]
 #[global_allocator]
 static TALC: talc::wasm::WasmDynamicTalc = talc::wasm::new_wasm_dynamic_allocator();
 
-// The idb artifact is a separate wasm-bindgen build of this crate; it
-// does not need the 228 KB data archives (queries live in the raw
-// artifact), so exclude them there.
-#[cfg(not(feature = "idb"))]
 pub mod assets;
 
-#[cfg(feature = "idb")]
-mod idb;
-
-// R2 pure ports (behind oracles in tests/r2-oracle.mjs). Excluded from
-// the idb artifact build, which stays a lean rexie-only glue binary.
-#[cfg(not(feature = "idb"))]
+// R2 pure ports (behind oracles in tests/r2-oracle.mjs).
 pub mod corrections;
-#[cfg(not(feature = "idb"))]
 pub mod csv;
-#[cfg(not(feature = "idb"))]
 pub mod graph;
-#[cfg(not(feature = "idb"))]
 pub mod live;
-#[cfg(not(feature = "idb"))]
 pub mod exporters;
-#[cfg(not(feature = "idb"))]
 pub mod mushra;
-#[cfg(not(feature = "idb"))]
 pub mod parsers;
-#[cfg(not(feature = "idb"))]
 pub mod undo;
 pub mod wedge;
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn abi_version() -> u32 {
     1
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn alloc_bytes(n: i32) -> usize {
     let words = (n.max(0) as usize).div_ceil(8);
     let mut v = vec![0u64; words.max(1)];
@@ -54,7 +35,7 @@ pub extern "C" fn alloc_bytes(n: i32) -> usize {
     ptr
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn free_bytes(ptr: usize, n: i32) {
     if ptr == 0 {
         return;
@@ -153,7 +134,7 @@ fn sip_hash128(data: &[u8]) -> [u64; 2] {
 }
 
 /// out: u64[3] = [siphash(prefix 0xa5), siphash(prefix 0x5a), len]
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn hash128(data_ptr: usize, data_len: i32, out_ptr: usize) -> i32 {
     let data = sl_u8_c(data_ptr, n32(data_len));
     let out = sl_u64(out_ptr, 3);
@@ -172,13 +153,13 @@ pub extern "C" fn hash128(data_ptr: usize, data_len: i32, out_ptr: usize) -> i32
 // makeShelfBias / makeBellBias, exact formulas).
 // ---------------------------------------------------------------------------
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn shelf_bias(f: f64, fc: f64, gain_db: f64, is_high: i32) -> f64 {
     let ratio = if is_high != 0 { f / fc } else { fc / f };
     gain_db / (1.0 + ratio.max(1e-4).powf(-2.4))
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn bell_bias(f: f64, f0: f64, gain_db: f64, q: f64) -> f64 {
     // JS: Math.log2(Math.max(1e-4, f) / f0)
     let oct = (f.max(1e-4) / f0).log2();
@@ -195,7 +176,7 @@ pub extern "C" fn bell_bias(f: f64, f0: f64, gain_db: f64, q: f64) -> f64 {
 
 /// maybeAutoSuspendContext gate: returns 1 when the context should be
 /// auto-suspended now.
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn should_auto_suspend(
     ctx_running: i32,
     pref_on: i32,
@@ -222,7 +203,7 @@ pub extern "C" fn should_auto_suspend(
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn b64url_encode(data_ptr: usize, data_len: i32, out_ptr: usize, out_cap: i32) -> i32 {
     let data = sl_u8_c(data_ptr, n32(data_len));
     let cap = n32(out_cap);
@@ -236,7 +217,7 @@ pub extern "C" fn b64url_encode(data_ptr: usize, data_len: i32, out_ptr: usize, 
     encoded.len() as i32
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn b64url_decode(data_ptr: usize, data_len: i32, out_ptr: usize, out_cap: i32) -> i32 {
     let data = sl_u8_c(data_ptr, n32(data_len));
     let cap = n32(out_cap);

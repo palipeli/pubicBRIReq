@@ -18,7 +18,7 @@ results = []
 
 TAP = """async () => {
   const ctx = audioEngine.ctx;
-  await ctx.audioWorklet.addModule('js/recorder-worklet.js?tap');
+  await ctx.audioWorklet.addModule('js/worklet.js?tap');
   const node = new AudioWorkletNode(ctx, 'recorder-capture', { numberOfOutputs: 0 }), ch = new MessageChannel();
   window.__tap = [];
   ch.port1.onmessage = (e) => e.data && __tap.push(e.data);

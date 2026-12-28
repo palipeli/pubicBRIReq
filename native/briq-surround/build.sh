@@ -1,7 +1,7 @@
 #!/bin/sh
 # Build the briq-surround WASM cores (ABI 5, rustfft/realfft) into vendor/briq-surround/.
 # Requires rustup with the wasm32-unknown-unknown target (see rust-toolchain.toml).
-# Variants (selected by js/briq-surround.js: partition variant; both need simd128):
+# Variants (selected by native/ui-core/src/app/surround.rs: partition variant; both need simd128):
 #   briq-surround-128simd.wasm PART=128 +simd128 (low latency)
 #   briq-surround-512.wasm    PART=512 +simd128 (efficient: fewer partitions/MACs,
 #                       +512-sample block latency drained via the core queue)

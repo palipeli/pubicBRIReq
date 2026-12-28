@@ -32,11 +32,3 @@ for p in sorted(glob.glob(os.path.join(ROOT, "vendor", "**", "*.wasm"), recursiv
     wasmtotal += s
     print(f"{s:9d}  {os.path.relpath(p, ROOT)}")
 print(f"{wasmtotal:9d}  TOTAL shipped wasm (budget 2.5 MB = 2,500,000 B)")
-
-print("\n== Boot-shim candidates (platform glue, final R7 target <=250 lines total) ==")
-for rel in ["js/briq-processor.js", "js/ash-worker.js", "js/briq-surround-worklet.js", "js/recorder-worker.js", "js/recorder-worklet.js", "js/spatial-worker.js", "js/spatial-worklet.js"]:
-    p = os.path.join(ROOT, rel)
-    if os.path.exists(p):
-        print(f"{lines(p):6d}  {rel}")
-print("     + inline module init shim in index.html (3 lines) + SW registration block")
-print("     + generated sw.js glue (not hand-written)")

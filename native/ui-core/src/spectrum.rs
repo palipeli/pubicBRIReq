@@ -1,12 +1,11 @@
 //! Playback spectrum of the graph, on a canvas of its own over it: a new
-//! spectrum never redraws the graph. `js/audio-engine.js` calls
-//! `window.drawPlaybackSpectrum(analyser, playing, dtMs)` from the meter tick
-//! (one display rate, one page redraw for both) and with no analyser to clear it.
+//! spectrum never redraws the graph. The meter tick in `app/engine.rs` calls `draw`
+//! (one display rate, one page redraw for both), with no analyser to clear it.
 
 use std::cell::RefCell;
 
 use wasm_bindgen::prelude::*;
-use web_sys::{CanvasGradient, CanvasRenderingContext2d, HtmlCanvasElement, HtmlSelectElement, Window};
+use web_sys::{AnalyserNode, CanvasGradient, CanvasRenderingContext2d, HtmlCanvasElement, HtmlSelectElement, Window};
 
 use crate::{dom, graph_render as graph};
 
@@ -79,7 +78,9 @@ struct Spectrum {
     /// What `bands` was made for: view, detail, bin width, bins.
     key: [f64; 5],
     bands: Option<Bands>,
-    bins_js: Option<js_sys::Float32Array>,
+    window: Option<Window>,
+    /// The analyser read last and its sample rate.
+    source: Option<(AnalyserNode, f64)>,
     bins: Vec<f32>,
     levels: Vec<f32>,
     drawn: Vec<f32>,
@@ -126,9 +127,9 @@ impl Spectrum {
     }
 
     /// Returns whether anything is left to show or fade out.
-    fn frame(&mut self, window: &Window, analyser: &JsValue, playing: bool, dt_ms: f64) -> bool {
+    fn frame(&mut self, window: &Window, analyser: &AnalyserNode, playing: bool, dt_ms: f64) -> bool {
         if playing {
-            self.read(window, analyser, dt_ms);
+            self.read(analyser, dt_ms);
         } else {
             let fall = FALL_DB_PER_S * dt_ms as f32 / 1000.0;
             self.levels.iter_mut().for_each(|v| *v = (*v - fall).max(FLOOR_DB));
@@ -148,24 +149,26 @@ impl Spectrum {
         true
     }
 
-    fn read(&mut self, window: &Window, analyser: &JsValue, dt_ms: f64) {
-        let num = |key: &str| dom::reflect_get(analyser, key).as_f64().unwrap_or(0.0);
-        let count = num("frequencyBinCount") as u32;
-        let rate = dom::reflect_get(&dom::reflect_get(analyser, "context"), "sampleRate").as_f64().unwrap_or(48000.0);
+    fn read(&mut self, analyser: &AnalyserNode, dt_ms: f64) {
+        let count = analyser.frequency_bin_count();
         if count == 0 {
             return;
         }
-        let bins_js = match &self.bins_js {
-            Some(b) if b.length() == count => b.clone(),
-            _ => self.bins_js.insert(js_sys::Float32Array::new_with_length(count)).clone(),
+        // Another analyser belongs to another context.
+        let rate = match &self.source {
+            Some((known, rate)) if known == analyser => *rate,
+            _ => {
+                let rate = f64::from(analyser.context().sample_rate());
+                self.source = Some((analyser.clone(), rate));
+                rate
+            }
         };
         // The analyser smooths once per read, so scale it to the frame time.
-        dom::reflect_set(analyser, "smoothingTimeConstant", &(-dt_ms / SMOOTHING_MS).exp().into());
-        dom::call_method(analyser, "getFloatFrequencyData", &[bins_js.clone().into()]);
+        analyser.set_smoothing_time_constant((-dt_ms / SMOOTHING_MS).exp());
         self.bins.resize(count as usize, 0.0);
-        bins_js.copy_to(&mut self.bins);
+        analyser.get_float_frequency_data(&mut self.bins);
 
-        let (f_min, f_max) = graph::freq_range(window);
+        let (f_min, f_max) = graph::freq_range();
         let key = [f_min, f_max, self.detail, rate / (2.0 * count as f64), count as f64];
         if self.bands.is_none() || self.key != key {
             self.key = key;
@@ -265,21 +268,21 @@ pub fn init(window: &Window) {
     } else {
         SPECTRUM.with(|s| s.borrow_mut().detail = DEFAULT_DETAIL);
     }
-    let w = window.clone();
-    let draw = Closure::wrap(Box::new(move |analyser: JsValue, playing: bool, dt_ms: f64| {
-        SPECTRUM.with(|s| {
-            let mut s = s.borrow_mut();
-            if analyser.is_object() {
-                s.frame(&w, &analyser, playing, dt_ms)
-            } else {
-                s.levels.clear();
-                s.clear(&w, true);
-                false
-            }
-        })
-    }) as Box<dyn FnMut(JsValue, bool, f64) -> bool>);
-    dom::reflect_set(&dom::window_js(window), "drawPlaybackSpectrum", draw.as_ref());
-    draw.forget();
+    SPECTRUM.with(|s| s.borrow_mut().window = Some(window.clone()));
+}
+
+/// One frame; without an analyser the picture goes. Returns whether anything is left
+/// to show or fade out.
+pub fn draw(analyser: Option<&AnalyserNode>, playing: bool, dt_ms: f64) -> bool {
+    SPECTRUM.with_borrow_mut(|s| {
+        let Some(window) = s.window.clone() else { return false };
+        if let Some(analyser) = analyser {
+            return s.frame(&window, analyser, playing, dt_ms);
+        }
+        s.levels.clear();
+        s.clear(&window, true);
+        false
+    })
 }
 
 #[cfg(test)]

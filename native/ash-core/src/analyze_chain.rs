@@ -271,7 +271,7 @@ fn crossfeed_grid_db(
     analyzer::eval_crossfeed_grid_db(x_gain * x_gain, b0, a1, freqs, fs, out);
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub extern "C" fn analyze_chain(
     freq_ptr: usize,

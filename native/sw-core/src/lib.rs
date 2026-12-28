@@ -22,26 +22,12 @@ use web_sys::{
     Response, ResponseInit, ResponseType, ServiceWorkerGlobalScope, Url,
 };
 
-const APP_ASSET_V: &str = "20261227-10";
-// "ash-core-v2" is owned by the ASH worker pool (fetch-controlled WASM
-// cache) and must survive service-worker updates.
-const KEEP_ASH_CACHE: &str = "ash-core-v2";
-
+const APP_ASSET_V: &str = "20261228-3";
 const PRECACHE_PATHS: &[&str] = &[
-    "js/targets-and-state.js", "js/brir-fft-and-parsers.js",
-    "js/calculation-engine.js", "js/pipeline-rendering.js",
-    "js/ui-wiring.js", "js/main-corrections.js",
-    "js/graph-interaction.js", "js/export-handlers.js", "js/audio-engine.js",
-    "js/audio-controls.js", "js/live-routing.js",
-    "js/briq-worklet.js",
-    "js/mushra-loudness-and-generation.js", "js/mushra-audition.js",
-    "js/ash-toolset.js", "js/ash-synthesis.js",
-    "js/ash-worker-pool.js",
-    "js/undo-redo.js",
-    "js/briq-surround.js", "js/briq-surround-synth.js", "js/ash-worker.js",
+    "js/worker.js",
+    "js/worklet.js",
     "vendor/ash-core/ash-core-simd.wasm",
     "vendor/briq/briq-simd.wasm",
-    "vendor/app-core/app-core.wasm",
     "vendor/ash-host/ash_host.js",
     "vendor/ash-host/ash_host_bg.wasm",
     "vendor/ui-core/ui-core.js",
@@ -85,10 +71,9 @@ async fn activate() {
     if let Ok(storage) = scope().caches() {
         if let Ok(keys) = await_promise(storage.keys()).await {
             let arr = js_sys::Array::from(&keys);
-            let keep = [app_cache_name(), KEEP_ASH_CACHE.to_string()];
             for i in 0..arr.length() {
                 let name = arr.get(i).as_string().unwrap_or_default();
-                if !keep.contains(&name) {
+                if name != app_cache_name() {
                     let _ = await_promise(storage.delete(&name)).await;
                 }
             }

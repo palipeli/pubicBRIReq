@@ -47,7 +47,8 @@ let spatial = (function(exports) {
                 getDataViewMemory0().setInt32((arg0 >>> 0) + 4 * 0, ptr1, true);
             },
             __wbg___wbindgen_throw_a69a1cfc42edeaa0: function(arg0, arg1) {
-                throw new Error(getStringFromWasm0(arg0, arg1));
+                var v0 = getCachedStringFromWasm0(arg0, arg1);
+                throw new Error(v0);
             },
             __wbg__wbg_cb_unref_9baf4a35d4541521: function(arg0) {
                 arg0._wbg_cb_unref();
@@ -284,17 +285,17 @@ let spatial = (function(exports) {
             },
             __wbindgen_generic_0000000000000001: function(arg0, arg1) {
                 // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 24, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
-                const ret = makeMutClosure(arg0, arg1, __wasm_bindgen_func_elem_766);
+                const ret = makeMutClosure(arg0, arg1, __wasm_bindgen_func_elem_768);
                 return ret;
             },
             __wbindgen_generic_0000000000000002: function(arg0, arg1) {
                 // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("MessageEvent")], shim_idx: 3, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
-                const ret = makeMutClosure(arg0, arg1, __wasm_bindgen_func_elem_112);
+                const ret = makeMutClosure(arg0, arg1, __wasm_bindgen_func_elem_113);
                 return ret;
             },
             __wbindgen_generic_0000000000000003: function(arg0, arg1) {
                 // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [], shim_idx: 1, ret: F64, inner_ret: Some(F64) }, mutable: false }) -> Externref`.
-                const ret = makeClosure(arg0, arg1, __wasm_bindgen_func_elem_110);
+                const ret = makeClosure(arg0, arg1, __wasm_bindgen_func_elem_111);
                 return ret;
             },
             __wbindgen_generic_0000000000000004: function(arg0) {
@@ -308,8 +309,9 @@ let spatial = (function(exports) {
                 return ret;
             },
             __wbindgen_generic_0000000000000006: function(arg0, arg1) {
-                // Cast intrinsic for `Ref(String) -> Externref`.
-                const ret = getStringFromWasm0(arg0, arg1);
+                var v0 = getCachedStringFromWasm0(arg0, arg1);
+                // Cast intrinsic for `Ref(CachedString) -> Externref`.
+                const ret = v0;
                 return ret;
             },
             __wbindgen_init_externref_table: function() {
@@ -327,19 +329,19 @@ let spatial = (function(exports) {
         };
     }
 
-    function __wasm_bindgen_func_elem_110(arg0, arg1) {
-        const ret = wasm.__wasm_bindgen_func_elem_110(arg0, arg1);
+    function __wasm_bindgen_func_elem_111(arg0, arg1) {
+        const ret = wasm.__wasm_bindgen_func_elem_111(arg0, arg1);
         return ret;
     }
 
-    function __wasm_bindgen_func_elem_112(arg0, arg1, arg2) {
-        wasm.__wasm_bindgen_func_elem_112(arg0, arg1, arg2);
+    function __wasm_bindgen_func_elem_113(arg0, arg1, arg2) {
+        wasm.__wasm_bindgen_func_elem_113(arg0, arg1, arg2);
     }
 
-    function __wasm_bindgen_func_elem_766(arg0, arg1, arg2) {
+    function __wasm_bindgen_func_elem_768(arg0, arg1, arg2) {
         try {
             const retptr = wasm.__wbindgen_add_to_stack_pointer(-16) >>> 0;
-            wasm.__wasm_bindgen_func_elem_766(retptr, arg0, arg1, arg2);
+            wasm.__wasm_bindgen_func_elem_768(retptr, arg0, arg1, arg2);
             var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
             var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
             if (r1) {
@@ -375,6 +377,14 @@ let spatial = (function(exports) {
         return getUint8ArrayMemory0().subarray(ptr / 1, ptr / 1 + len);
     }
 
+    function getCachedStringFromWasm0(ptr, len) {
+        if (ptr === 0) {
+            return getFromExternrefTable0(len);
+        } else {
+            return getStringFromWasm0(ptr, len);
+        }
+    }
+
     let cachedDataViewMemory0 = null;
     function getDataViewMemory0() {
         if (cachedDataViewMemory0 === null || cachedDataViewMemory0.buffer.detached === true || (cachedDataViewMemory0.buffer.detached === undefined && cachedDataViewMemory0.buffer !== wasm.memory.buffer)) {
@@ -398,6 +408,8 @@ let spatial = (function(exports) {
         }
         return cachedFloat64ArrayMemory0;
     }
+
+    function getFromExternrefTable0(idx) { return wasm.__wbindgen_externrefs.get(idx); }
 
     function getStringFromWasm0(ptr, len) {
         ptr = ptr >>> 0;

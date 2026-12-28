@@ -154,22 +154,22 @@ thread_local! {
     static DETECTOR: RefCell<Detector> = RefCell::default();
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn wedge_sample(now_ms: f64, gate: i32, state: i32, context_s: f64, output_s: f64, buffer_s: f64) -> i32 {
     DETECTOR.with_borrow_mut(|d| d.sample(now_ms, gate, state, context_s, output_s, buffer_s))
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn wedge_recovered(now_ms: f64) {
     DETECTOR.with_borrow_mut(|d| d.recovered(now_ms));
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn wedge_reset() {
     DETECTOR.set(Detector::default());
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn wedge_retry_wait_ms(attempt: i32, since_change_ms: f64, can_recreate: i32) -> f64 {
     retry_wait_ms(attempt, since_change_ms, can_recreate != 0)
 }

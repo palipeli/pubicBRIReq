@@ -63,7 +63,7 @@ pub fn sample_indices(len: usize, n: i32, seed: &str) -> Vec<u32> {
     v
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn mushra_rng_values(
     seed_ptr: usize,
     seed_len: i32,
@@ -84,7 +84,7 @@ pub extern "C" fn mushra_rng_values(
     n as i32
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn mushra_shuffle_indices(
     len: i32,
     seed_ptr: usize,
@@ -120,7 +120,7 @@ pub fn score_band(score: f64) -> (i32, &'static str, &'static str) {
     }
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn mushra_score_band(score: f64) -> i32 {
     score_band(score).0
 }
@@ -156,7 +156,7 @@ pub fn bs1770_k_coeffs(fs: f64) -> [[f64; 5]; 2] {
     [s1, s2]
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn mushra_k_coeffs_json(fs: f64, out_ptr: usize, out_cap: i32) -> i32 {
     let [s1, s2] = bs1770_k_coeffs(fs);
     let stage = |c: &[f64; 5]| json!({ "b0": c[0], "b1": c[1], "b2": c[2], "a1": c[3], "a2": c[4] });
@@ -177,7 +177,7 @@ pub fn apply_biquad_buffer(src: &[f64], dst: &mut [f64], c: &[f64; 5]) {
     }
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn mushra_apply_biquad(
     src_ptr: usize,
     dst_ptr: usize,
@@ -252,7 +252,7 @@ pub fn append_tuning_section(preset: &mut Value, section_title: &str, bands: &[V
     pipe.push(peq);
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn mushra_clone_preset_json(
     src_ptr: usize,
     src_len: i32,
@@ -264,7 +264,7 @@ pub extern "C" fn mushra_clone_preset_json(
     super::write_text_out(&v.to_string(), out_ptr, out_cap)
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn mushra_append_tuning_json(
     in_ptr: usize,
     in_len: i32,
@@ -382,7 +382,7 @@ pub fn variant_specs(peak_freq: f64, peak_cut: f64) -> Value {
     ])
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn mushra_variant_specs_json(
     peak_freq: f64,
     peak_cut: f64,

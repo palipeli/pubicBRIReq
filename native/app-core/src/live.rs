@@ -95,7 +95,7 @@ pub fn saved_identity(prefs: &Value, kind: i32) -> Value {
     Value::Null
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn live_saved_identity_json(
     prefs_ptr: usize,
     prefs_len: i32,
@@ -155,7 +155,7 @@ pub fn match_device_index(devices: &[Value], kind: &str, saved: &Value) -> i32 {
     })
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn live_match_device(
     devices_ptr: usize,
     devices_len: i32,
@@ -191,7 +191,7 @@ pub fn restart_delay_ms(attempt: i32) -> i32 {
     (delay + 0.5).floor() as i32
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn live_restart_delay_ms(attempt: i32) -> i32 {
     restart_delay_ms(attempt)
 }
@@ -234,7 +234,7 @@ pub fn probe_classify(
     }
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn live_probe_classify(
     state_code: i32,
     dt: f64,
@@ -276,7 +276,7 @@ pub fn recovery_needed(
     false
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn live_recovery_needed(
     should_flow: i32,
     state_code: i32,
@@ -309,7 +309,7 @@ pub fn settle_wait_ms(appeared_ts: f64, now_ms: f64) -> f64 {
     (1200.0 - (now_ms - appeared_ts)).clamp(0.0, 2000.0)
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn live_settle_wait_ms(appeared_ts: f64, now_ms: f64) -> f64 {
     settle_wait_ms(appeared_ts, now_ms)
 }
@@ -330,7 +330,7 @@ pub fn effective_meter_fps(pref_raw: &str, power_saver: bool, charging_plus1: i3
     fps as i32
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn live_effective_meter_fps(
     pref_ptr: usize,
     pref_len: i32,
@@ -359,7 +359,7 @@ pub fn meter_gap_ms(fps_setting: i32, background: bool, silent_long: bool) -> f6
     }
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn live_meter_gap_ms(fps_setting: i32, background: i32, silent_long: i32) -> f64 {
     meter_gap_ms(fps_setting, background != 0, silent_long != 0)
 }
@@ -399,7 +399,7 @@ pub fn ctx_prefs(settings: Option<&Value>) -> (i32, i32) {
     (sample_rate, code)
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn live_ctx_prefs(
     settings_ptr: usize,
     settings_len: i32,
@@ -435,7 +435,7 @@ pub fn gum_constraints(device_id: Option<&str>, sample_rate: i32) -> Value {
     })
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn live_gum_constraints_json(
     device_ptr: usize,
     device_len: i32,
@@ -462,7 +462,7 @@ pub fn auto_start_allowed(live_was_active: bool, saved_is_mushra: bool, ui_is_mu
     live_was_active && !saved_is_mushra && !ui_is_mushra
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn live_auto_start(was_active: i32, saved_mushra: i32, ui_mushra: i32) -> i32 {
     if auto_start_allowed(was_active != 0, saved_mushra != 0, ui_mushra != 0) {
         1
@@ -471,7 +471,7 @@ pub extern "C" fn live_auto_start(was_active: i32, saved_mushra: i32, ui_mushra:
     }
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn live_wake_lock_want(keep_awake_pref: i32, live_active: i32) -> i32 {
     if keep_awake_pref != 0 && live_active != 0 {
         1

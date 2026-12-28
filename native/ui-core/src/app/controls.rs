@@ -1,0 +1,496 @@
+//! The player bar and the track list behind it.
+//!
+//! A track in the `<audio>` element costs 10 to 15 MB of decoder and buffers even
+//! when silent, most of it for good. So one of known length is only shown ("parked"
+//! at a position) until it is played, and again during live input.
+
+use std::cell::Cell;
+
+use super::{engine::{self, audio_el, db_gain, glide, mm_ss}, files, live, mushra};
+use crate::{args, js::*, obj};
+
+thread_local!(static PARKED: Cell<Option<f64>> = const { Cell::new(None) });
+
+fn tracks() -> J {
+    engine().get("tracks")
+}
+
+fn current_index() -> i32 {
+    engine().f64_or("activeTrackIdx", -1.0) as i32
+}
+
+pub fn current() -> Option<J> {
+    usize::try_from(current_index()).ok().and_then(|i| tracks().idx(i).opt())
+}
+
+fn duration() -> f64 {
+    let d = audio_el().f64("duration");
+    if d.is_finite() && d > 0.0 { d } else { current().map_or(0.0, |t| t.f64_or("seconds", 0.0)) }
+}
+
+fn unload_element() {
+    let el = audio_el();
+    el.call("removeAttribute", args!["src"]);
+    el.call("load", &[]);
+}
+
+pub fn park() {
+    let el = audio_el();
+    if PARKED.get().is_some() || !el.bool("paused") || el.str("src").is_empty() || !live::active() {
+        return;
+    }
+    PARKED.set(Some(el.f64("currentTime")));
+    unload_element();
+}
+
+pub async fn wake() -> R<()> {
+    let (Some(_), Some(track)) = (PARKED.get(), current()) else { return Ok(()) };
+    let file = file_of(&track).await?;
+    let Some(at) = PARKED.get().filter(|_| current().as_ref() == Some(&track)) else { return Ok(()) };
+    if !track.bool("url") {
+        track.set("url", win().get("URL").try_call("createObjectURL", args![file])?);
+    }
+    let el = audio_el();
+    engine().set("objectUrl", track.get("url"));
+    el.set("src", track.get("url"));
+    el.set("currentTime", at);
+    PARKED.set(None);
+    Ok(())
+}
+
+pub fn seek(seconds: f64) {
+    if PARKED.get().is_none() {
+        audio_el().set("currentTime", seconds);
+    } else {
+        PARKED.set(Some(seconds));
+        show_position(seconds / duration().max(1e-9), duration());
+    }
+}
+
+/// The track's file. The bundled one has a `source` to load instead.
+pub async fn file_of(track: &J) -> R {
+    if !track.bool("file") {
+        if !track.bool("loading") {
+            let t = track.clone();
+            track.set("loading", wasm_bindgen_futures::future_to_promise(async move {
+                let loaded = load(&t).await;
+                t.set("loading", NULL);
+                t.set("file", loaded?);
+                DONE
+            }));
+        }
+        track.get("loading").wait().await?;
+    }
+    Ok(track.get("file"))
+}
+
+async fn load(track: &J) -> R {
+    let res = win().ask("fetch", args![track.get("source")]).await?;
+    if !res.bool("ok") {
+        return Err(error(&format!("{}: {}", track.str("name"), res.f64("status"))));
+    }
+    let blob = res.ask("blob", &[]).await?;
+    win().get("File").construct(args![crate::arr![blob], track.get("name"), obj! { "type" => track.get("type") }])
+}
+
+pub fn sync_icons() {
+    let playing = engine::file_playing();
+    id("iconPlay").class("hidden", playing);
+    id("iconPause").class("hidden", !playing);
+    id("audioTrackDot").set("className", if playing {
+        "w-2.5 h-2.5 rounded-full bg-emerald-400 shadow-[0_0_10px_rgba(52,211,153,0.9)] shrink-0"
+    } else if engine().bool("trackLoaded") {
+        "w-2.5 h-2.5 rounded-full bg-sky-400 shrink-0"
+    } else {
+        "w-2.5 h-2.5 rounded-full bg-slate-500 shrink-0"
+    });
+    text_of("mushraPlayPauseBtn", if playing { "Pause Track" } else { "Play Track" });
+}
+
+fn changed() {
+    win().call("onAudioTracksChanged", &[]);
+}
+
+/// Everything that names the tracks: the title (itself a select), the blind test's
+/// select and the list in the Files drawer.
+fn sync_names() {
+    let list: Vec<J> = tracks().iter().collect();
+    let (active, n) = (current_index(), list.len());
+    text_of("audioTrackName", &match current() {
+        None => "No track loaded".into(),
+        Some(t) if n > 1 => format!("[{}/{n}] {}", active + 1, t.str("name")),
+        Some(t) => t.str("name"),
+    });
+    let top = id("audioTrackSelect");
+    top.set("disabled", n == 0);
+    let fill = |select: &J, label: &dyn Fn(usize, &J) -> String| {
+        select.set("textContent", "");
+        for (i, t) in list.iter().enumerate() {
+            let on = i as i32 == active;
+            if let Ok(option) = win().get("Option").construct(args![label(i, t), i as u32, on, on]) {
+                select.call("appendChild", args![option]);
+            }
+        }
+    };
+    fill(&top, &|i, t| format!("{}. {}", i + 1, t.str("name")));
+    let blind = id("mushraTrackSelect");
+    fill(&blind, &|i, t| format!("Track {}/{n}: {}", i + 1, t.str("name")));
+    if n == 0 {
+        if let Ok(option) = win().get("Option").construct(args!["No track loaded", "-1"]) {
+            blind.call("appendChild", args![option]);
+        }
+    }
+    changed();
+}
+
+fn show_length() {
+    for name in ["audioDuration", "mushraDuration"] {
+        text_of(name, &mm_ss(duration()));
+    }
+}
+
+fn show_position(share: f64, duration: f64) {
+    let share = share.clamp(0.0, 1.0);
+    for (fill, scrubber, time) in [("audioScrubFill", "audioScrubber", "audioCurrentTime"), ("mushraScrubFill", "mushraScrubber", "mushraCurrentTime")] {
+        id(fill).get("style").set("width", format!("{}%", fix(share * 100.0, 2)));
+        id(scrubber).set("value", round(share * 1000.0).to_string());
+        text_of(time, &mm_ss(share * duration));
+    }
+}
+
+fn enable_scrubbers(on: bool) {
+    for name in ["audioScrubber", "mushraScrubber"] {
+        id(name).set("disabled", !on);
+    }
+    id("unloadAudioBtn").class("hidden", !on);
+}
+
+async fn select(i: i32, keep_playing: bool) -> R<()> {
+    if i < 0 || i as usize >= tracks().len() {
+        return Ok(());
+    }
+    let was_playing = keep_playing && engine::file_playing();
+    engine().set("activeTrackIdx", i);
+    // Decoded tracks are large; the others decode again when needed.
+    for (n, track) in tracks().iter().enumerate() {
+        if n as i32 != i {
+            track.set("decodedBuffer", NULL);
+        }
+    }
+    let track = tracks().idx(i as usize);
+    PARKED.set(Some(0.0));
+    unload_element();
+    engine().set("trackLoaded", true);
+    show_length();
+    if track.f64_or("seconds", 0.0) == 0.0 {
+        detach("Track not loaded:", wake()); // its metadata tell
+    }
+    enable_scrubbers(true);
+    show_position(0.0, 0.0);
+    sync_names();
+    sync_icons();
+    let ctx = engine::ensure()?;
+    if mushra::active() {
+        mushra::match_loudness();
+    }
+    if was_playing {
+        if ctx.str("state") == "suspended" {
+            let _ = ctx.ask("resume", &[]).await;
+        }
+        wake().await?;
+        let _ = audio_el().ask("play", &[]).await;
+        sync_icons();
+    }
+    Ok(())
+}
+
+pub fn choose(i: i32, keep_playing: bool) {
+    detach("Track not selected:", select(i, keep_playing));
+}
+
+/// `saved`: id and length of tracks brought back from storage.
+fn add(files: J, saved: J) {
+    let audio = |f: &J| {
+        let name = f.str("name").to_lowercase();
+        f.str("type").starts_with("audio/") || [".flac", ".mp3", ".wav", ".ogg", ".m4a", ".aac", ".opus", ".webm"].iter().any(|e| name.ends_with(e))
+    };
+    let list: Vec<J> = files.iter().filter(|f| f.truthy() && audio(f)).collect();
+    if list.is_empty() {
+        return;
+    }
+    let first = tracks().len() as i32;
+    for (i, file) in list.iter().enumerate() {
+        let known = saved.idx(i);
+        tracks().push(obj! {
+            "name" => file.get("name"), "type" => file.get("type"),
+            "file" => if file.bool("source") { NULL } else { file.clone() }, "source" => file.get("source"),
+            "savedId" => known.get("id"), "seconds" => known.get("seconds"),
+        });
+    }
+    if current_index() < 0 {
+        choose(first, false);
+    } else {
+        sync_names();
+    }
+    if !saved.truthy() {
+        let n = list.len();
+        toast(&format!("Added {n} audio test track{} ({} total).", if n == 1 { "" } else { "s" }, tracks().len()), "success");
+    }
+}
+
+fn remove(i: i32) {
+    let active = current_index();
+    let removed = if i >= 0 { tracks().call("splice", args![i, 1]).idx(0) } else { UNDEF };
+    if removed.bool("url") {
+        win().get("URL").call("revokeObjectURL", args![removed.get("url")]);
+    }
+    if removed.truthy() && i != active {
+        if i < active {
+            engine().set("activeTrackIdx", active - 1);
+        }
+        return sync_names();
+    }
+    let left = tracks().len() as i32;
+    if left > 0 {
+        choose(active.min(left - 1), false);
+        return toast("Removed track; switched to next loaded test track.", "info");
+    }
+    audio_el().call("pause", &[]);
+    PARKED.set(None);
+    unload_element();
+    let e = engine();
+    e.set("activeTrackIdx", -1);
+    e.set("objectUrl", NULL);
+    e.set("trackLoaded", false);
+    enable_scrubbers(false);
+    show_position(0.0, 0.0);
+    show_length();
+    sync_names();
+    sync_icons();
+    super::graph::render();
+    toast("Unloaded all audio tracks.", "info");
+}
+
+pub async fn play_pause() -> R<()> {
+    if !engine().bool("trackLoaded") {
+        toast("Upload an audio file (FLAC, MP3, WAV, etc.) to play.", "warn");
+        return Ok(());
+    }
+    let ctx = engine::ensure()?;
+    if ctx.str("state") == "suspended" {
+        ctx.ask("resume", &[]).await?;
+    }
+    let el = audio_el();
+    if el.bool("paused") {
+        let start = async {
+            wake().await?;
+            el.ask("play", &[]).await
+        };
+        if let Err(e) = start.await {
+            toast(&format!("Audio playback error: {}", message(&e)), "error");
+        }
+    } else {
+        el.call("pause", &[]);
+    }
+    sync_icons();
+    Ok(())
+}
+
+pub fn toggle_play() {
+    detach("Playback:", play_pause());
+}
+
+fn bind_scrubber(name: &'static str) {
+    let el = id(name);
+    let share = move || (parse_float(&value_of(name)) / 1000.0).clamp(0.0, 1.0);
+    let scrubbing = |on: bool| engine().set("isScrubbing", on);
+    el.on("pointerdown", move |_| scrubbing(true));
+    el.on("input", move |_| if duration() > 0.0 { show_position(share(), duration()) });
+    el.on("change", move |_| {
+        if duration() > 0.0 {
+            let share = share();
+            seek(share * duration());
+            show_position(share, duration());
+        }
+        scrubbing(false);
+    });
+    el.on("pointerup", move |_| scrubbing(false));
+    el.on("pointercancel", move |_| scrubbing(false));
+}
+
+fn toggle_loop() {
+    let el = audio_el();
+    let on = !el.bool("loop");
+    el.set("loop", on);
+    for (name, size) in [("audioLoopBtn", "p-2"), ("mushraLoopBtn", "p-1.5")] {
+        id(name).set("className", format!("lg-btn {size} shrink-0 {}", if on { "lg-btn-sky" } else { "text-slate-300" }));
+    }
+}
+
+/// The effects on or off, without a click.
+fn toggle_dsp() {
+    let e = engine();
+    let on = !e.bool("dspActive");
+    e.set("dspActive", on);
+    let (color, dot, label) = if on {
+        ("lg-btn-emerald", "bg-emerald-300 shadow-[0_0_8px_rgba(110,231,183,0.9)]", "DSP on")
+    } else {
+        ("lg-btn-amber", "bg-amber-300", "DSP bypassed")
+    };
+    id("audioDspToggleBtn").set("className", format!("lg-btn {color} px-3.5 py-1.5 text-xs font-semibold flex items-center gap-1.5"));
+    id("audioDspToggleDot").set("className", format!("w-2 h-2 rounded-full {dot}"));
+    text_of("audioDspToggleLabel", label);
+    glide(&e.get("dspMasterGain"), on as u8 as f64, 0.012);
+    glide(&e.get("dryBypassGain"), !on as u8 as f64, 0.012);
+}
+
+pub fn toggle_limiter() {
+    let e = engine();
+    let on = !e.bool("limiterEnabled");
+    e.set("limiterEnabled", on);
+    let button = id("audioLimiterBtn");
+    button.set("textContent", if on { "Limiter on" } else { "Limiter off" });
+    button.set("className", format!("lg-btn px-3 py-1.5 text-xs font-mono {}", if on { "lg-btn-emerald" } else { "text-slate-300" }));
+    engine::wire_output();
+}
+
+fn sync_volume() {
+    let e = engine();
+    let (muted, db) = (e.bool("muted"), e.f64("outputGainDb"));
+    text_of("audioOutputVolLabel", &if muted { "MUTE".into() } else { format!("{} dB", signed(db, 1)) });
+    id("iconVolOn").class("hidden", muted);
+    id("iconVolMute").class("hidden", !muted);
+    glide(&e.get("outputGainNode"), if muted { 0.0 } else { db_gain(db) }, 0.01);
+}
+
+/// Move the highlight of a segmented control behind its active button.
+pub fn segmented_thumb(container: &str, active: &J, tint: &str) {
+    let thumb = id(container).find(".lg-seg-thumb");
+    let width = active.f64("offsetWidth");
+    if !thumb.some() || !(width > 0.0) {
+        return;
+    }
+    thumb.call("setAttribute", args!["data-tint", tint]);
+    let style = thumb.get("style");
+    style.set("width", format!("{width}px"));
+    style.set("transform", format!("translate3d({}px, 0, 0)", active.f64("offsetLeft")));
+    style.set("opacity", "1");
+}
+
+pub fn all_segmented_thumbs() {
+    let s = state();
+    let anchor = match s.str("anchorMode").as_str() { "linked" => "btnNormLinked", "independent" => "btnNormIndep", _ => "btnRawSpl" };
+    segmented_thumb("anchorModeSeg", &id(anchor), "emerald");
+    let (tab, tint) = if s.str("activeWorkbenchTab") == "effetune" { ("tabEffeTuneWorkbench", "purple") } else { ("tabApoWorkbench", "amber") };
+    segmented_thumb("workbenchTabSeg", &id(tab), tint);
+    let (tool, tint) = if s.str("graphToolMode") == "eq" { ("toolModeEqBtn", "purple") } else { ("toolModePanBtn", "sky") };
+    segmented_thumb("toolModeSeg", &id(tool), tint);
+}
+
+/// Whether typing goes into the focused element.
+fn typing() -> bool {
+    let el = doc().get("activeElement");
+    matches!(el.str("tagName").as_str(), "INPUT" | "TEXTAREA" | "SELECT") || el.bool("isContentEditable")
+}
+
+pub fn init() {
+    for input in ["audioFileInput", "mushraAddTracksInput"] {
+        files::file_input(input, |files| add(files, NULL));
+    }
+    for zone in ["audioPlayerSection", "mushraStudioSection"] {
+        files::drop_zone(zone, |files| add(files, NULL));
+    }
+    for select in ["audioTrackSelect", "mushraTrackSelect"] {
+        id(select).on("change", move |_| choose(value_of(select).parse().unwrap_or(-1), true));
+    }
+    id("unloadAudioBtn").on("click", |_| remove(current_index()));
+    id("audioPlayPauseBtn").on("click", |_| toggle_play());
+    for button in ["audioRestartBtn", "mushraRestartBtn"] {
+        id(button).on("click", |_| if engine().bool("trackLoaded") { seek(0.0) });
+    }
+    for button in ["audioLoopBtn", "mushraLoopBtn"] {
+        id(button).on("click", |_| toggle_loop());
+    }
+    bind_scrubber("audioScrubber");
+    bind_scrubber("mushraScrubber");
+    id("audioDspToggleBtn").on("click", |_| toggle_dsp());
+    id("audioLimiterBtn").on("click", |_| toggle_limiter());
+    id("audioOutputVolSlider").on("input", |_| {
+        engine().set("outputGainDb", parse_float(&value_of("audioOutputVolSlider")));
+        engine().set("muted", false);
+        sync_volume();
+    });
+    id("audioMuteBtn").on("click", |_| {
+        engine().set("muted", !engine().bool("muted"));
+        sync_volume();
+    });
+    id("audioClipLed").on("click", |_| {
+        engine().set("clipped", false);
+        id("audioClipLed").set("className", "lg-pill px-2.5 py-1 text-[10px] font-mono font-bold text-slate-400 shrink-0 transition");
+    });
+
+    let el = audio_el();
+    el.on("loadedmetadata", |_| {
+        show_length();
+        let d = audio_el().f64("duration");
+        if let Some(track) = current().filter(|t| d.is_finite() && t.f64("seconds") != d) {
+            track.set("seconds", d);
+            changed(); // saves it
+        }
+        park();
+    });
+    el.on("timeupdate", |_| {
+        let el = audio_el();
+        let d = el.f64("duration");
+        if !engine().bool("isScrubbing") && d.is_finite() && d > 0.0 {
+            show_position(el.f64("currentTime") / d, d);
+        }
+    });
+    el.on("play", |_| {
+        win().call("stopSpatial", &[]); // one player at a time
+        sync_icons();
+        engine::wake_meters();
+    });
+    el.on("pause", |_| sync_icons());
+    el.on("ended", |_| sync_icons());
+
+    doc().on("keydown", |e| {
+        if e.str("code") == "Space" && !typing() && engine().bool("trackLoaded") {
+            e.call("preventDefault", &[]);
+            toggle_play();
+        }
+    });
+
+    win().on_passive("resize", |_| all_segmented_thumbs());
+    after(50, all_segmented_thumbs);
+    // Also when a popover opens or a font arrives.
+    if let Ok(observer) = win().get("ResizeObserver").construct(args![function(|_| {
+        all_segmented_thumbs();
+        DONE
+    })]) {
+        for el in doc().all(".lg-segmented") {
+            observer.call("observe", args![el]);
+        }
+    }
+
+    expose_async("selectAudioTrack", |[i, keep, ..]| async move {
+        select(i.num() as i32, keep.0 != false).await?;
+        DONE
+    });
+    expose("addAudioTrackFiles", |[files, saved, ..]| {
+        add(files, saved);
+        DONE
+    });
+    expose("removeAudioTrack", |[i, ..]| {
+        remove(i.num() as i32);
+        DONE
+    });
+    expose_async("toggleAudioPlayPause", |_| async {
+        play_pause().await?;
+        DONE
+    });
+    expose("syncAllSegmentedThumbs", |_| {
+        all_segmented_thumbs();
+        DONE
+    });
+}

@@ -20,6 +20,7 @@ pub fn init(window: &Window) {
         };
         if let Some(root) = doc.document_element() {
             let _ = root.set_attribute("data-theme", theme);
+            crate::graph_render::set_light(theme == "light");
         }
         if let Some(meta) = dom::by_id(&doc, "theme-color-meta") {
             let _ = meta.set_attribute("content", color);

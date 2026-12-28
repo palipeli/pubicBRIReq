@@ -1,5 +1,5 @@
 //! Track list in the Files drawer and its persistence. Playback itself stays
-//! in `js/audio-controls.js`, which calls `onAudioTracksChanged` after every
+//! in `app/controls.rs`, which calls `onAudioTracksChanged` after every
 //! change. The list (order, names, selection) is kept in localStorage; the
 //! audio, far beyond localStorage's 5 MB, in the app's IndexedDB `files` store.
 

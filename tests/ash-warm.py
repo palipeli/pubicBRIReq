@@ -112,13 +112,11 @@ async () => {
   const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   const el = document.getElementById("ashDriverEarSelect"), before = state.brirRawChannels, name = state.brirFileName;
   el.selectedIndex = (el.selectedIndex + 1) % el.options.length;
-  const host = await ashHostReady, synthesize = host.synthesize;
-  let ran = false;
-  host.synthesize = (job) => { ran ||= job.early; return synthesize(job); };
+  let ran = false, current = null; // it may be over between two looks at ashEarly
+  Object.defineProperty(window, "ashEarly", { configurable: true, get: () => current, set: (v) => { ran ||= !!v; current = v; } });
   el.dispatchEvent(new Event("change", { bubbles: true }));
   for (let i = 0; i < 100 && !ran; i++) await wait(20);
-  if (ashEarly) await ashEarly;
-  host.synthesize = synthesize;
+  if (current) await current;
   if (state.brirRawChannels !== before || state.brirFileName !== name) throw Error("early generation published");
   const t = performance.now();
   await synthesizeAsh4chBrir();
@@ -143,7 +141,7 @@ def main():
 
     def route(r):
         url = r.request.url
-        if args.isolated and url.split("?")[0] in (ORIGIN + "/index.html", ORIGIN + "/js/ash-worker.js"):
+        if args.isolated and url.split("?")[0] in (ORIGIN + "/index.html", ORIGIN + "/js/worker.js"):
             return r.fulfill(path=ROOT / urlsplit(url).path.lstrip("/"), headers={
                 "Cross-Origin-Opener-Policy": "same-origin", "Cross-Origin-Embedder-Policy": "credentialless"})
         if url.startswith(ORIGIN + "/"):

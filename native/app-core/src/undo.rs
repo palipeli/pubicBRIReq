@@ -130,7 +130,7 @@ pub fn undo_diff_label(prev: &Value, cur: &Value) -> String {
     "settings change".to_string()
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn undo_diff_label_json(
     prev_ptr: usize,
     prev_len: i32,
@@ -149,7 +149,7 @@ pub extern "C" fn undo_diff_label_json(
     super::write_text_out(&label, out_ptr, out_cap)
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn undo_poll_decision(
     applying: i32,
     suppress: i32,
@@ -170,7 +170,7 @@ pub extern "C" fn undo_poll_decision(
     )
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn undo_should_push(
     top_label_ptr: usize,
     top_label_len: i32,
@@ -343,7 +343,7 @@ pub fn plan_trim_chref(
     (undo_keep, redo_keep)
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn undo_serialize_snap_json(
     snap_ptr: usize,
     snap_len: i32,
@@ -367,7 +367,7 @@ pub extern "C" fn undo_serialize_snap_json(
     super::write_text_out(&wrapped.to_string(), out_ptr, out_cap)
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn undo_persist_eviction_json(
     in_ptr: usize,
     in_len: i32,
@@ -402,7 +402,7 @@ pub extern "C" fn undo_persist_eviction_json(
     super::write_text_out(&wrapped.to_string(), out_ptr, out_cap)
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn undo_trim_plan_json(
     in_ptr: usize,
     in_len: i32,

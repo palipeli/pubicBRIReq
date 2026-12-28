@@ -10,7 +10,8 @@ command -v trunk >/dev/null || { echo "trunk not found - install trunk 0.22.3 fi
 OUT="../../vendor/ui-core"
 mkdir -p "$OUT"
 
-trunk build --release --config Trunk.toml
+# simd128: the analyzer kernels of ash-core are linked in.
+RUSTFLAGS="-C target-feature=+simd128" trunk build --release --config Trunk.toml
 rm -f "$OUT/.trunk-lock"
 
 {

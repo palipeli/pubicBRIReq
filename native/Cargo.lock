@@ -45,14 +45,11 @@ name = "app-core"
 version = "1.0.0"
 dependencies = [
  "base64",
- "rexie",
  "rkyv",
  "rkyv_derive",
  "serde",
  "serde_json",
  "talc",
- "wasm-bindgen",
- "wasm-bindgen-futures",
 ]
 
 [[package]]
@@ -649,6 +646,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "gloo-events"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5d378d6dc490f9f6ea823f9eced8d2eb2bc410ce75e56f63e13f5ac9cc70b091"
+dependencies = [
+ "wasm-bindgen",
+ "web-sys",
+]
+
+[[package]]
 name = "gloo-net"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -667,6 +674,18 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+]
+
+[[package]]
+name = "gloo-timers"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a4460540da666acdb5722b2a62ac47d18f627fcfc0c728d04dc7226b3f6d40a7"
+dependencies = [
+ "futures-channel",
+ "futures-core",
+ "js-sys",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -2079,13 +2098,24 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 name = "ui-core"
 version = "0.1.0"
 dependencies = [
+ "app-core",
+ "ash-core",
+ "ash-host",
+ "briq",
+ "briq-surround",
+ "futures-channel",
+ "futures-util",
+ "gloo-events",
+ "gloo-timers",
  "js-sys",
  "leptos",
+ "rexie",
  "serde",
  "serde_json",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+ "wide",
 ]
 
 [[package]]
