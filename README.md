@@ -2,7 +2,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue.svg" alt="License: AGPL-3.0"></a>
-  <img src="https://img.shields.io/badge/version-2.5.1-blue.svg" alt="Version 2.5.1">
+  <img src="https://img.shields.io/badge/version-2.6.0-blue.svg" alt="Version 2.6.0">
   <img src="https://img.shields.io/badge/build-cargo%20%2B%20trunk-dea584.svg" alt="Build: cargo + trunk (Rust/WASM cores ship prebuilt in vendor/)">
   <img src="https://img.shields.io/badge/core-Rust%20%E2%86%92%20WASM-dea584.svg" alt="Rust/WASM engine core">
   <img src="https://img.shields.io/badge/DSP-BRIQ%20Rust%2FWASM-dea584.svg" alt="BRIQ Rust/WASM DSP">
@@ -20,16 +20,16 @@ A single browser page with no runtime dependencies that calibrates your headphon
 
 <h2 id="spatial">New: spatial audio on your headphones</h2>
 
-**Play object-based surround mixes in a real room, right in the browser.** MyBRIR decodes E-AC-3 JOC object audio, places every sound on up to twelve virtual speakers around and above you, and renders them for your headphones.
+**Play object-based surround mixes in a real room, right in the browser.** MyBRIR decodes E-AC-3 JOC object audio, places every sound on up to 24 virtual speakers around and above you, and renders them for your headphones.
 
 <p align="center">
   <img src="media/readme/spatial.webp" alt="Spatial tab: twelve virtual speakers in a 7.1.4 layout around a measurement head, with the moving audio objects shown as coloured dots and a playlist with cover art beside it" width="100%">
 </p>
 
-- **Hear it in a room you choose:** build the twelve speakers from any of the 199 measured spaces and your listener, not from one fixed virtual room. Without a room, it plays over the listener's plain HRIRs.
+- **Hear it in a room you choose:** build the speakers from any of the 199 measured spaces and your listener, not from one fixed virtual room. Without a room, it plays over the listener's plain HRIRs.
 - **See the mix move:** objects travel through the speaker space in step with the sound. Drag to look around; solo, mute or level every speaker.
 - **Your EQ and effects included:** the headphone correction you already use applies here too, and live routing keeps running with its own BRIR.
-- **Layouts from 5.1 to 7.1.4**, with playlists, cover art, and lossless recording of the binaural result.
+- **13 layouts from stereo to 9.1.6 and 22.2**, with playlists, cover art, and lossless recording of the binaural result.
 - **Local and free:** Rust/WASM SIMD in the page. Nothing is installed or uploaded, and the renderer is loaded only once you use it.
 
 <p align="center">
@@ -38,7 +38,15 @@ A single browser page with no runtime dependencies that calibrates your headphon
 
 Open the **Spatial** tab and import an `.ec3`, `.m4a` or `.mp4` file with E-AC-3 JOC audio. More in [Spatial player](#spatial-player).
 
-## What's new in 2.5.1
+## What's new in 2.6.0
+
+- **13 speaker layouts in the Spatial player:** 9.1.6, 9.1.4, 22.2, 7.1.6 and others join 7.1.4, each with its own generated room set. The room view, level bars and solo/mute buttons show the speakers of the chosen layout. A room set from an earlier version has to be generated once more; until then the listener's plain HRIRs play.
+- **Tabs where they belong:** Files/Room, EQ/Surround and Player/Renderer sit in the head of their panel, and the graph's panels stay open. On narrow windows they work as before.
+- **Lighter live input:** with a BRIR, EQ and the limiter, 4.8% instead of 5.9% of one core in the background and 8.7% instead of 10.9% with the graph open. The tab holds about 8 MB more, because the EQ panel is always there (Apple M1, headless Chromium).
+- **Less work in the audio core:** new SIMD code for the EQ, the BRIR and the limiter. The core shrinks from 729 to 221 KB, and the sound stays the same.
+- **Fixed:** in browsers with small audio blocks, changing the Tilt EQ no longer clicks.
+
+From 2.5.1:
 
 - **Generating a BRIR no longer leaves the memory full:** with live input running and a 34 MB personal HRTF, the tab is back at about 90 MB 40 seconds after generating, instead of 215 MB. That is less than before the generation, and made for laptops with 8 GB (Apple M1, headless Chromium).
 - **WebGPU stays on and gives its memory back** when a generation is done.
@@ -167,7 +175,7 @@ Press play — the template track loads by itself. First visit needs internet (A
 
 Everything on one graph: compensated headphone response, DSP preset / Equalizer APO overlay, and 4ch true-stereo BRIR paths — played back live through the DSP chain.
 
-- **One screen:** the rail switches **Graph / Live / Spatial / MUSHRA**; beside the graph, the side panel switches **Files / Room** and the bottom panel **EQ / Surround**; the player bar (transport, meters, A/B, limiter) stays at the bottom. The layout follows tempora's `ui-redesign`; the theme follows the system.
+- **One screen:** the rail switches **Graph / Live / Spatial / MUSHRA**; beside the graph, tabs in the head of the side panel switch **Files / Room**, those of the bottom panel **EQ / Surround**; the player bar (transport, meters, A/B, limiter) stays at the bottom. The layout follows tempora's `ui-redesign`; the theme follows the system.
 - **Speaker targets** — Olive et al. (default), Olive trained/untrained, Floyd Toole, Harman, Toole Fig. 13(a), Raw flat, −1 dB/oct tilt — drawn dashed with a shaded **±2.5 dB bounds band**
 - **Draw your EQ** right on the canvas (drag · Shift-drag = shelf · right-click node = filter type or delete · double-click or Delete = remove · wheel = Q · right-drag = pan), or let **Auto EQ** steer broad tonal balance into the bounds while preserving narrow detail
 - **15-band PEQ workbench** + Effects (Volume, Tilt, Crossfeed, Stereo Blend, Balance), Summing for BRIR channels
@@ -209,10 +217,10 @@ ITU-R BS.1534-style blind testing, rendered and loudness-matched (BS.1770) in-pa
 
 ## Spatial player
 
-Plays E-AC-3 JOC object audio (`.ec3`, `.m4a`, `.mp4`) over up to 7.1.4 virtual speakers around you, on the **Spatial** tab.
+Plays E-AC-3 JOC object audio (`.ec3`, `.m4a`, `.mp4`) over virtual speakers around you, in 13 layouts from 2.0 to 9.1.6 and 22.2 (7.1.4 by default), on the **Spatial** tab.
 
-- **Speaker space:** drag to turn a room with a measurement head, the twelve speakers and the moving audio objects; solo, mute and level for every speaker.
-- **Your room:** *Renderer → Generate* builds the twelve speakers from any room and listener of the Room drawer. Without one, the listener's plain HRIRs are used.
+- **Speaker space:** drag to turn a room with a measurement head, the layout's speakers and the moving audio objects; solo, mute and level for every speaker.
+- **Your room:** *Renderer → Generate* builds the layout's speakers from any room and listener of the Room drawer. Without one, the listener's plain HRIRs are used.
 - **Your EQ and effects** apply after it, while live routing keeps its own BRIR.
 - **Playlists** with cover art stay in the browser; nothing is uploaded.
 - The decoder and renderer are Rust/WASM SIMD in a worker that exists only while a track is loaded.
