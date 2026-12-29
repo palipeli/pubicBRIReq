@@ -14,6 +14,8 @@ use super::model::{DIRECTIONS, LFE, LFE2, SLOTS, SPEAKERS};
 type V3 = [f64; 3];
 
 const GREY: &str = "148,163,184";
+const BAR_BG: &str = "rgba(148,163,184,0.22)";
+const GREY_LABEL: &str = "rgba(148,163,184,0.8)";
 const INK: &str = "15,23,42";
 /// The selected speaker
 const PINK: &str = "236,72,196";
@@ -372,21 +374,24 @@ impl Pen<'_> {
     }
 
     fn listener(&self, view: &View) {
-        for face in faces(view, listener()) {
-            let shade = 0.5 + 0.55 * face.lambert;
-            let [r, g, b] = match face.part {
-                Part::EarPlate => [172.0, 176.0, 182.0],
-                Part::Dark => [52.0, 57.0, 62.0],
-                _ => [198.0, 210.0, 204.0],
+        thread_local!(static MESH: Vec<Polygon> = listener());
+        MESH.with(|mesh| {
+            for face in faces(view, mesh.iter().cloned()) {
+                let shade = 0.5 + 0.55 * face.lambert;
+                let [r, g, b] = match face.part {
+                    Part::EarPlate => [172.0, 176.0, 182.0],
+                    Part::Dark => [52.0, 57.0, 62.0],
+                    _ => [198.0, 210.0, 204.0],
+                }
+                .map(|v: f64| (v * shade).min(255.0));
+                let rgb = format!("{r:.0},{g:.0},{b:.0}");
+                self.path(&face.points);
+                self.0.close_path();
+                self.fill(&rgb, 1.0);
+                // Closes the hairlines between neighbours
+                self.stroke(&rgb, 1.0, 0.6);
             }
-            .map(|v: f64| (v * shade).min(255.0));
-            let rgb = format!("{r:.0},{g:.0},{b:.0}");
-            self.path(&face.points);
-            self.0.close_path();
-            self.fill(&rgb, 1.0);
-            // Closes the hairlines between neighbours
-            self.stroke(&rgb, 1.0, 0.6);
-        }
+        });
     }
 }
 
@@ -412,6 +417,7 @@ impl Layer {
 
 struct Trail {
     object: u32,
+    label: String,
     colour: String,
     /// Place and time.
     points: VecDeque<(V3, f64)>,
@@ -433,7 +439,8 @@ pub struct Scene {
     bars: Layer,
     bars_size: (f64, f64),
     ratio: f64,
-    font: String,
+    font_room: String,
+    font_sound: String,
     levels: [f64; SLOTS],
     dots: Vec<Dot>,
     trails: Vec<Trail>,
@@ -454,7 +461,8 @@ impl Scene {
             bars: Layer::new(bars)?,
             bars_size: (0.0, 0.0),
             ratio: 1.0,
-            font: "monospace".into(),
+            font_room: "8px monospace".into(),
+            font_sound: "9px monospace".into(),
             levels: [0.0; SLOTS],
             dots: vec![],
             trails: vec![],
@@ -466,7 +474,9 @@ impl Scene {
     }
 
     pub fn resize(&mut self, width: f64, height: f64, ratio: f64, font: String) {
-        (self.view.width, self.view.height, self.ratio, self.font) = (width, height, ratio, font);
+        (self.view.width, self.view.height, self.ratio) = (width, height, ratio);
+        self.font_room = format!("8px {font}");
+        self.font_sound = format!("9px {font}");
         // Zero while Details is closed
         self.bars_size = (f64::from(self.bars.canvas.client_width()), f64::from(self.bars.canvas.client_height()));
         self.bars.fit(self.bars_size, ratio);
@@ -511,7 +521,7 @@ impl Scene {
         for (shown_idx, slot) in self.active.iter().enumerate().filter(|(_, &a)| a).map(|(s, _)| s).enumerate() {
             let level = self.levels[slot];
             let y = (shown_idx as f64 + 0.5) * row - bar / 2.0;
-            ctx.set_fill_style_str(&format!("rgba({GREY},0.22)"));
+            ctx.set_fill_style_str(BAR_BG);
             ctx.fill_rect(0.0, y, width, bar);
             let share = ((20.0 * level.max(1e-9).log10() + 60.0) / 60.0).clamp(0.0, 1.0);
             if share > 0.0 {
@@ -544,8 +554,8 @@ impl Scene {
         pen.listener(view);
         cabinets(true);
         let ctx = &self.room.ctx;
-        ctx.set_font(&format!("8px {}", self.font));
-        ctx.set_fill_style_str(&format!("rgba({GREY},0.8)"));
+        ctx.set_font(&self.font_room);
+        ctx.set_fill_style_str(GREY_LABEL);
         ctx.set_text_align("center");
         let front = view.project([0.0, 1.0, FLOOR]);
         let _ = ctx.fill_text("FRONT", front.x, front.y);
@@ -565,7 +575,7 @@ impl Scene {
                     // Golden angle: the hues of any number of objects stay apart.
                     let hue = (f64::from(dot.object) * 137.508) % 360.0;
                     let colour = format!("hsl({hue:.0},85%,62%)");
-                    self.trails.push(Trail { object: dot.object, colour, points: VecDeque::new() });
+                    self.trails.push(Trail { object: dot.object, label: dot.object.to_string(), colour, points: VecDeque::new() });
                     self.trails.len() - 1
                 }
             };
@@ -598,7 +608,7 @@ impl Scene {
         let (ctx, view) = (&self.sound.ctx, &self.view);
         ctx.clear_rect(0.0, 0.0, view.width, view.height);
         ctx.set_global_alpha(1.0);
-        ctx.set_font(&format!("9px {}", self.font));
+        ctx.set_font(&self.font_sound);
         let disc = |x: f64, y: f64, r: f64, alpha: f64| {
             ctx.set_global_alpha(alpha);
             ctx.begin_path();
@@ -617,7 +627,7 @@ impl Scene {
             disc(p.x, p.y, (6.0 + 26.0 * dot.size) * scale, 0.06 + 0.32 * dot.size);
             disc(p.x, p.y, (3.0 + 8.0 * dot.size) * scale, 0.55 + 0.4 * dot.size);
             ctx.set_global_alpha(0.85);
-            let _ = ctx.fill_text(&dot.object.to_string(), p.x + 7.0, p.y + 3.0);
+            let _ = ctx.fill_text(&trail.label, p.x + 7.0, p.y + 3.0);
         }
     }
 }

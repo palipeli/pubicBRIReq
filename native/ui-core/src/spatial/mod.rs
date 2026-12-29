@@ -348,10 +348,20 @@ impl Spatial {
 
     fn apply(self: &Rc<Self>, next: Settings) {
         let before = self.settings.replace(next);
-        let (same_layout, same_decoder, same_gains, same_room) = {
+        let (same_layout, same_decoder, same_gains, same_room, vol_changed, vol_db) = {
             let now = self.settings.borrow();
-            (now.layout == before.layout, now.decoder() == before.decoder(), now.gains() == before.gains(), now.brir_set_meta == before.brir_set_meta)
+            (
+                now.layout == before.layout,
+                now.decoder() == before.decoder(),
+                now.gains() == before.gains(),
+                now.brir_set_meta == before.brir_set_meta,
+                (now.volume_db - before.volume_db).abs() > 1e-9,
+                now.volume_db,
+            )
         };
+        if vol_changed {
+            crate::app::controls::set_player_volume(vol_db, true);
+        }
         self.set_volume();
         self.render_settings();
         self.render_transport();
@@ -381,7 +391,10 @@ impl Spatial {
     }
 
     fn set_volume(&self) {
-        let level = {
+        let (_, muted) = crate::app::controls::player_volume();
+        let level = if muted {
+            0.0
+        } else {
             let s = self.settings.borrow();
             model::gain(s.volume_db + s.preamp_db)
         };
@@ -820,6 +833,7 @@ impl Spatial {
     }
 
     fn start(self: &Rc<Self>) {
+        crate::app::controls::set_player_source("spatial");
         let session = self.session.get() + 1;
         self.session.set(session);
         self.cancel(IDLE);
@@ -922,9 +936,11 @@ impl Spatial {
         {
             let run = self.run.borrow();
             let Some(run) = run.as_ref() else { return };
-            // Back from silence: at the right level from the first sample.
+            // Back from silence: at the right level from the first sample (honouring shared player mute).
+            let (_, muted) = crate::app::controls::player_volume();
             let s = self.settings.borrow();
-            reflect_set(&reflect_get(&run.gain, "gain"), "value", &model::gain(s.volume_db + s.preamp_db).into());
+            let level = if muted { 0.0 } else { model::gain(s.volume_db + s.preamp_db) };
+            reflect_set(&reflect_get(&run.gain, "gain"), "value", &level.into());
             call_method(&run.gain, "connect", &[reflect_get(&self.bridge("getAudioEngine", &[]), "binauralBus")]);
         }
         self.node(&[("play", true.into())]);
@@ -1014,6 +1030,7 @@ impl Spatial {
 
     fn play(self: &Rc<Self>) {
         let Some((key, _)) = self.current() else { return };
+        crate::app::controls::set_player_source("spatial");
         let engine = reflect_get(&self.bridge("getAudioEngine", &[]), "ctx");
         let ready = self.run.borrow().as_ref().is_some_and(|r| r.key == key && r.opened && r.ctx == engine);
         if self.phase.get() != Phase::Paused || !ready {
@@ -1262,6 +1279,16 @@ impl Spatial {
         if let Ok(Some(row)) = self.doc.query_selector("#spatialPlaylistTracks [aria-current]") {
             let _ = row.class_list().toggle_with_force("playing", playing);
         }
+        if let Some(dot) = self.el("spatialBarTrackDot") {
+            dot.set_class_name(if playing {
+                "w-2.5 h-2.5 rounded-full bg-emerald-400 shadow-[0_0_10px_rgba(52,211,153,0.9)] shrink-0"
+            } else if track {
+                "w-2.5 h-2.5 rounded-full bg-sky-400 shrink-0"
+            } else {
+                "w-2.5 h-2.5 rounded-full bg-slate-500 shrink-0"
+            });
+        }
+        crate::app::controls::sync_source_ui();
         self.render_time();
     }
 
@@ -1272,6 +1299,7 @@ impl Spatial {
         let line = |parts: [&str; 3]| parts.into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" · ");
         let has = current.is_some();
         self.set_text("spatialNowTitle", if has { tags.label() } else { "No track" });
+        self.set_text("spatialBarTrackName", if has { tags.label() } else { "No Spatial track" });
         self.set_text("spatialNowArtist", if has { tags.artist() } else { "Import .ec3, .m4a or .mp4 files" });
         self.set_text("spatialNowAlbum", &line([&tags.album, &tags.genre, &tags.year]));
         self.set_text("spatialAlbumArtFallback", &if has { tags.initials() } else { "♪".into() });
@@ -1773,6 +1801,14 @@ impl Spatial {
         self.click("spatialNextBtn", |a| a.step(true));
         self.click("spatialRepeatBtn", Self::next_repeat);
         self.click("spatialShuffleBtn", |a| a.edit(|s| s.shuffle = !s.shuffle));
+        self.click("spatialBarTrackBtn", |a| {
+            if let Some(tab) = a.el("uiTabBtn-spatial") {
+                tab.unchecked_ref::<HtmlElement>().click();
+            }
+            if let Ok(Some(btn)) = a.doc.query_selector("[data-drawer=\"playlist\"][aria-expanded=\"false\"]") {
+                btn.unchecked_ref::<HtmlElement>().click();
+            }
+        });
         self.on("spatialSeekRange", "input", |a, v| {
             a.seeking.set(true);
             let at = v.parse().unwrap_or(0.0);
@@ -2009,9 +2045,11 @@ impl Spatial {
 
     fn wire_keys(self: &Rc<Self>) {
         let a = self.clone();
-        // Capture phase: before the space bar of the other player.
+        // Capture phase: Spatial transport/seek/volume shortcuts when Spatial is active
+        // in the universal player bar (Space is handled uniformly in app/controls.rs).
         dom::on_capture(&dom::document_js(&self.doc), "keydown", move |ev| {
-            if a.window_tab() != "spatial" || ["metaKey", "ctrlKey", "altKey"].iter().any(|k| dom::bool_prop(&ev, k)) {
+            let active = a.window_tab() == "spatial" || crate::app::controls::player_source() == "spatial";
+            if !active || ["metaKey", "ctrlKey", "altKey"].iter().any(|k| dom::bool_prop(&ev, k)) {
                 return;
             }
             let target = reflect_get(&ev, "target").dyn_into::<Element>();
@@ -2019,9 +2057,8 @@ impl Spatial {
                 return;
             }
             let by = if dom::bool_prop(&ev, "shiftKey") { 30.0 } else { 5.0 };
-            let volume = |change: f64| a.edit(|s| s.volume_db = (s.volume_db + change).clamp(-60.0, 6.0));
+            let volume = |change: f64| a.edit(|s| s.volume_db = (s.volume_db + change).clamp(-60.0, 12.0));
             match dom::str_prop(&ev, "key").as_str() {
-                " " => a.toggle(),
                 "ArrowLeft" => a.seek(a.position.get() - by),
                 "ArrowRight" => a.seek(a.position.get() + by),
                 "ArrowUp" => volume(2.0),
@@ -2058,6 +2095,50 @@ pub fn tab_changed() {
     if let Some(player) = PLAYER.with_borrow(|p| p.clone()) {
         player.update_visible();
     }
+}
+
+/// Drive one frame of the Spatial player from the engine's meter tick without JS reflection.
+pub fn tick() {
+    PLAYER.with_borrow(|p| {
+        if let Some(player) = p {
+            player.tick();
+        }
+    });
+}
+
+/// Toggle Spatial playback from the universal Spacebar shortcut.
+pub fn toggle_playback() {
+    if let Some(player) = PLAYER.with_borrow(|p| p.clone()) {
+        if player.current().is_some() {
+            player.toggle();
+        } else {
+            player.toast("Import a Spatial track (.ec3, .m4a, .mp4) to play.", "warn");
+        }
+    }
+}
+
+/// Whether Spatial is actively playing or paused with a loaded stream.
+pub fn active_or_loaded() -> bool {
+    PLAYER.with_borrow(|p| p.as_ref().is_some_and(|a| a.loaded()))
+}
+
+/// Whether Spatial has a track selected in its library.
+pub fn has_track() -> bool {
+    PLAYER.with_borrow(|p| p.as_ref().is_some_and(|a| a.current().is_some()))
+}
+
+/// Sync shared player volume & mute from the universal player bar into Spatial.
+pub fn sync_player_volume(db: f64, _muted: bool) {
+    let Some(player) = PLAYER.with_borrow(|p| p.clone()) else { return };
+    {
+        let mut s = player.settings.borrow_mut();
+        s.volume_db = db;
+    }
+    if let Some(el) = player.el("spatialVolumeRange") {
+        reflect_set(&el, "value", &db.to_string().into());
+    }
+    player.set_text("spatialVolumeVal", &format!("{db:.1} dB"));
+    player.set_volume();
 }
 
 /// A room or listener is being downloaded; `None`: finished.

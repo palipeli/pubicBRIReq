@@ -2213,10 +2213,6 @@ function __wbg_get_imports() {
         __wbg_set_globalAlpha_73a46bf527cbd549: function(arg0, arg1) {
             arg0.globalAlpha = arg1;
         },
-        __wbg_set_globalCompositeOperation_84c32afd22b2f4b4: function() { return handleError(function (arg0, arg1, arg2) {
-            var v0 = getCachedStringFromWasm0(arg1, arg2);
-            arg0.globalCompositeOperation = v0;
-        }, arguments); },
         __wbg_set_height_403ab6eba9e57b09: function(arg0, arg1) {
             arg0.height = arg1 >>> 0;
         },

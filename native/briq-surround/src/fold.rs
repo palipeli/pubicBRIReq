@@ -109,8 +109,29 @@ impl Fft {
 
 fn radix_two(xr: &[f32], xi: &[f32], yr: &mut [f32], yi: &mut [f32]) {
     for (x, y) in [(xr, yr), (xi, yi)] {
-        let (a, b) = x.split_at(x.len() / 2);
-        let (sum, difference) = y.split_at_mut(a.len());
+        let half = x.len() / 2;
+        let (a, b) = x.split_at(half);
+        let (sum, difference) = y.split_at_mut(half);
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            use core::arch::wasm32::*;
+            let end = half & !3;
+            let mut i = 0;
+            while i < end {
+                unsafe {
+                    let av = v128_load(a.as_ptr().add(i) as *const v128);
+                    let bv = v128_load(b.as_ptr().add(i) as *const v128);
+                    v128_store(sum.as_mut_ptr().add(i) as *mut v128, f32x4_add(av, bv));
+                    v128_store(difference.as_mut_ptr().add(i) as *mut v128, f32x4_sub(av, bv));
+                }
+                i += 4;
+            }
+            for i in end..half {
+                sum[i] = a[i] + b[i];
+                difference[i] = a[i] - b[i];
+            }
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
         for (((a, b), s), d) in a.iter().zip(b).zip(sum).zip(difference) {
             *s = a + b;
             *d = a - b;
@@ -146,6 +167,45 @@ fn radix_four(xr: &[f32], xi: &[f32], yr: &mut [f32], yi: &mut [f32], m: usize, 
     if stride == 1 {
         // One butterfly after the other: groups of four across, then transposed.
         let groups = yr.chunks_exact_mut(16).zip(yi.chunks_exact_mut(16));
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            use core::arch::wasm32::*;
+            #[inline(always)]
+            unsafe fn store_transpose(dst: &mut [f32], u0: v128, u1: v128, u2: v128, u3: v128) {
+                let t0 = i32x4_shuffle::<0, 4, 1, 5>(u0, u1);
+                let t1 = i32x4_shuffle::<2, 6, 3, 7>(u0, u1);
+                let t2 = i32x4_shuffle::<0, 4, 1, 5>(u2, u3);
+                let t3 = i32x4_shuffle::<2, 6, 3, 7>(u2, u3);
+                let p = dst.as_mut_ptr();
+                v128_store(p as *mut v128, i32x4_shuffle::<0, 1, 4, 5>(t0, t2));
+                v128_store(p.add(4) as *mut v128, i32x4_shuffle::<2, 3, 6, 7>(t0, t2));
+                v128_store(p.add(8) as *mut v128, i32x4_shuffle::<0, 1, 4, 5>(t1, t3));
+                v128_store(p.add(12) as *mut v128, i32x4_shuffle::<2, 3, 6, 7>(t1, t3));
+            }
+            for (g, (yr, yi)) in groups.enumerate() {
+                let off = 4 * g;
+                unsafe {
+                    let ld = |s: &[f32]| v128_load(s.as_ptr().add(off) as *const v128);
+                    let (a_r, b_r, c_r, d_r) = (ld(ar), ld(br), ld(cr), ld(dr));
+                    let (a_i, b_i, c_i, d_i) = (ld(ai), ld(bi), ld(ci), ld(di));
+                    let (acr, aci) = (f32x4_add(a_r, c_r), f32x4_add(a_i, c_i));
+                    let (amr, ami) = (f32x4_sub(a_r, c_r), f32x4_sub(a_i, c_i));
+                    let (bdr, bdi) = (f32x4_add(b_r, d_r), f32x4_add(b_i, d_i));
+                    let (bmr, bmi) = (f32x4_sub(b_r, d_r), f32x4_sub(b_i, d_i));
+                    let (u0r, u0i) = (f32x4_add(acr, bdr), f32x4_add(aci, bdi));
+                    let (t1r, t1i) = (f32x4_add(amr, bmi), f32x4_sub(ami, bmr));
+                    let (t2r, t2i) = (f32x4_sub(acr, bdr), f32x4_sub(aci, bdi));
+                    let (t3r, t3i) = (f32x4_sub(amr, bmi), f32x4_add(ami, bmr));
+                    let (w0, w1, w2, w3, w4, w5) = (ld(w[0]), ld(w[1]), ld(w[2]), ld(w[3]), ld(w[4]), ld(w[5]));
+                    let (u1r, u1i) = (f32x4_sub(f32x4_mul(t1r, w0), f32x4_mul(t1i, w1)), f32x4_add(f32x4_mul(t1r, w1), f32x4_mul(t1i, w0)));
+                    let (u2r, u2i) = (f32x4_sub(f32x4_mul(t2r, w2), f32x4_mul(t2i, w3)), f32x4_add(f32x4_mul(t2r, w3), f32x4_mul(t2i, w2)));
+                    let (u3r, u3i) = (f32x4_sub(f32x4_mul(t3r, w4), f32x4_mul(t3i, w5)), f32x4_add(f32x4_mul(t3r, w5), f32x4_mul(t3i, w4)));
+                    store_transpose(yr, u0r, u1r, u2r, u3r);
+                    store_transpose(yi, u0i, u1i, u2i, u3i);
+                }
+            }
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
         for (g, (yr, yi)) in groups.enumerate() {
             let (mut ur, mut ui) = ([[0.0f32; 4]; 4], [[0.0f32; 4]; 4]);
             let at = |x: &[f32]| -> [f32; 4] { x[4 * g..4 * g + 4].try_into().expect("four") };
@@ -177,6 +237,47 @@ fn radix_four(xr: &[f32], xi: &[f32], yr: &mut [f32], yi: &mut [f32], m: usize, 
         let (ar, br, cr, dr) = (&ar[from..to], &br[from..to], &cr[from..to], &dr[from..to]);
         let (ai, bi, ci, di) = (&ai[from..to], &bi[from..to], &ci[from..to], &di[from..to]);
         let ([r0, r1, r2, r3], [i0, i1, i2, i3]) = (quarters_mut(yr, stride), quarters_mut(yi, stride));
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        if stride >= 4 {
+            use core::arch::wasm32::*;
+            let (w0, w1, w2, w3, w4, w5) = (
+                f32x4_splat(w[0]), f32x4_splat(w[1]), f32x4_splat(w[2]),
+                f32x4_splat(w[3]), f32x4_splat(w[4]), f32x4_splat(w[5]),
+            );
+            let mut q = 0;
+            while q + 4 <= stride {
+                unsafe {
+                    let ld = |s: &[f32]| v128_load(s.as_ptr().add(q) as *const v128);
+                    let st = |s: &mut [f32], v: v128| v128_store(s.as_mut_ptr().add(q) as *mut v128, v);
+                    let (a_r, b_r, c_r, d_r) = (ld(ar), ld(br), ld(cr), ld(dr));
+                    let (a_i, b_i, c_i, d_i) = (ld(ai), ld(bi), ld(ci), ld(di));
+                    let (acr, aci) = (f32x4_add(a_r, c_r), f32x4_add(a_i, c_i));
+                    let (amr, ami) = (f32x4_sub(a_r, c_r), f32x4_sub(a_i, c_i));
+                    let (bdr, bdi) = (f32x4_add(b_r, d_r), f32x4_add(b_i, d_i));
+                    let (bmr, bmi) = (f32x4_sub(b_r, d_r), f32x4_sub(b_i, d_i));
+                    st(r0, f32x4_add(acr, bdr));
+                    st(i0, f32x4_add(aci, bdi));
+                    let (t1r, t1i) = (f32x4_add(amr, bmi), f32x4_sub(ami, bmr));
+                    let (t2r, t2i) = (f32x4_sub(acr, bdr), f32x4_sub(aci, bdi));
+                    let (t3r, t3i) = (f32x4_sub(amr, bmi), f32x4_add(ami, bmr));
+                    st(r1, f32x4_sub(f32x4_mul(t1r, w0), f32x4_mul(t1i, w1)));
+                    st(i1, f32x4_add(f32x4_mul(t1r, w1), f32x4_mul(t1i, w0)));
+                    st(r2, f32x4_sub(f32x4_mul(t2r, w2), f32x4_mul(t2i, w3)));
+                    st(i2, f32x4_add(f32x4_mul(t2r, w3), f32x4_mul(t2i, w2)));
+                    st(r3, f32x4_sub(f32x4_mul(t3r, w4), f32x4_mul(t3i, w5)));
+                    st(i3, f32x4_add(f32x4_mul(t3r, w5), f32x4_mul(t3i, w4)));
+                }
+                q += 4;
+            }
+            for q in q..stride {
+                let (r, i) = butterfly([ar[q], br[q], cr[q], dr[q]], [ai[q], bi[q], ci[q], di[q]]);
+                (r0[q], i0[q]) = (r[0], i[0]);
+                (r1[q], i1[q]) = (r[1] * w[0] - i[1] * w[1], r[1] * w[1] + i[1] * w[0]);
+                (r2[q], i2[q]) = (r[2] * w[2] - i[2] * w[3], r[2] * w[3] + i[2] * w[2]);
+                (r3[q], i3[q]) = (r[3] * w[4] - i[3] * w[5], r[3] * w[5] + i[3] * w[4]);
+            }
+            continue;
+        }
         for q in 0..stride {
             let (r, i) = butterfly([ar[q], br[q], cr[q], dr[q]], [ai[q], bi[q], ci[q], di[q]]);
             (r0[q], i0[q]) = (r[0], i[0]);
@@ -207,6 +308,28 @@ impl Transform {
         let (first, second) = time.split_at(block);
         let (cos, sin) = self.twist.split_at(block);
         let (re, im) = spectrum.split_at_mut(block);
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            use core::arch::wasm32::*;
+            let end = block & !3;
+            let mut n = 0;
+            while n < end {
+                unsafe {
+                    let f = v128_load(first.as_ptr().add(n) as *const v128);
+                    let s = v128_load(second.as_ptr().add(n) as *const v128);
+                    let c = v128_load(cos.as_ptr().add(n) as *const v128);
+                    let sn = v128_load(sin.as_ptr().add(n) as *const v128);
+                    v128_store(re.as_mut_ptr().add(n) as *mut v128, f32x4_add(f32x4_mul(f, c), f32x4_mul(s, sn)));
+                    v128_store(im.as_mut_ptr().add(n) as *mut v128, f32x4_sub(f32x4_mul(f, sn), f32x4_mul(s, c)));
+                }
+                n += 4;
+            }
+            for n in end..block {
+                re[n] = first[n] * cos[n] + second[n] * sin[n];
+                im[n] = first[n] * sin[n] - second[n] * cos[n];
+            }
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
         for n in 0..block {
             // The twist conjugated, to go with the conjugate placement below.
             re[n] = first[n] * cos[n] + second[n] * sin[n];
@@ -221,81 +344,241 @@ impl Transform {
         let (re, im) = spectrum.split_at_mut(block);
         self.fft.run(im, re);
         let (cos, sin) = self.twist.split_at(block);
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            use core::arch::wasm32::*;
+            let end = block & !3;
+            let mut n = 0;
+            while n < end {
+                unsafe {
+                    let r = v128_load(re.as_ptr().add(n) as *const v128);
+                    let m = v128_load(im.as_ptr().add(n) as *const v128);
+                    let c = v128_load(cos.as_ptr().add(n) as *const v128);
+                    let sn = v128_load(sin.as_ptr().add(n) as *const v128);
+                    v128_store(out.as_mut_ptr().add(n) as *mut v128, f32x4_sub(f32x4_mul(r, sn), f32x4_mul(m, c)));
+                }
+                n += 4;
+            }
+            for n in end..block {
+                out[n] = re[n] * sin[n] - im[n] * cos[n];
+            }
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
         for n in 0..block {
             out[n] = re[n] * sin[n] - im[n] * cos[n];
         }
     }
 }
 
-/// Bins accumulated at once: the tile's accumulator stays in cache while
-/// every term streams past it, instead of the whole spectrum being
-/// re-read and re-written per term. Per bin the terms still add in the
-/// same order, so the result is bit-identical to the untiled loop.
-const TILE: usize = 4096;
-
-/// `acc += x * h` over one tile of bins (real and imaginary planes given
-/// separately). On wasm32 the loop runs four lanes wide with plain
-/// simd128 multiply/add/subtract, in the scalar loop's order, so the
-/// result is bit-identical to it (relaxed-simd FMA is not assumed: every
-/// browser MyBRIR runs on already passes the simd128 probe).
+/// True if any sample in `s` is non-zero (SIMD128-accelerated on wasm32).
 #[inline]
-fn multiply_add(
-    ar: &mut [f32],
-    ai: &mut [f32],
-    xr: &[f32],
-    xi: &[f32],
-    hr: &[f32],
-    hi: &[f32],
-) {
+fn any_nonzero(s: &[f32]) -> bool {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        unsafe { multiply_add_wasm(ar, ai, xr, xi, hr, hi) }
+    unsafe {
+        use core::arch::wasm32::*;
+        let zero = f32x4_splat(0.0);
+        let p = s.as_ptr();
+        let n = s.len();
+        let mut i = 0;
+        while i + 8 <= n {
+            let v0 = v128_load(p.add(i) as *const v128);
+            let v1 = v128_load(p.add(i + 4) as *const v128);
+            if v128_any_true(v128_or(f32x4_ne(v0, zero), f32x4_ne(v1, zero))) {
+                return true;
+            }
+            i += 8;
+        }
+        while i < n {
+            if *p.add(i) != 0.0 {
+                return true;
+            }
+            i += 1;
+        }
+        return false;
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    s.iter().any(|&x| x != 0.0)
+}
+
+#[inline]
+fn scale_copy(dst: &mut [f32], src: &[f32], gain: f32) {
+    if gain == 0.0 {
+        dst.fill(0.0);
         return;
     }
-    #[allow(unreachable_code)]
-    {
-        for k in 0..ar.len() {
-            ar[k] += xr[k] * hr[k] - xi[k] * hi[k];
-            ai[k] += xr[k] * hi[k] + xi[k] * hr[k];
+    if gain == 1.0 {
+        dst.copy_from_slice(src);
+        return;
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    unsafe {
+        use core::arch::wasm32::*;
+        let n = dst.len();
+        let gv = f32x4_splat(gain);
+        let mut i = 0;
+        let end = n & !3;
+        while i < end {
+            let v = v128_load(src.as_ptr().add(i) as *const v128);
+            v128_store(dst.as_mut_ptr().add(i) as *mut v128, f32x4_mul(v, gv));
+            i += 4;
         }
+        for i in end..n {
+            dst[i] = src[i] * gain;
+        }
+        return;
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    for (o, &x) in dst.iter_mut().zip(src) {
+        *o = x * gain;
     }
 }
 
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-unsafe fn multiply_add_wasm(
-    ar: &mut [f32],
-    ai: &mut [f32],
-    xr: &[f32],
-    xi: &[f32],
-    hr: &[f32],
-    hi: &[f32],
-) {
-    use core::arch::wasm32::*;
-    let bins = ar.len();
-    let mut k = 0;
-    let end = bins & !3;
-    while k < end {
-        // SAFETY: `k + 4 <= bins` for every slice involved.
-        unsafe {
-            let load = |s: &[f32]| v128_load(s.as_ptr().add(k) as *const v128);
-            let (xrv, xiv, hrv, hiv) = (load(xr), load(xi), load(hr), load(hi));
-            let arv = f32x4_add(f32x4_sub(f32x4_mul(xrv, hrv), f32x4_mul(xiv, hiv)), load(ar));
-            let aiv = f32x4_add(f32x4_add(f32x4_mul(xrv, hiv), f32x4_mul(xiv, hrv)), load(ai));
-            v128_store(ar.as_mut_ptr().add(k) as *mut v128, arv);
-            v128_store(ai.as_mut_ptr().add(k) as *mut v128, aiv);
+/// Pack planar `(re[0..n], im[0..n])` into 4-bin interleaved groups `[re0..3, im0..3, ...]`.
+#[inline]
+fn pack_x(planar: &[f32], packed: &mut [f32]) {
+    let n = planar.len() / 2;
+    let (re, im) = planar.split_at(n);
+    let groups = n / 4;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    unsafe {
+        use core::arch::wasm32::*;
+        let (rp, ip, dst) = (re.as_ptr(), im.as_ptr(), packed.as_mut_ptr());
+        for g in 0..groups {
+            v128_store(dst.add(8 * g) as *mut v128, v128_load(rp.add(4 * g) as *const v128));
+            v128_store(dst.add(8 * g + 4) as *mut v128, v128_load(ip.add(4 * g) as *const v128));
         }
-        k += 4;
+        return;
     }
-    for k in k..bins {
-        ar[k] += xr[k] * hr[k] - xi[k] * hi[k];
-        ai[k] += xr[k] * hi[k] + xi[k] * hr[k];
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    for g in 0..groups {
+        packed[8 * g..8 * g + 4].copy_from_slice(&re[4 * g..4 * g + 4]);
+        packed[8 * g + 4..8 * g + 8].copy_from_slice(&im[4 * g..4 * g + 4]);
+    }
+}
+
+/// Pack left and right planar IR spectra into 4-bin interleaved quads `[hlr, hli, hrr, hri]`.
+fn pack_h_lr(hl: &[f32], hr: &[f32]) -> Spectrum {
+    let n = hl.len() / 2;
+    let (hlr, hli) = hl.split_at(n);
+    let (hrr, hri) = hr.split_at(n);
+    let mut out = vec![0.0f32; 4 * n].into_boxed_slice();
+    for g in 0..n / 4 {
+        out[16 * g..16 * g + 4].copy_from_slice(&hlr[4 * g..4 * g + 4]);
+        out[16 * g + 4..16 * g + 8].copy_from_slice(&hli[4 * g..4 * g + 4]);
+        out[16 * g + 8..16 * g + 12].copy_from_slice(&hrr[4 * g..4 * g + 4]);
+        out[16 * g + 12..16 * g + 16].copy_from_slice(&hri[4 * g..4 * g + 4]);
+    }
+    out
+}
+
+/// Unpack one ear (`ear == 0` left, `ear == 1` right) from packed `[alr, ali, arr, ari]` into planar `(re, im)`.
+#[inline]
+fn unpack_acc(acc_lr: &[f32], planar: &mut [f32], ear: usize) {
+    let n = planar.len() / 2;
+    let (re, im) = planar.split_at_mut(n);
+    let groups = n / 4;
+    let eo = ear * 8;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    unsafe {
+        use core::arch::wasm32::*;
+        let (src, rp, ip) = (acc_lr.as_ptr().add(eo), re.as_mut_ptr(), im.as_mut_ptr());
+        for g in 0..groups {
+            v128_store(rp.add(4 * g) as *mut v128, v128_load(src.add(16 * g) as *const v128));
+            v128_store(ip.add(4 * g) as *mut v128, v128_load(src.add(16 * g + 4) as *const v128));
+        }
+        return;
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    for g in 0..groups {
+        re[4 * g..4 * g + 4].copy_from_slice(&acc_lr[16 * g + eo..16 * g + eo + 4]);
+        im[4 * g..4 * g + 4].copy_from_slice(&acc_lr[16 * g + eo + 4..16 * g + eo + 8]);
+    }
+}
+
+/// Fused L+R spectral accumulation over L1-resident tiles (`TILE_G = 128` 4-bin groups = 8 KB).
+/// Streams 1 term per pass (only 2 contiguous DRAM/L2 streams: `x` and `h`, 10 live vector regs
+/// so zero spills), loading each input spectrum `x` once for both ears and zero-initializing on
+/// the first term (no `fill` pass).
+#[inline]
+fn accumulate_lr_tiled(acc_lr: &mut [f32], terms: &[(*const f32, *const f32)], groups: usize) {
+    const TILE_G: usize = 128;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    unsafe {
+        use core::arch::wasm32::*;
+        let ap = acc_lr.as_mut_ptr();
+        let Some((&(x0, h0), rest)) = terms.split_first() else {
+            return;
+        };
+        for start in (0..groups).step_by(TILE_G) {
+            let end = (start + TILE_G).min(groups);
+            for g in start..end {
+                let xp = x0.add(8 * g);
+                let hp = h0.add(16 * g);
+                let xr = v128_load(xp as *const v128);
+                let xi = v128_load(xp.add(4) as *const v128);
+                let hlr = v128_load(hp as *const v128);
+                let hli = v128_load(hp.add(4) as *const v128);
+                let hrr = v128_load(hp.add(8) as *const v128);
+                let hri = v128_load(hp.add(12) as *const v128);
+                let p = ap.add(16 * g);
+                v128_store(p as *mut v128, f32x4_sub(f32x4_mul(xr, hlr), f32x4_mul(xi, hli)));
+                v128_store(p.add(4) as *mut v128, f32x4_add(f32x4_mul(xr, hli), f32x4_mul(xi, hlr)));
+                v128_store(p.add(8) as *mut v128, f32x4_sub(f32x4_mul(xr, hrr), f32x4_mul(xi, hri)));
+                v128_store(p.add(12) as *mut v128, f32x4_add(f32x4_mul(xr, hri), f32x4_mul(xi, hrr)));
+            }
+            for &(x, h) in rest {
+                for g in start..end {
+                    let xp = x.add(8 * g);
+                    let hp = h.add(16 * g);
+                    let p = ap.add(16 * g);
+                    let xr = v128_load(xp as *const v128);
+                    let xi = v128_load(xp.add(4) as *const v128);
+                    let hlr = v128_load(hp as *const v128);
+                    let hli = v128_load(hp.add(4) as *const v128);
+                    let hrr = v128_load(hp.add(8) as *const v128);
+                    let hri = v128_load(hp.add(12) as *const v128);
+                    let alr = f32x4_add(v128_load(p as *const v128), f32x4_sub(f32x4_mul(xr, hlr), f32x4_mul(xi, hli)));
+                    let ali = f32x4_add(v128_load(p.add(4) as *const v128), f32x4_add(f32x4_mul(xr, hli), f32x4_mul(xi, hlr)));
+                    let arr = f32x4_add(v128_load(p.add(8) as *const v128), f32x4_sub(f32x4_mul(xr, hrr), f32x4_mul(xi, hri)));
+                    let ari = f32x4_add(v128_load(p.add(12) as *const v128), f32x4_add(f32x4_mul(xr, hri), f32x4_mul(xi, hrr)));
+                    v128_store(p as *mut v128, alr);
+                    v128_store(p.add(4) as *mut v128, ali);
+                    v128_store(p.add(8) as *mut v128, arr);
+                    v128_store(p.add(12) as *mut v128, ari);
+                }
+            }
+        }
+        return;
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    unsafe {
+        acc_lr.fill(0.0);
+        for start in (0..groups).step_by(TILE_G) {
+            let end = (start + TILE_G).min(groups);
+            for &(x, h) in terms {
+                for g in start..end {
+                    let xp = x.add(8 * g);
+                    let hp = h.add(16 * g);
+                    let ap = acc_lr.as_mut_ptr().add(16 * g);
+                    for lane in 0..4 {
+                        let (xr, xi) = (*xp.add(lane), *xp.add(4 + lane));
+                        let (hlr, hli) = (*hp.add(lane), *hp.add(4 + lane));
+                        let (hrr, hri) = (*hp.add(8 + lane), *hp.add(12 + lane));
+                        *ap.add(lane) += xr * hlr - xi * hli;
+                        *ap.add(4 + lane) += xr * hli + xi * hlr;
+                        *ap.add(8 + lane) += xr * hrr - xi * hri;
+                        *ap.add(12 + lane) += xr * hri + xi * hrr;
+                    }
+                }
+            }
+        }
     }
 }
 
 struct Speaker {
-    /// Per ear, the partitions worth convolving and their delay in blocks.
-    ears: [Vec<(usize, Spectrum)>; 2],
-    /// Input spectra, a ring over blocks; `false` where the block was silent.
+    /// Active L+R IR partitions, packed as 4-bin quads `[hlr, hli, hrr, hri]` with delay in blocks.
+    pairs: Vec<(usize, Spectrum)>,
+    /// Input spectra, a ring over blocks packed as 4-bin pairs `[xr, xi]`; `false` where silent.
     history: Vec<(bool, Spectrum)>,
     /// The previous block, then the current one.
     window: Vec<f32>,
@@ -316,7 +599,12 @@ pub struct Fold {
     lowpasses: Vec<Lowpass>,
     at: usize,
     partitions: usize,
-    acc: Spectrum,
+    /// Scratch planar spectrum (`2 * block`) for forward/inverse FFT.
+    tmp_spec: Spectrum,
+    /// Packed L+R accumulator (`4 * block`) laid out as 4-bin quads `[alr, ali, arr, ari]`.
+    acc_lr: Spectrum,
+    /// Reused active `(packed_x, packed_h_lr)` term pointer list (zero allocations in `process`).
+    terms: Vec<(*const f32, *const f32)>,
 }
 
 impl Fold {
@@ -378,25 +666,45 @@ impl Fold {
             }
             // The inverse transform is unnormalized.
             let scale = 1.0 / energy.max(1e-20).sqrt() / block as f64;
-            let mut ears = [Vec::new(), Vec::new()];
+            let mut pairs = Vec::new();
             if !is_lfe[index] {
-                for (ear, ir) in ears.iter_mut().zip(pair.chunks_exact(taps)) {
-                    for (delay, part) in ir.chunks(block).enumerate() {
-                        if part.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>() <= energy * PRUNE {
-                            continue;
-                        }
+                let (ir_l, ir_r) = pair.split_at(taps);
+                let num_parts = taps.div_ceil(block);
+                let mut spec_l = empty();
+                let mut spec_r = empty();
+                for delay in 0..num_parts {
+                    let from = delay * block;
+                    let to = (from + block).min(taps);
+                    let part_l = &ir_l[from..to];
+                    let part_r = &ir_r[from..to];
+                    let keep_l = part_l.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>() > energy * PRUNE;
+                    let keep_r = part_r.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>() > energy * PRUNE;
+                    if !keep_l && !keep_r {
+                        continue;
+                    }
+                    if keep_l {
                         time.fill(0.0);
-                        for (t, &v) in time.iter_mut().zip(part) {
+                        for (t, &v) in time.iter_mut().zip(part_l) {
                             *t = (f64::from(v) * scale) as f32;
                         }
-                        let mut spectrum = empty();
-                        transform.forward(&time, &mut spectrum);
-                        partitions = partitions.max(delay + 1);
-                        ear.push((delay, spectrum));
+                        transform.forward(&time, &mut spec_l);
+                    } else {
+                        spec_l.fill(0.0);
                     }
+                    if keep_r {
+                        time.fill(0.0);
+                        for (t, &v) in time.iter_mut().zip(part_r) {
+                            *t = (f64::from(v) * scale) as f32;
+                        }
+                        transform.forward(&time, &mut spec_r);
+                    } else {
+                        spec_r.fill(0.0);
+                    }
+                    partitions = partitions.max(delay + 1);
+                    pairs.push((delay, pack_h_lr(&spec_l, &spec_r)));
                 }
             }
-            speakers.push(Speaker { ears, history: Vec::new(), window: Vec::new(), gain: 0.0 });
+            speakers.push(Speaker { pairs, history: Vec::new(), window: Vec::new(), gain: 0.0 });
         }
         for (index, speaker) in speakers.iter_mut().enumerate() {
             if !is_lfe[index] {
@@ -416,7 +724,9 @@ impl Fold {
             lowpasses: lfes.iter().map(|_| Lowpass::new(rate)).collect(),
             at: 0,
             partitions,
-            acc: empty(),
+            tmp_spec: empty(),
+            acc_lr: vec![0.0f32; 4 * block].into_boxed_slice(),
+            terms: Vec::with_capacity(count * partitions),
         })
     }
 
@@ -467,7 +777,7 @@ impl Fold {
             let step = (to - from) / n as f32;
             let source = &input[index * n..][..n];
             if step == 0.0 {
-                now.iter_mut().zip(source).for_each(|(o, &x)| *o = x * to);
+                scale_copy(now, source, to);
             } else {
                 now.iter_mut().zip(source).enumerate().for_each(|(i, (o, &x))| *o = x * (from + step * (i + 1) as f32));
             }
@@ -478,7 +788,7 @@ impl Fold {
                     let source = &input[lfe * n..][..n];
                     let (from, to) = (self.lfe_gains[k], self.targets[lfe]);
                     let step = (to - from) / n as f32;
-                    if !self.lowpasses[k].idle() || source.iter().any(|&x| x != 0.0) {
+                    if !self.lowpasses[k].idle() || any_nonzero(source) {
                         for (i, (o, &x)) in now.iter_mut().zip(source).enumerate() {
                             *o += self.lowpasses[k].run(x) * (from + step * (i + 1) as f32);
                         }
@@ -487,47 +797,31 @@ impl Fold {
                 }
             }
             let (sounding, spectrum) = &mut speaker.history[self.at];
-            *sounding = speaker.window.iter().any(|&x| x != 0.0);
+            *sounding = any_nonzero(&speaker.window);
             if *sounding {
-                self.transform.forward(&speaker.window, spectrum);
+                self.transform.forward(&speaker.window, &mut self.tmp_spec);
+                pack_x(&self.tmp_spec, spectrum);
             }
         }
-        for (ear, out) in [left, right].into_iter().enumerate() {
-            let sounding = self.speakers.iter().any(|speaker| {
-                speaker.ears[ear].iter().any(|&(delay, _)| {
-                    speaker.history[(self.at + self.partitions - delay) % self.partitions].0
-                })
-            });
-            if !sounding {
-                out[..n].fill(0.0);
-                continue;
-            }
-            let (acc_re, acc_im) = self.acc.split_at_mut(n);
-            for tile in (0..n).step_by(TILE) {
-                let end = (tile + TILE).min(n);
-                acc_re[tile..end].fill(0.0);
-                acc_im[tile..end].fill(0.0);
-                for speaker in &self.speakers {
-                    for (delay, h) in &speaker.ears[ear] {
-                        let (active, x) = &speaker.history[(self.at + self.partitions - delay) % self.partitions];
-                        if !*active {
-                            continue;
-                        }
-                        let (xr, xi) = x.split_at(n);
-                        let (hr, hi) = h.split_at(n);
-                        multiply_add(
-                            &mut acc_re[tile..end],
-                            &mut acc_im[tile..end],
-                            &xr[tile..end],
-                            &xi[tile..end],
-                            &hr[tile..end],
-                            &hi[tile..end],
-                        );
-                    }
+        self.terms.clear();
+        for speaker in &self.speakers {
+            for (delay, h) in &speaker.pairs {
+                let (active, x) = &speaker.history[(self.at + self.partitions - delay) % self.partitions];
+                if *active {
+                    self.terms.push((x.as_ptr(), h.as_ptr()));
                 }
             }
-            self.transform.inverse(&mut self.acc, &mut out[..n]);
         }
+        if self.terms.is_empty() {
+            left[..n].fill(0.0);
+            right[..n].fill(0.0);
+            return;
+        }
+        accumulate_lr_tiled(&mut self.acc_lr, &self.terms, n / 4);
+        unpack_acc(&self.acc_lr, &mut self.tmp_spec, 0);
+        self.transform.inverse(&mut self.tmp_spec, &mut left[..n]);
+        unpack_acc(&self.acc_lr, &mut self.tmp_spec, 1);
+        self.transform.inverse(&mut self.tmp_spec, &mut right[..n]);
     }
 }
 

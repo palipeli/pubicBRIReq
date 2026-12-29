@@ -266,10 +266,14 @@ pub fn ensure() -> R {
     e.set("mediaSource", &source);
     let on = e.bool("dspActive") as u8 as f64;
     let input = gain("dspInputBus", 1.0);
-    let (files, live) = (gain("fileInputBus", 1.0), gain("liveInputBus", 1.0));
+    // Player volume (Tracks & Spatial) is separated from Live input volume:
+    // fileInputBus carries the player gain for analyzer tracks, liveInputBus carries
+    // the independent live output gain, and outputGainNode stays unity as the sum bus.
+    let player_gain = if e.bool("muted") { 0.0 } else { db_gain(e.f64("outputGainDb")) };
+    let (files, live) = (gain("fileInputBus", player_gain), gain("liveInputBus", live::output_gain_linear()));
     let binaural = gain("binauralBus", 1.0);
     let (dry, dsp) = (gain("dryBypassGain", 1.0 - on), gain("dspMasterGain", on));
-    let out = gain("outputGainNode", if e.bool("muted") { 0.0 } else { db_gain(e.f64("outputGainDb")) });
+    let out = gain("outputGainNode", 1.0);
     e.set("meterSplitter", ctx.call("createChannelSplitter", args![2]));
     for (name, size) in [("analyserL", 1024), ("analyserR", 1024), ("fftAnalyser", 8192)] {
         let a = ctx.call("createAnalyser", &[]);
@@ -513,7 +517,7 @@ fn tick() {
         live::detect_wedge(at);
     }
     if spatial_playing() {
-        win().call("spatialTick", &[]);
+        crate::spatial::tick();
     }
     // It fades out after playback. Only fetch the FFT analyser handle when drawing or fading.
     let show = !hidden && quick::engine(|e| e.fft_tap()) == Some(true) || (!playing && m.spectrum);

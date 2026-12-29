@@ -601,6 +601,7 @@ async fn shrink_art(found: &Object) -> Result<(), JsValue> {
     let canvas = make("OffscreenCanvas", &Array::of2(&SIDE.into(), &SIDE.into()))?;
     let context = call(&canvas, "getContext", &Array::of1(&"2d".into()))?;
     call(&context, "drawImage", &Array::of3(&bitmap, &0.into(), &0.into()))?;
+    let _ = call(&bitmap, "close", &Array::new());
     let kind = object([("type", "image/jpeg".into()), ("quality", 0.9.into())]);
     let small = call(&canvas, "convertToBlob", &Array::of1(&kind))?;
     let small = JsFuture::from(small.unchecked_into::<js_sys::Promise>()).await?;

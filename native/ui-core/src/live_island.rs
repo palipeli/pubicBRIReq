@@ -121,9 +121,7 @@ fn set_detail(window: &Window, id: &str, txt: &str) {
     }
     if let Some(doc) = window.document() {
         if let Some(e) = el(&doc, id) {
-            if obj_get(&dom::js_value_of(&e), "textContent").as_string().unwrap_or_default() != txt {
-                set_text(&e, txt);
-            }
+            set_text(&e, txt);
         }
     }
 }
@@ -146,9 +144,7 @@ fn set_label(window: &Window, id: &str, txt: &str) {
     }
     if let Some(doc) = window.document() {
         if let Some(e) = el(&doc, id) {
-            if obj_get(&dom::js_value_of(&e), "textContent").as_string().unwrap_or_default() != txt {
-                set_text(&e, txt);
-            }
+            set_text(&e, txt);
         }
     }
 }
@@ -173,9 +169,7 @@ fn set_class(window: &Window, id: &str, cls: &str) {
     if let Some(doc) = window.document() {
         if let Some(e) = el(&doc, id) {
             let ej = dom::js_value_of(&e);
-            if dom::str_prop(&ej, "className") != cls {
-                dom::reflect_set(&ej, "className", &JsValue::from_str(cls));
-            }
+            dom::reflect_set(&ej, "className", &JsValue::from_str(cls));
         }
     }
 }
@@ -567,10 +561,35 @@ fn perf_now(window: &Window) -> f64 {
         .unwrap_or(0.0)
 }
 
+thread_local! {
+    static LAST_LABELS: RefCell<Option<(bool, u64, bool, bool)>> = const { RefCell::new(None) };
+}
+
 fn refresh_labels(window: &Window) {
     let ae = audio_engine(window);
-    let muted = js_truthy(&obj_get(&ae, "muted"));
-    let gain_db = js_num(&obj_get(&ae, "outputGainDb"));
+    let ls = live_state(window);
+    let (muted, gain_db) = match &ls {
+        Some(l) => (
+            js_truthy(&obj_get(l, "muted")),
+            obj_get(l, "outputGainDb").as_f64().unwrap_or(0.0),
+        ),
+        None => (false, 0.0),
+    };
+    let dsp = js_truthy(&obj_get(&ae, "dspActive"));
+    let lim = js_truthy(&obj_get(&ae, "limiterEnabled"));
+    let key = (muted, gain_db.to_bits(), dsp, lim);
+    let same = LAST_LABELS.with(|c| {
+        let mut c = c.borrow_mut();
+        if *c == Some(key) {
+            true
+        } else {
+            *c = Some(key);
+            false
+        }
+    });
+    if same {
+        return;
+    }
     set_label(
         window,
         "liveOutVolLabel",
@@ -588,16 +607,23 @@ fn refresh_labels(window: &Window) {
                 .map(|a| a == &dom::js_value_of(&slider))
                 .unwrap_or(false);
             if !is_active {
-                dom::reflect_set(
-                    &dom::js_value_of(&slider),
-                    "value",
-                    &JsValue::from_str(&num_str(gain_db)),
-                );
+                let want = num_str(gain_db);
+                if value_str(&slider) != want {
+                    set_value(&slider, &want);
+                }
             }
         }
     }
     set_label(window, "liveMuteBtn", if muted { "Unmute" } else { "Mute" });
-    let dsp = js_truthy(&obj_get(&ae, "dspActive"));
+    set_class(
+        window,
+        "liveMuteBtn",
+        if muted {
+            "lg-btn px-2.5 py-1 text-xs font-semibold lg-btn-rose"
+        } else {
+            "lg-btn px-2.5 py-1 text-xs font-semibold"
+        },
+    );
     set_label(
         window,
         "liveDspToggleLabel",
@@ -623,22 +649,13 @@ fn refresh_labels(window: &Window) {
             if dsp { "lg-btn-emerald" } else { "lg-btn-amber" }
         ),
     );
-    let lim = js_truthy(&obj_get(&ae, "limiterEnabled"));
     set_label(window, "liveLimiterBtn", if lim { "Limiter on" } else { "Limiter off" });
     let lim_cls = if lim {
         "lg-btn lg-btn-emerald px-3 py-1.5 text-xs font-mono"
     } else {
         "lg-btn px-3 py-1.5 text-xs font-mono text-slate-300"
     };
-    set_class(window, "liveLimiterBtnCls", lim_cls);
-    if let Some(doc) = window.document() {
-        if let Some(btn) = el(&doc, "liveLimiterBtn") {
-            let bj = dom::js_value_of(&btn);
-            if dom::str_prop(&bj, "className") != lim_cls {
-                dom::reflect_set(&bj, "className", &JsValue::from_str(lim_cls));
-            }
-        }
-    }
+    set_class(window, "liveLimiterBtn", lim_cls);
 }
 
 // ---------------------------------------------------------------------------
@@ -923,11 +940,15 @@ fn tick(window: &Window) {
     let hidden = crate::app::quick::hidden();
     let active = crate::app::quick::live(|l| l.active()).unwrap_or(false);
     let playing_file = crate::app::quick::file_playing();
-    if hidden && !active && !playing_file {
+    let playing_spatial = crate::app::quick::spatial_playing();
+    if hidden && !active && !playing_file && !playing_spatial {
         return;
     }
-    crate::app::live::detect_wedge(crate::js::now());
-    crate::app::live::suspend_if_idle();
+    let has_ctx = crate::app::quick::engine(|e| e.ctx().is_some()).unwrap_or(false);
+    if has_ctx {
+        crate::app::live::detect_wedge(crate::js::now());
+        crate::app::live::suspend_if_idle();
+    }
     if !hidden && crate::layout::tab_is("live") {
         refresh_details(window);
         refresh_labels(window);

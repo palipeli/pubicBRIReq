@@ -162,11 +162,18 @@ pub fn sync_icon() {
 /// page, 9 ms with the EQ drawer open, else it only passes the number on.
 const LIT: &str = "0.999";
 
+thread_local! {
+    static LIVE_DOT_STYLE: RefCell<Option<J>> = const { RefCell::new(None) };
+}
+
 fn blink() {
     let (on, at) = BLINK.get();
     if BLINKING.get() && now() - at >= 450.0 {
         BLINK.set((!on, now()));
-        id("uiTabBtn-live").find(".live-dot").get("style").set("opacity", if on { "0" } else { LIT });
+        LIVE_DOT_STYLE.with_borrow_mut(|slot| {
+            let style = slot.get_or_insert_with(|| id("uiTabBtn-live").find(".live-dot").get("style"));
+            style.set("opacity", if on { "0" } else { LIT });
+        });
     }
 }
 
@@ -904,6 +911,26 @@ fn gain_db() -> f64 {
     Some(parse_float(&value_of("liveInputGainSlider"))).filter(|v| v.is_finite()).unwrap_or(0.0)
 }
 
+/// Linear gain for `liveInputBus` (separated from the player volume).
+pub fn output_gain_linear() -> f64 {
+    let l = live();
+    if l.bool("muted") { 0.0 } else { db_gain(l.f64_or("outputGainDb", 0.0)) }
+}
+
+fn sync_live_volume() {
+    let l = live();
+    let (muted, db) = (l.bool("muted"), l.f64_or("outputGainDb", 0.0));
+    text_of("liveOutVolLabel", &if muted { "MUTE".into() } else { format!("{} dB", signed(db, 1)) });
+    let btn = id("liveMuteBtn");
+    btn.set("textContent", if muted { "Unmute" } else { "Mute" });
+    btn.set("className", format!("lg-btn px-2.5 py-1 text-xs font-semibold{}", if muted { " lg-btn-rose" } else { "" }));
+    let slider = id("liveOutVolSlider");
+    if slider.some() && doc().get("activeElement") != slider {
+        slider.set("value", num_text(db));
+    }
+    glide(&engine().get("liveInputBus"), output_gain_linear(), 0.01);
+}
+
 // --- Meters, power, detection ---
 
 fn show_level(db: f64) {
@@ -1071,6 +1098,7 @@ pub fn init_state() {
         "outputPresentPrev": true, "outputAppearedTs": 0, "devicesChangedTs": 0, "heldSource": null,
         "gestureResumeArmed": false, "inputLabel": "", "devicesKnown": false, "battery": null, "wakeLock": null,
         "autoSuspended": false, "lastActivityTs": 0, "meterFrames": 0, "meterFpsMeasured": 0, "lastFpsTs": 0, "lastFpsFrames": 0,
+        "outputGainDb": 0.0, "muted": false,
     }));
     let old = parse_json(&win().get("localStorage").call("getItem", args![LOG_KEY]).text()).unwrap_or(NULL);
     if js_sys::Array::is_array(&old.0) {
@@ -1090,6 +1118,13 @@ fn init_routing() {
         id("liveInputGainSlider").set("value", num_text(db));
         text_of("liveInputGainLabel", &format!("{} dB", signed(db, 1)));
     }
+    if let Some(db) = prefs().get("liveOutputGainDb").0.as_f64() {
+        set("outputGainDb", db.clamp(-60.0, 12.0));
+    }
+    if prefs().bool("liveMuted") {
+        set("muted", true);
+    }
+    sync_live_volume();
     id("liveInputToggleBtn").on("click", |_| if active() || is("wantActive") { stop(false) } else { spawn(start(false)) });
     id("liveResetAudioBtn").on("click", |_| {
         set("autoSuspended", false);
@@ -1218,19 +1253,27 @@ fn init_power() {
     });
     win().on("beforeunload", |_| save_log());
 
-    // The player's controls again.
-    for (button, original) in [("liveMuteBtn", "audioMuteBtn"), ("liveDspToggleBtn", "audioDspToggleBtn"), ("liveLimiterBtn", "audioLimiterBtn")] {
+    // Hidden synced DSP/limiter controls in #uiHiddenStatus.
+    for (button, original) in [("liveDspToggleBtn", "audioDspToggleBtn"), ("liveLimiterBtn", "audioLimiterBtn")] {
         id(button).on("click", move |_| {
             id(original).call("click", &[]);
             win().call("refreshLiveControlLabels", &[]);
         });
     }
+    // Live output volume & mute are independent of player volume/mute.
+    id("liveMuteBtn").on("click", |_| {
+        let muted = !is("muted");
+        set("muted", muted);
+        save_prefs(&obj! { "liveMuted" => muted });
+        sync_live_volume();
+        win().call("refreshLiveControlLabels", &[]);
+    });
     id("liveOutVolSlider").on("input", |_| {
-        let main = id("audioOutputVolSlider");
-        main.set("value", value_of("liveOutVolSlider"));
-        if let Ok(event) = win().get("Event").construct(args!["input", obj! { "bubbles" => true }]) {
-            main.call("dispatchEvent", args![event]);
-        }
+        let db = parse_float(&value_of("liveOutVolSlider")).clamp(-60.0, 12.0);
+        set("outputGainDb", db);
+        set("muted", false);
+        save_prefs(&obj! { "liveOutputGainDb" => db, "liveMuted" => false });
+        sync_live_volume();
         win().call("refreshLiveControlLabels", &[]);
     });
     id("liveClipLed").on("click", |_| {

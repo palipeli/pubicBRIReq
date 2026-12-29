@@ -85,6 +85,7 @@ thread_local! {
     static PEAK: RefCell<Vec<(String, f64)>> = const { RefCell::new(Vec::new()) };
     static FILE: RefCell<Option<J>> = const { RefCell::new(None) }; // a multichannel file
     static FILE_NODE: RefCell<Option<J>> = const { RefCell::new(None) };
+    static FILE_GAIN: RefCell<Option<J>> = const { RefCell::new(None) };
 }
 
 // --- Settings ---
@@ -740,9 +741,9 @@ pub fn sync_wiring() {
         }
         if !takes[2] {
             stop_file();
-        } else if let (Some(node), Some(stage)) = (FILE_NODE.with_borrow(Clone::clone), &stage) {
-            node.call("disconnect", &[]);
-            node.call("connect", args![&stage.input]);
+        } else if let (Some(gain), Some(stage)) = (FILE_GAIN.with_borrow(Clone::clone), &stage) {
+            gain.call("disconnect", &[]);
+            gain.call("connect", args![&stage.input]);
         }
         WIRED.set(want);
         spawn(engine::sync_binaural());
@@ -838,10 +839,19 @@ fn toggle_input(which: &'static str) {
 
 // --- Multichannel file ---
 
+pub fn sync_player_volume(linear: f64) {
+    if let Some(gain) = FILE_GAIN.with_borrow(Clone::clone) {
+        super::engine::glide(&gain, linear, 0.01);
+    }
+}
+
 pub fn stop_file() {
     if let Some(node) = FILE_NODE.take() {
         node.call("stop", &[]);
         node.call("disconnect", &[]);
+    }
+    if let Some(gain) = FILE_GAIN.take() {
+        gain.call("disconnect", &[]);
     }
 }
 
@@ -875,9 +885,14 @@ async fn play_file() {
     let node = ctx.call("createBufferSource", &[]);
     node.set("buffer", audio);
     node.set("loop", true);
-    node.call("connect", args![&stage.input]);
+    let gain = ctx.call("createGain", &[]);
+    let (db, muted) = super::controls::player_volume();
+    gain.get("gain").set("value", if muted { 0.0 } else { super::engine::db_gain(db) });
+    node.call("connect", args![&gain]);
+    gain.call("connect", args![&stage.input]);
     node.call("start", args![0]);
     FILE_NODE.set(Some(node));
+    FILE_GAIN.set(Some(gain));
     show_status();
 }
 

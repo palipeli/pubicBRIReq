@@ -952,7 +952,6 @@ struct Scratch {
 /// Working memory of `process`, kept between calls: zeroing it on the stack
 /// every call cost more than the short ops themselves.
 struct Work {
-    buf: [f32; MAX_CHANNELS * MAX_FRAMES],
     scratch: Scratch,
     /// For the cascades.
     pairs: Vec<cascade::V2>,
@@ -1248,36 +1247,35 @@ pub unsafe extern "C" fn compile_program(
 }
 
 /// `in_ptr` / `out_ptr`: 2 channels x MAX_FRAMES f32, channel-major,
-/// deinterleaved (channel stride = MAX_FRAMES).
+/// deinterleaved (channel stride = MAX_FRAMES). `in_ptr == out_ptr` is allowed
+/// for zero-copy in-place processing.
 #[cfg_attr(feature = "ffi", no_mangle)]
 pub unsafe extern "C" fn process(in_ptr: *const f32, out_ptr: *mut f32, frames: u32) {
     let frames = (frames as usize).min(MAX_FRAMES);
     if frames == 0 {
         return;
     }
-    let src = core::slice::from_raw_parts(in_ptr, MAX_CHANNELS * MAX_FRAMES);
-    let dst = core::slice::from_raw_parts_mut(out_ptr, MAX_CHANNELS * MAX_FRAMES);
     // Only the live frames of each channel are copied (ops never read past
     // `frames` in a channel stride).
     let live = |c: usize| c * MAX_FRAMES..c * MAX_FRAMES + frames;
-    let Some(Engine { sample_rate, ops, runs, work, silent_run, tail_frames }) = engine() else {
+    if in_ptr != out_ptr as *const f32 {
         for c in 0..MAX_CHANNELS {
-            dst[live(c)].copy_from_slice(&src[live(c)]);
+            let off = c * MAX_FRAMES;
+            core::ptr::copy_nonoverlapping(in_ptr.add(off), out_ptr.add(off), frames);
         }
+    }
+    let Some(Engine { sample_rate, ops, runs, work, silent_run, tail_frames }) = engine() else {
         return;
     };
-    let Work { buf, scratch, pairs } = &mut **work;
-    for c in 0..MAX_CHANNELS {
-        buf[live(c)].copy_from_slice(&src[live(c)]);
-    }
+    let buf = core::slice::from_raw_parts_mut(out_ptr, MAX_CHANNELS * MAX_FRAMES);
+    let Work { scratch, pairs } = &mut **work;
     // Engine silence bypass: with an all-zero input block, a silent run
     // covering every op's tail span, all recursive states decayed below
     // SILENCE_STATE_EPS and no ramp pending, every op would map the
     // zero block to itself — skip the loop (state flushed to exact
     // zero first, so frozen state stays identical to processed zeros).
     // Any nonzero sample, pending ramp or undecayed state returns to
-    // the normal path immediately. `buf` already holds the zero input,
-    // so the output copy below emits zeros unchanged.
+    // the normal path immediately. `buf` already holds the zero input.
     let input_silent = (0..MAX_CHANNELS).all(|c| block_all_zero(&buf[live(c)]));
     let bypass = if input_silent {
         // Gate on the run completed by *previous* blocks: the tail
@@ -1326,9 +1324,6 @@ pub unsafe extern "C" fn process(in_ptr: *const f32, out_ptr: *mut f32, frames: 
             ops[i].process(buf, MAX_CHANNELS, frames, scratch, *sample_rate);
             i += 1;
         }
-    }
-    for c in 0..MAX_CHANNELS {
-        dst[live(c)].copy_from_slice(&buf[live(c)]);
     }
 }
 
@@ -1451,7 +1446,6 @@ fn parse_program(bytes: &[u8]) -> Option<Engine> {
     let tail_frames = ops.iter().map(Op::tail_frames).max().unwrap_or(0);
     let runs = Run::all(&ops);
     let work = Box::new(Work {
-        buf: [0.0; MAX_CHANNELS * MAX_FRAMES],
         scratch: Scratch { audio: [0.0; MAX_CHANNELS * MAX_FRAMES] },
         pairs: vec![cascade::zero(); if runs.is_empty() { 0 } else { MAX_FRAMES }],
     });

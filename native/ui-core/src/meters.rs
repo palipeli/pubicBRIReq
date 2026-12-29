@@ -114,14 +114,16 @@ impl Meters {
             // Inside the border.
             let Some(track) = track.dyn_ref::<HtmlElement>() else { continue };
             let r = track.get_bounding_client_rect();
-            let fill = self.ctx.create_linear_gradient(0.0, 0.0, r.width() - 2.0, 0.0);
+            let left = r.left() - area.left() + 1.0;
+            let width = r.width() - 2.0;
+            let fill = self.ctx.create_linear_gradient(left, 0.0, left + width, 0.0);
             for (at, colour) in [0.0, 0.5, 1.0].into_iter().zip(colours) {
                 let _ = fill.add_color_stop(at, colour);
             }
             self.rows.push(Row {
-                left: r.left() - area.left() + 1.0,
+                left,
                 top: r.top() - area.top() + 1.0,
-                width: r.width() - 2.0,
+                width,
                 height: r.height() - 2.0,
                 fill,
             });
@@ -172,17 +174,13 @@ impl Meters {
         }
         for (row, &pixels) in self.rows.iter().zip(&filled) {
             if pixels > 0 {
-                // The gradient spans the filled part.
-                let share = pixels as f64 / ratio / row.width;
-                ctx.save();
-                let _ = ctx.translate(row.left, row.top);
-                let _ = ctx.scale(share, 1.0);
+                // Direct bar draw with pre-positioned gradient (avoids save/translate/scale/restore per bar).
+                let fill_w = (pixels as f64 / ratio).min(row.width);
+                let r = (row.height / 2.0).min(fill_w / 2.0);
                 ctx.set_fill_style(&row.fill);
                 ctx.begin_path();
-                let r = row.height / 2.0;
-                let _ = ctx.round_rect_with_f64(0.0, 0.0, row.width, row.height, r);
+                let _ = ctx.round_rect_with_f64(row.left, row.top, fill_w, row.height, r);
                 ctx.fill();
-                ctx.restore();
             }
         }
         self.drawn = Some((filled, self.tenths));
@@ -200,8 +198,10 @@ struct Ring {
     ctx: CanvasRenderingContext2d,
     /// Live: the icon's colour now.
     style: web_sys::CssStyleDeclaration,
-    /// Window width and pixel ratio the canvas was sized for.
-    look: (f64, f64),
+    /// Window width, pixel ratio and theme the canvas was sized/coloured for.
+    look: (f64, f64, bool),
+    dirty: bool,
+    colour: JsValue,
     turning: bool,
     still: Option<web_sys::MediaQueryList>,
     turn: f64,
@@ -224,7 +224,19 @@ impl Ring {
         let ctx = canvas.get_context("2d").ok()??.dyn_into().ok()?;
         let style = window.get_computed_style(&canvas).ok()??;
         let still = window.match_media("(prefers-reduced-motion: reduce)").ok().flatten();
-        Some(Ring { svg, canvas, ctx, style, look: (0.0, 0.0), turning: false, still, turn: 0.0, last: 0.0 })
+        Some(Ring {
+            svg,
+            canvas,
+            ctx,
+            style,
+            look: (0.0, 0.0, false),
+            dirty: true,
+            colour: JsValue::from_str("#ffffff"),
+            turning: false,
+            still,
+            turn: 0.0,
+            last: 0.0,
+        })
     }
 
     fn step(&mut self, window: &Window, now: f64) {
@@ -235,7 +247,7 @@ impl Ring {
         self.last = now;
         if !self.turning {
             self.turning = true;
-            self.look = (0.0, 0.0);
+            self.dirty = true;
             let _ = self.canvas.style().set_property("display", "block");
             let _ = self.svg.set_property("visibility", "hidden");
         }
@@ -244,12 +256,22 @@ impl Ring {
 
     /// The path and the dot of `#spatialRing`, 24 units wide.
     fn draw(&mut self, window: &Window) {
-        let look = (window.inner_width().ok().and_then(|w| w.as_f64()).unwrap_or(0.0), window.device_pixel_ratio());
-        if self.look != look {
+        let light = graph::is_light(window);
+        if self.dirty || self.look.2 != light {
+            let look = (window.inner_width().ok().and_then(|w| w.as_f64()).unwrap_or(0.0), window.device_pixel_ratio(), light);
+            if self.look.0 != look.0 || self.look.1 != look.1 || self.canvas.width() == 0 {
+                let side = (f64::from(self.canvas.client_width()) * look.1).round() as u32;
+                self.canvas.set_width(side);
+                self.canvas.set_height(side);
+            }
+            let c = self.style.get_property_value("color").unwrap_or_default();
+            self.colour = JsValue::from_str(&c);
+            self.ctx.set_stroke_style(&self.colour);
+            self.ctx.set_fill_style(&self.colour);
+            self.ctx.set_line_width(2.2);
+            self.ctx.set_line_cap("round");
             self.look = look;
-            let side = (f64::from(self.canvas.client_width()) * look.1).round() as u32;
-            self.canvas.set_width(side);
-            self.canvas.set_height(side);
+            self.dirty = false;
         }
         let ctx = &self.ctx;
         let scale = f64::from(self.canvas.width()) / 24.0;
@@ -257,11 +279,6 @@ impl Ring {
         ctx.clear_rect(0.0, 0.0, 24.0, 24.0);
         let _ = ctx.translate(12.0, 12.0);
         let _ = ctx.rotate(self.turn * TAU);
-        let colour = self.style.get_property_value("color").unwrap_or_default();
-        ctx.set_stroke_style_str(&colour);
-        ctx.set_fill_style_str(&colour);
-        ctx.set_line_width(2.2);
-        ctx.set_line_cap("round");
         ctx.begin_path();
         let _ = ctx.arc(0.0, 0.0, 9.0, (-2.3f64).atan2(8.7), (-8.7f64).atan2(2.3) + TAU);
         ctx.stroke();
@@ -329,8 +346,13 @@ pub fn init(window: &Window) {
     PANEL.set(Some(Panel { window: window.clone(), meters, ring: Ring::new(window), reader: PeakReader::default() }));
     dom::on_simple(&dom::window_js(window), "resize", || {
         PANEL.with_borrow_mut(|p| {
-            if let Some(m) = p.as_mut().and_then(|p| p.meters.as_mut()) {
-                m.dirty = true;
+            if let Some(p) = p.as_mut() {
+                if let Some(m) = p.meters.as_mut() {
+                    m.dirty = true;
+                }
+                if let Some(r) = p.ring.as_mut() {
+                    r.dirty = true;
+                }
             }
         });
     });

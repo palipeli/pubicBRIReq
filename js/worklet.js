@@ -164,18 +164,19 @@ class BriqProcessor extends AudioWorkletProcessor {
           else mem.fill(0, base, base + n);
           // No zero-fill past n: the core copies only live frames.
         }
-        this.core.process(this.inPtr, this.outPtr, n);
+        // In-place staging: process() runs directly in this.inPtr (zero internal copies).
+        this.core.process(this.inPtr, this.inPtr, n);
         if (!this.outViews || this.outViewLen !== n) {
           this.outViews = [
-            new Float32Array(mem.buffer, this.outPtr, n),
-            new Float32Array(mem.buffer, this.outPtr + stride * 4, n)
+            new Float32Array(mem.buffer, this.inPtr, n),
+            new Float32Array(mem.buffer, this.inPtr + stride * 4, n)
           ];
           this.outViewLen = n;
         }
         for (let c = 0; c < output.length; c++) {
           if (c < 2 && this.outViews) output[c].set(this.outViews[c], off);
           else {
-            const base = (this.outPtr >> 2) + c * stride;
+            const base = (this.inPtr >> 2) + c * stride;
             output[c].set(mem.subarray(base, base + n), off);
           }
         }

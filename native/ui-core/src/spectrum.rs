@@ -19,6 +19,20 @@ const STILL_DB: f32 = 0.25;
 const DETAIL_KEY: &str = "mybrirSpectrumDetail";
 const DEFAULT_DETAIL: f64 = 6.0; // bands per octave
 
+/// Fast `10 * log10(x)` from IEEE-754 bits (max error < 0.004 dB over positive floats).
+#[inline(always)]
+fn fast_db(x: f32) -> f32 {
+    if !(x > 1e-20) {
+        return -200.0;
+    }
+    let bits = x.to_bits();
+    let exp = ((bits >> 23) as i32) - 127;
+    let m = f32::from_bits((bits & 0x007f_ffff) | 0x3f80_0000);
+    // Minimax degree-3 approximation of log2(m) on [1, 2).
+    let log2 = exp as f32 + (m - 1.0) * (1.441_692 + (m - 1.0) * (-0.703_206 + (m - 1.0) * (0.371_461 - 0.109_947 * (m - 1.0))));
+    log2 * (10.0 * std::f32::consts::LOG10_2)
+}
+
 /// Power of a level in dB, within 0.001 dB: `powf` for every bin took more time
 /// than the FFT and the drawing together.
 #[inline(always)]
@@ -108,7 +122,7 @@ impl Bands {
                 Some(m) => power(bins[lo]) * (1.0 - m) + power(bins[hi]) * m,
                 None => sum_power(&bins[lo..=hi]) / (hi - lo + 1) as f32,
             };
-            (10.0 * mean.log10() + tilt).max(FLOOR_DB)
+            (fast_db(mean) + tilt).max(FLOOR_DB)
         }));
     }
 }
@@ -262,25 +276,29 @@ impl Spectrum {
             self.fill = Some((gradient, JsValue::from_str(stroke), bottom, is_light));
         }
         if let Some((gradient, stroke_style, ..)) = &self.fill {
-            ctx.begin_path();
-            ctx.move_to(left, y(self.levels[0]));
-            for (i, pair) in self.levels.windows(2).enumerate() {
-                let x = left + i as f64 * step;
-                let y0 = y(pair[0]);
-                ctx.quadratic_curve_to(x, y0, x + step * 0.5, (y0 + y(pair[1])) * 0.5);
-            }
-            ctx.line_to(left + plot_w, y(*self.levels.last().unwrap_or(&FLOOR_DB)));
-            ctx.set_stroke_style(stroke_style);
-            ctx.set_line_width(1.1);
-            ctx.stroke();
-
+            // Fill first, then stroke on top in default "source-over" mode: avoids
+            // Skia/GPU composite-mode switches ("destination-over") on every frame.
+            let trace = |ctx: &CanvasRenderingContext2d| {
+                ctx.begin_path();
+                ctx.move_to(left, y(self.levels[0]));
+                for (i, pair) in self.levels.windows(2).enumerate() {
+                    let x = left + i as f64 * step;
+                    let y0 = y(pair[0]);
+                    ctx.quadratic_curve_to(x, y0, x + step * 0.5, (y0 + y(pair[1])) * 0.5);
+                }
+                ctx.line_to(left + plot_w, y(*self.levels.last().unwrap_or(&FLOOR_DB)));
+            };
+            trace(&ctx);
             ctx.line_to(left + plot_w, bottom);
             ctx.line_to(left, bottom);
             ctx.close_path();
-            let _ = ctx.set_global_composite_operation("destination-over");
             ctx.set_fill_style(gradient);
             ctx.fill();
-            let _ = ctx.set_global_composite_operation("source-over");
+
+            trace(&ctx);
+            ctx.set_stroke_style(stroke_style);
+            ctx.set_line_width(1.1);
+            ctx.stroke();
         }
         self.drawn.clone_from(&self.levels);
         self.drawn_size = look;

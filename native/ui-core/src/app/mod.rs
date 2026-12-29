@@ -10,7 +10,7 @@ mod bridge;
 mod briq;
 mod brir;
 mod calc;
-mod controls;
+pub(crate) mod controls;
 mod cores;
 mod corrections;
 mod engine;
