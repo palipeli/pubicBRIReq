@@ -594,3 +594,32 @@ Memory is level (hidden 93-103 MB before and after). `tests/tab-usage.py`, 20 s 
 - Fixed on the way: with blocks under 240 frames a tilt edit started its ramp over in every
   block and ended in a jump.
 - Not done: bands in f32 (two per vector) would save about 3% of the tab, at a higher noise floor.
+
+## Memory of a background tab, measured 2026-12-29 (2.6.0; nothing changed)
+
+`footprint` of the hidden tab without a debugger, live input with the reference preset and
+BRIR, Apple M1 with 8 GB, headless Chromium.
+
+| MB | 45 s hidden | after 2 minutes |
+|---|---|---|
+| 2.6.0 (12 runs) | 107 | 90 (88-95) |
+| 2.5.1 (2 runs) | 98 | 84 (83, 85) |
+| 2.6.0 without the EQ panel (2 runs) | 98 | 83 (79, 87) |
+| 2.6.0 without live input (2 runs) | 87 | 73 (71, 75) |
+| 2.6.0 started on the Live tab (4 runs) | 95 | 82 (80-84) |
+
+- **Chrome purges a hidden tab only after about two minutes.** Compare no earlier than that, with
+  at least four runs: single ones differ by 3 to 7 MB. The 103 MB in the notes of 2.6.0 were
+  taken after half a minute.
+- Where it goes: an empty page 19 MB, with a microphone and a worklet 26, our HTML alone 37, the
+  app started 66, with preset and BRIR 73-78. Compiling ui-core costs 5 MB. The audio core holds
+  3.1 MB of WASM memory, the limiter 0.4. The rest is Chrome's, in small pieces.
+- The 6 MB since 2.5.1 are the layout of the open EQ panel: 3.7 MB of live Blink objects and
+  about as much in the gaps between them. Hiding it later does not close the gaps, but a page that
+  starts on the Live tab (it reopens on the last one) never lays the panel out.
+- Tried without a gain that shows in the total, not kept: `display: none` on the app while hidden;
+  asking for a collection when the tab is hidden (`collect_soon`,
+  `measureUserAgentSpecificMemory`); laying out only the first EQ card until the panel is used
+  (2 MB less Blink heap, 89.0 against 88.5 MB in total over 4 runs each); no transitions,
+  shadows or universal Tailwind variables; `overflow: clip` around the drawer, which does not
+  limit how far ahead Chrome prepares `content-visibility: auto`.
