@@ -67,57 +67,6 @@ From 2.5.0:
 - **Your own room file stays in use:** every generation uses an uploaded room, also after a reload, until you unload it or choose a room from the catalog.
 - **Simplify gives different filters than before:** rejected attempts no longer change the bands it is working on.
 
-From 2.4.1:
-
-- **A personal HRTF no longer fills the memory:** with a 34 MB SOFA file, a click in the Room panel after a reload took the tab to over 400 MB. Now looking at the panel loads nothing (108 MB); the file is read when you change a Room setting or generate.
-- **Reading a SOFA file takes about half the memory,** and after a generation the tab is back near 210 MB in 16 seconds; it used to stay near 300 MB for two minutes. Quick edits stay quick (Apple M1, headless Chromium).
-
-From 2.4.0:
-
-- **Lighter live input:** with a BRIR and EQ, the tab settles at about 87 MB instead of 116 MB, and needs 8.5% of one core instead of 12.3% with the graph open, 5.4% instead of 6.4% in the background (Apple M1, headless Chromium).
-- **Less delay:** the BRIR convolver runs in step with the audio buffer and adds no latency of its own. From microphone to output: 34–41 ms instead of 46 ms on Interactive, 50 ms instead of 68 ms on Balanced, 68 ms instead of 92 ms on Playback.
-- **Meters and spectrum slow to 2 fps while another window is in use**, and return to your setting with the focus.
-- **Tracks load when you play them**, not at every start. The built-in room catalog no longer downloads again at every start either; the Sync button still does it.
-- **The Spatial player gains too:** 169 MB instead of 254 MB while playing, with slightly less CPU.
-
-From 2.3.2:
-
-- **Memory comes back after generating BRIRs:** the first generation engine was kept until the page was reloaded. After three BRIRs and a Spatial speaker set, the idle tab now holds 175–190 MB instead of 278 MB, and 270 MB instead of 339 MB while the Spatial player runs (Apple M1, headless Chromium).
-
-From 2.3.1:
-
-- **Spatial player and renderer** for object audio, shown above. Compared with its first development build it needs about half the CPU (30% → 17% of one core, Apple M1, headless Chromium).
-- **Record the Spatial player:** the recorder on the Live tab can also capture its binaural sound.
-- **BRIR edits are near-instant:** after a generation, changing a target, gain or calibration factor takes 1–3 ms instead of 5–10 ms, and a changed setting is generated in the background before you press Generate. Ported from **tempora**'s work.
-- **Live input costs the same as before:** no more CPU than 2.2.2.
-
-From 2.2.2:
-
-- **No more intro tour:** the app opens straight into the analyzer.
-- **WebGPU starts only for BRIR generation**, not at every start: about 10 MB less while listening with a BRIR and EQ (155 → 144 MB, Apple M1, headless Chromium).
-
-From 2.2.1:
-
-- **A saved personal SOFA no longer loads at every start:** with a 34 MB file, the tab needs 157 MB after a reload instead of 421 MB (Apple M1, headless Chromium). It loads when the Room, Surround or MUSHRA panel or a generation needs it.
-
-From 2.2.0:
-
-- **Memory stays flat while you adjust things:** each rebuild of the audio chain used to leave a copy of the BRIR behind. After 120 adjustments with a long BRIR, the tab now holds 230 MB instead of 496 MB (Apple M1, headless Chromium).
-- **Room and listener data load on first use**, not at every start.
-- **Undo keeps every BRIR:** older undo steps no longer lose theirs after a reload.
-- **MesloLGS NF** is the font of the whole interface.
-
-From 2.1.2:
-
-- **Curve and target controls inside the graph:** they sit just above the frequency axis and stay available while the EQ or Surround panel is open.
-
-From 2.1.1:
-
-- **Lighter in daily use:** with live routing running, the app needs about 70% less CPU time with the graph open, 40% less on the Live tab and 30% less in the background than the previous build (cycles per second, Apple M1, headless Chromium).
-- **BRIQ DSP is about twice as fast** as before on EQ and convolution, with output still matching the reference at −124.7 dB.
-- **Playback spectrum you can set:** 5–60 fps and 3–24 bands per octave, next to the Playback button. The meters follow the same rate.
-- **Live status at a glance:** the Live dot blinks green while processing, red while recording and yellow when the audio output is stuck; a stuck output now recovers in about 1 s.
-
 Earlier versions are described in the [releases](https://github.com/palipeli/pubicBRIReq/releases).
 
 <h2 id="performance">Performance</h2>
@@ -162,7 +111,7 @@ Much of the synthesis speed comes from contributions by **tempora** (the 1.0.0 o
 - **Idle memory**: one-shot parsers and generation data are released instead of held — h5wasm is torn down after each SOFA parse (~30 MiB in heap snapshots), listener/room IRs are dropped to descriptors after synthesis and startup auto-load (reloaded from the parsed cache on demand), surround grid/BRIR-set data builds only on intent and drops on disable, the main-thread ash-core initializes lazily, the CTF reference matrix is unpinned once staged into workers, undo history keeps only the newest channel sets resident (older ones reload from their IDB blobs), and room sector data reloads on demand. Progress/meter DOM writes are throttled to ~10 fps so the main thread stays calm during generation and routing; the playback spectrum and the meters share one display rate (5–60 fps, 10 by default), and the spectrum draws only while audio plays on the graph, with 3 to 24 bands per octave.
 - **Off the main thread**: spectrum shaping, room-band normalization, sub-BRIR alignment, CTF reference averaging and parametric fitting run in the worker pool; the full analyzer chain (including octave smoothing) is linked into the page's own module, so no separate core is loaded at start.
 
-The briq-surround virtual-surround peak estimator (`computeUpmix71PeakDbFromIr`) was ported to the Rust/WASM core by **Shubham Mahajan** ([@imshubhamsocial](https://github.com/imshubhamsocial)), with an independent JS oracle test.
+The briq-surround virtual-surround peak estimator (`computeUpmix71PeakDbFromIr`) was ported to the Rust/WASM core by **Shubham Mahajan** ([@imshubhamsocial](https://github.com/imshubhamsocial)), and performed code audits.
 
 ## Quick start
 
