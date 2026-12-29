@@ -268,6 +268,7 @@ pub async fn impulse_response(rate: f64, source: Option<&Source>) -> R {
     let shape = brir::ir_stage(&preset).map_or_else(Default::default, |s| s.shape);
     let fs = source.map(|s| s.fs).filter(|f| *f > 0.0).unwrap_or_else(sample_rate);
     let (order, window) = (s.str("channelOrder"), s.str("brirTimeWindow"));
+    let settings = brir::settings_now(rate);
     let key = format!("{}|{}|{fs}|{rate}|{order}|{window}|{shape:?}", source.map_or("", |s| &s.id), raw_id(&raw));
     let hit = IRS.with_borrow_mut(|irs| {
         let i = irs.iter().position(|(k, _)| *k == key)?;
@@ -277,6 +278,10 @@ pub async fn impulse_response(rate: f64, source: Option<&Source>) -> R {
     });
     if let Some(hit) = hit {
         return Ok(hit);
+    }
+    if let Some(known) = brir::held_impulse(rate).filter(|_| source.is_none()) {
+        IRS.set(vec![(key, known.clone())]);
+        return Ok(known);
     }
     cores::init_ash().await;
     let prepared = brir::prepare(&brir::mapped(&raw, &order), fs, shape)?.channels;
@@ -316,6 +321,9 @@ pub async fn impulse_response(rate: f64, source: Option<&Source>) -> R {
         }
         irs.push((key, result.clone()));
     });
+    if source.is_none() && js_sys::Object::is(&raw.0, &s.get("brirRawChannels").0) && settings == brir::settings_now(rate) {
+        brir::hold_impulse(rate, &result);
+    }
     Ok(result)
 }
 

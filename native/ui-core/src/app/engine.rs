@@ -284,19 +284,55 @@ pub fn ensure() -> R {
     let connect = |from: &J, to: &J| {
         from.call("connect", args![to]);
     };
-    connect(&source, &files);
+    wire_file_player();
     for bus in [&files, &live] {
         connect(bus, &dry);
         connect(bus, &input);
     }
     connect(&binaural, &dry);
-    connect(&dry, &out);
+    if on == 0.0 {
+        connect(&dry, &out);
+    }
     connect(&dsp, &out);
     wire_output();
     text_of("audioCtxRateBadge", &format!("AudioCtx: {} kHz", fix(ctx.f64("sampleRate") / 1000.0, 1)));
     wake_meters();
     spawn(rebuild());
     Ok(ctx)
+}
+
+/// Chrome runs every connected node, silent or not: the file player is connected only
+/// while its element has a file (`controls::wake`).
+pub fn wire_file_player() {
+    let (e, loaded) = (engine(), !audio_el().str("src").is_empty());
+    let source = e.get("mediaSource");
+    if source.some() {
+        if loaded {
+            source.call("connect", args![e.get("fileInputBus")]);
+        } else {
+            source.call("disconnect", &[]);
+        }
+    }
+}
+
+/// The effects on or off, without a click. The way around them is connected only while
+/// they are off or fading.
+pub fn fade_dsp(on: bool) {
+    let e = engine();
+    let (dry, out) = (e.get("dryBypassGain"), e.get("outputGainNode"));
+    if dry.some() {
+        if on {
+            after(300, move || {
+                if engine().bool("dspActive") {
+                    dry.call("disconnect", args![&out]);
+                }
+            });
+        } else {
+            dry.call("connect", args![&out]);
+        }
+    }
+    glide(&e.get("dspMasterGain"), on as u8 as f64, 0.012);
+    glide(&e.get("dryBypassGain"), !on as u8 as f64, 0.012);
 }
 
 /// Close a context that no longer sounds and make a new one. The caller reattaches

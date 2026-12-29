@@ -108,6 +108,7 @@ fn unload_element() {
     let el = audio_el();
     el.call("removeAttribute", args!["src"]);
     el.call("load", &[]);
+    engine::wire_file_player();
 }
 
 pub fn park() {
@@ -129,6 +130,7 @@ pub async fn wake() -> R<()> {
     let el = audio_el();
     engine().set("objectUrl", track.get("url"));
     el.set("src", track.get("url"));
+    engine::wire_file_player();
     el.set("currentTime", at);
     PARKED.set(None);
     Ok(())
@@ -420,8 +422,7 @@ fn toggle_dsp() {
     id("audioDspToggleBtn").set("className", format!("lg-btn {color} px-3.5 py-1.5 text-xs font-semibold flex items-center gap-1.5"));
     id("audioDspToggleDot").set("className", format!("w-2 h-2 rounded-full {dot}"));
     text_of("audioDspToggleLabel", label);
-    glide(&e.get("dspMasterGain"), on as u8 as f64, 0.012);
-    glide(&e.get("dryBypassGain"), !on as u8 as f64, 0.012);
+    engine::fade_dsp(on);
 }
 
 pub fn toggle_limiter() {

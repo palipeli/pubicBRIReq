@@ -1166,9 +1166,49 @@ fn speaker_label(id: &str) -> &str {
     match id { "FL" => "L", "FR" => "R", other => other }
 }
 
+fn angle_option(v: i32) -> String {
+    format!(r#"<option value="{v}">{}{v}</option>"#, if v > 0 { "+" } else { "" })
+}
+
+/// What a speaker's azimuth or elevation select offers.
+fn angles(select: &str) -> Option<std::iter::StepBy<std::ops::RangeInclusive<i32>>> {
+    if select.starts_with("upmix71Az_") {
+        Some((-180..=175).step_by(5))
+    } else if select.starts_with("upmix71El_") {
+        Some((-60..=60).step_by(5))
+    } else {
+        None
+    }
+}
+
+pub fn is_angle(select: &str) -> bool {
+    angles(select).is_some()
+}
+
+/// These 16 selects have 776 options, and every one of them costs the page a few
+/// elements of Chrome's own. So a select has only its value until it is used.
+pub fn show_angle(name: &str, v: &J) {
+    let (el, text) = (id(name), js_string(&v.0));
+    if el.str("value") == text {
+        return;
+    }
+    let known = angles(name).into_iter().flatten().find(|a| a.to_string() == text);
+    if let Some(angle) = known.filter(|_| el.get("options").len() == 1) {
+        el.set("innerHTML", angle_option(angle));
+    }
+    el.set("value", text);
+}
+
+fn offer_angles(e: &J) {
+    let el = e.get("target");
+    let Some(all) = angles(&el.str("id")).filter(|_| el.get("options").len() == 1) else { return };
+    let value = el.str("value");
+    el.set("innerHTML", all.map(angle_option).collect::<String>());
+    el.set("value", value);
+}
+
 fn build_rows() {
-    let options = |lo: i32, hi: i32| (lo..=hi).step_by(5).map(|v| format!(r#"<option value="{v}">{}{v}</option>"#, if v > 0 { "+" } else { "" })).collect::<String>();
-    let (elevations, azimuths) = (options(-60, 60), options(-180, 175));
+    let only = angle_option(0);
     let row = |id: &str| {
         // The subwoofer has the centre's place.
         let (fixed, hint) = if id == "LFE" {
@@ -1177,7 +1217,7 @@ fn build_rows() {
             ("", "")
         };
         format!(
-            r#"<tr class="border-b border-white/5" data-upmix71-row="{id}"><td class="py-1 pr-2 font-mono text-slate-100">{}</td><td class="py-1 pr-2"><button type="button" class="upmix71MuteBtn lg-btn px-2 py-0.5 text-[10px] font-mono" data-spk="{id}" aria-pressed="false" title="Mute {id}">M</button></td><td class="py-1 pr-2"><input id="upmix71Gain_{id}" type="number" step="0.5" min="-100" max="20" class="lg-input w-full min-w-0 px-1.5 py-1 text-right font-mono text-[11px]"{hint} /></td><td class="py-1 pr-2"><select id="upmix71El_{id}" class="lg-input w-full min-w-0 px-1.5 py-1 font-mono text-[11px]" {fixed}>{elevations}</select></td><td class="py-1"><select id="upmix71Az_{id}" class="lg-input w-full min-w-0 px-1.5 py-1 font-mono text-[11px]" {fixed}>{azimuths}</select></td></tr>"#,
+            r#"<tr class="border-b border-white/5" data-upmix71-row="{id}"><td class="py-1 pr-2 font-mono text-slate-100">{}</td><td class="py-1 pr-2"><button type="button" class="upmix71MuteBtn lg-btn px-2 py-0.5 text-[10px] font-mono" data-spk="{id}" aria-pressed="false" title="Mute {id}">M</button></td><td class="py-1 pr-2"><input id="upmix71Gain_{id}" type="number" step="0.5" min="-100" max="20" class="lg-input w-full min-w-0 px-1.5 py-1 text-right font-mono text-[11px]"{hint} /></td><td class="py-1 pr-2"><select id="upmix71El_{id}" class="lg-input w-full min-w-0 px-1.5 py-1 font-mono text-[11px]" {fixed}>{only}</select></td><td class="py-1"><select id="upmix71Az_{id}" class="lg-input w-full min-w-0 px-1.5 py-1 font-mono text-[11px]" {fixed}>{only}</select></td></tr>"#,
             speaker_label(id)
         )
     };
@@ -1251,9 +1291,9 @@ pub fn sync_panel() {
     }
     for speaker in SPEAKERS {
         let ch = channel(speaker);
-        for (prefix, key) in [("Gain", "gainDb"), ("Az", "azimuthDeg"), ("El", "elevationDeg")] {
-            show(&format!("upmix71{prefix}_{speaker}"), ch.get(key));
-        }
+        show(&format!("upmix71Gain_{speaker}"), ch.get("gainDb"));
+        show_angle(&format!("upmix71Az_{speaker}"), &ch.get("azimuthDeg"));
+        show_angle(&format!("upmix71El_{speaker}"), &ch.get("elevationDeg"));
         let button = mute_button(speaker);
         let muted = ch.bool("muted");
         button.call("setAttribute", args!["aria-pressed", if muted { "true" } else { "false" }]);
@@ -1472,6 +1512,9 @@ pub fn restored() {
 pub fn init() {
     build_rows();
     let panel = id("upmix71Panel");
+    for kind in ["pointerdown", "focusin"] {
+        panel.on_capture(kind, |e| offer_angles(&e));
+    }
     // A select fires both; the second then changes nothing.
     for kind in ["input", "change"] {
         panel.on(kind, |e| match e.at("target.id").text().as_str() {

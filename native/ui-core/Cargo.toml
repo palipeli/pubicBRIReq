@@ -22,7 +22,7 @@ wasm-bindgen-futures.workspace = true
 js-sys.workspace = true
 rexie.workspace = true
 wide.workspace = true
-web-sys = { workspace = true, features = ["Event", "EventInit", "MutationObserver", "MutationObserverInit", "Path2d", "HtmlSelectElement", "CanvasGradient", "CssStyleDeclaration", "DomRect", "Blob", "BlobPropertyBag", "MessageChannel", "MessagePort", "Performance", "AnalyserNode", "AudioNode", "BaseAudioContext"] }
+web-sys = { workspace = true, features = ["Event", "EventInit", "IntersectionObserver", "IntersectionObserverInit", "IntersectionObserverEntry", "MutationObserver", "MutationObserverInit", "Path2d", "HtmlSelectElement", "CanvasGradient", "CssStyleDeclaration", "DomRect", "Blob", "BlobPropertyBag", "MessageChannel", "MessagePort", "Performance", "AnalyserNode", "AudioNode", "BaseAudioContext"] }
 gloo-timers = { version = "0.4.1", features = ["futures"] }
 gloo-events = "0.3.1"
 futures-util = { version = "0.3.34", default-features = false, features = ["std", "async-await", "async-await-macro", "channel"] }

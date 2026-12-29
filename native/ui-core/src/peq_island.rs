@@ -12,10 +12,14 @@
 //! to `window.__peqIslandRefresh` (registered here) for the EffeTune
 //! container; the APO section remains JS-rendered inside that call.
 
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+
+use leptos::html::Div;
 use leptos::prelude::*;
 use serde_json::Value;
 use wasm_bindgen::prelude::*;
-use web_sys::{HtmlElement, Window};
+use web_sys::{Element, HtmlElement, IntersectionObserver, IntersectionObserverEntry, IntersectionObserverInit, Window};
 
 use crate::dom;
 use crate::peq::{fmt_freq, is_no_gain, Band, FILTER_TYPES};
@@ -326,18 +330,98 @@ fn channel_badge(ch: &str) -> (&'static str, &'static str) {
     }
 }
 
+/// The rows of an EQ card are 420 elements, and a preset has five cards with one or
+/// two rows in view: a card gets its rows when it comes near the visible part.
+struct Rows {
+    observer: IntersectionObserver,
+    near: RefCell<BTreeMap<usize, RwSignal<bool>>>,
+}
+
+thread_local! {
+    static ROWS: RefCell<Option<Rows>> = const { RefCell::new(None) };
+}
+
+const NEAR: &str = "400px 0px";
+/// Height of a card's table, for a card without its rows.
+const TABLE: &str = "min-height:621px";
+
+fn watch_cards(container: &Element) {
+    let seen = Closure::<dyn FnMut(js_sys::Array)>::new(|entries: js_sys::Array| {
+        for entry in entries.iter().filter_map(|e| e.dyn_into::<IntersectionObserverEntry>().ok()).filter(|e| e.is_intersecting()) {
+            let card = entry.target();
+            let near = card.get_attribute("data-stage").and_then(|i| i.parse().ok()).and_then(|i: usize| {
+                ROWS.with_borrow(|rows| {
+                    let rows = rows.as_ref()?;
+                    rows.observer.unobserve(&card);
+                    rows.near.borrow().get(&i).copied()
+                })
+            });
+            if let Some(near) = near {
+                near.set(true);
+            }
+        }
+    });
+    let options = IntersectionObserverInit::new();
+    options.set_root_margin(NEAR);
+    if let Ok(Some(scroller)) = container.closest(".drawer-body") {
+        options.set_root(Some(&scroller));
+    }
+    if let Ok(observer) = IntersectionObserver::new_with_options(seen.as_ref().unchecked_ref(), &options) {
+        ROWS.set(Some(Rows { observer, near: RefCell::default() }));
+    }
+    seen.forget();
+}
+
+/// Before the cards are built anew.
+fn forget_cards() {
+    ROWS.with_borrow(|rows| {
+        if let Some(rows) = rows {
+            rows.observer.disconnect();
+        }
+    });
+}
+
+/// Whether the card has its rows. One that had them keeps them when it is built anew.
+fn near_signal(idx: usize) -> RwSignal<bool> {
+    ROWS.with_borrow(|rows| {
+        let Some(rows) = rows else { return RwSignal::new(true) };
+        let before = rows.near.borrow().get(&idx).and_then(|n| n.try_get_untracked()).unwrap_or(false);
+        let near = RwSignal::new(before);
+        rows.near.borrow_mut().insert(idx, near);
+        near
+    })
+}
+
+/// The bands as they are now: edits change the preset, not the cards' own copy.
+fn current_rows(idx: usize, window: &Window) -> Vec<impl IntoView> {
+    let preset = bridge_preset(window);
+    let stage = preset.as_ref().and_then(|p| p.get("pipeline")?.get(idx));
+    let empty = Value::Object(Default::default());
+    let p = stage.and_then(|s| s.get("parameters")).unwrap_or(&empty);
+    (0..15).map(|b| row_view(idx, b, &band_of(p, b), window.clone())).collect()
+}
+
 fn block_view(s: &StageView, window: Window) -> impl IntoView {
     let idx = s.idx;
+    let near = near_signal(idx);
+    let card = NodeRef::<Div>::new();
+    card.on_load(move |el| {
+        if !near.get_untracked() {
+            ROWS.with_borrow(|rows| {
+                if let Some(rows) = rows {
+                    rows.observer.observe(&el);
+                }
+            });
+        }
+    });
     let (badge_text, badge_cls) = channel_badge(&s.channel);
     let active = s.bands.iter().filter(|b| b.enabled).count();
-    let rows: Vec<_> = s
-        .bands
-        .iter()
-        .enumerate()
-        .map(|(b, band)| row_view(idx, b, band, window.clone()))
-        .collect();
+    let rows = {
+        let window = window.clone();
+        move || near.get().then(|| current_rows(idx, &window))
+    };
     view! {
-        <div class="lg-subcard overflow-hidden">
+        <div class="lg-subcard overflow-hidden" data-stage=idx.to_string() node_ref=card>
             <div class="flex flex-wrap items-center justify-between gap-2 px-4 py-3 bg-white/[0.04] border-b border-white/10">
                 <div class="flex flex-wrap items-center gap-2.5">
                     <input
@@ -391,7 +475,7 @@ fn block_view(s: &StageView, window: Window) -> impl IntoView {
                     </button>
                 </div>
             </div>
-            <div class="overflow-x-auto">
+            <div class="overflow-x-auto" style=move || if near.get() { "" } else { TABLE }>
                 <table class="w-full text-left border-collapse text-xs">
                     <thead>
                         <tr class="bg-black/20 text-slate-300/80 border-b border-white/10 text-[11px] font-mono">
@@ -794,6 +878,7 @@ pub fn init(window: &Window) -> bool {
         return false;
     };
     container_el.set_text_content(Some(""));
+    watch_cards(&container_el);
 
     let has_preset = RwSignal::new(false);
     let groups = RwSignal::new(Vec::<Group>::new());
@@ -841,6 +926,7 @@ pub fn init(window: &Window) -> bool {
                     >
                         {move || {
                             let win_inner = web_sys::window().expect("browser window");
+                            forget_cards();
                             groups
                                 .get()
                                 .iter()

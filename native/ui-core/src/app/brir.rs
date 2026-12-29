@@ -5,7 +5,7 @@ use std::cell::{Cell, RefCell};
 
 use js_sys::{Float32Array, Float64Array};
 
-use super::{calc, cores, heap::Heap, state::{grid, GRID_SIZE}};
+use super::{calc, cores, heap::Heap, persist, state::{grid, GRID_SIZE}, undo};
 use crate::{args, arr, js::*, obj};
 
 /// The IR Reverb stage's parameters, clamped as EffeTune does.
@@ -80,6 +80,97 @@ thread_local! {
     static PREPARED: RefCell<Option<Memo>> = const { RefCell::new(None) };
 }
 
+// --- Results kept for the next visit ---
+
+/// Spectra and prepared impulse response of the loaded BRIR, stored with it: else every
+/// start would load ash-core for the same numbers again, which costs the tab 10 MB or
+/// more, in the background for as long as it runs.
+const STORED: &str = "brirReadyV1";
+
+/// A result, the channels it was made from and all the settings that go into it.
+#[derive(Clone)]
+struct Held {
+    raw: J,
+    settings: String,
+    value: J,
+}
+
+type Slot = std::thread::LocalKey<RefCell<Option<Held>>>;
+
+thread_local! {
+    static SPECTRA: RefCell<Option<Held>> = const { RefCell::new(None) };
+    static IMPULSE: RefCell<Option<Held>> = const { RefCell::new(None) };
+    static KEPT: RefCell<String> = const { RefCell::new(String::new()) };
+    static KEEP: Cell<Option<gloo_timers::callback::Timeout>> = const { Cell::new(None) };
+}
+
+/// With the version of the assets: a new analysis makes its own results.
+pub fn settings_now(rate: f64) -> String {
+    let s = state();
+    let shape = ir_stage(&s.get("preset")).map(|s| s.shape);
+    format!("{}|{}|{rate}|{}|{}|{shape:?}", cores::version(), s.f64("sampleRate"), s.str("channelOrder"), s.str("brirTimeWindow"))
+}
+
+fn held(slot: &'static Slot, rate: f64) -> Option<J> {
+    let raw = state().get("brirRawChannels");
+    slot.with_borrow(|h| h.as_ref().filter(|h| js_sys::Object::is(&h.raw.0, &raw.0) && h.settings == settings_now(rate)).map(|h| h.value.clone()))
+}
+
+fn hold(slot: &'static Slot, rate: f64, value: &J) {
+    slot.set(Some(Held { raw: state().get("brirRawChannels"), settings: settings_now(rate), value: value.clone() }));
+    keep_soon();
+}
+
+/// The impulse response as played, at the context's rate, if it is known already.
+pub fn held_impulse(rate: f64) -> Option<J> {
+    held(&IMPULSE, rate)
+}
+
+pub fn hold_impulse(rate: f64, ir: &J) {
+    hold(&IMPULSE, rate, ir);
+}
+
+/// Store what is held once the BRIR itself is stored.
+pub fn keep_soon() {
+    KEEP.set(Some(gloo_timers::callback::Timeout::new(3_000, || spawn(keep()))));
+}
+
+async fn keep() {
+    let raw = state().get("brirRawChannels");
+    let blob = undo::blob_id(&raw);
+    if raw.truthy() && blob.is_none() {
+        return; // undo's `write` calls again
+    }
+    let of = |slot: &'static Slot| slot.with_borrow(|h| h.clone().filter(|h| js_sys::Object::is(&h.raw.0, &raw.0)));
+    let (spectra, impulse) = (of(&SPECTRA), of(&IMPULSE));
+    let settings = |h: &Option<Held>| h.as_ref().map_or(String::new(), |h| h.settings.clone());
+    let key = blob.as_ref().map_or(String::new(), |b| format!("{b} {} {}", settings(&spectra), settings(&impulse)));
+    if KEPT.replace(key.clone()) == key {
+        return;
+    }
+    let value = |h: &Option<Held>| h.as_ref().map_or(NULL, |h| h.value.clone());
+    let record = blob.map_or(NULL, |blob| obj! {
+        "blob" => blob, "spectraOf" => settings(&spectra), "spectra" => value(&spectra), "impulseOf" => settings(&impulse), "impulse" => value(&impulse),
+    });
+    if let Err(e) = persist::put("kv", STORED, &record).await {
+        KEPT.set(String::new());
+        warn("BRIR analysis not saved:", &e);
+    }
+}
+
+/// The results stored for these channels; settings that differ now make them useless.
+pub async fn load_kept(raw: &J, blob: &str) {
+    let record = persist::get("kv", STORED).await;
+    if !record.truthy() || record.str("blob") != blob {
+        return;
+    }
+    let part = |value: &str, of: &str| record.get(value).opt().map(|value| Held { raw: raw.clone(), settings: record.str(of), value });
+    let (spectra, impulse) = (part("spectra", "spectraOf"), part("impulse", "impulseOf"));
+    KEPT.set(format!("{blob} {} {}", record.str("spectraOf"), record.str("impulseOf")));
+    SPECTRA.set(spectra);
+    IMPULSE.set(impulse);
+}
+
 fn prepare_with(core: J, channels: &[Float32Array], fs: f64, shape: Shape) -> R<Prepared> {
     let (count, len) = (channels.len(), channels.first().map_or(0, |c| c.length() as usize));
     if len == 0 {
@@ -128,6 +219,10 @@ pub fn mapped(raw: &J, order: &str) -> Vec<Float32Array> {
 
 /// `None` while ash-core is not loaded.
 fn compute() -> Option<R<J>> {
+    if let Some(known) = held(&SPECTRA, 0.0) {
+        return Some(Ok(known));
+    }
+    cores::renew_ash_soon();
     let s = state();
     let core = cores::ash()?;
     Some((|| {
@@ -206,7 +301,6 @@ pub fn locale(x: f64) -> String {
 /// Spectra and telemetry of the loaded BRIR.
 pub fn analyze() {
     PENDING.set(false);
-    cores::renew_ash_soon();
     let s = state();
     if !s.bool("brirLoaded") || !s.bool("brirRawChannels") {
         s.set("brirGridSpectra", NULL);
@@ -216,7 +310,10 @@ pub fn analyze() {
         return;
     }
     match compute() {
-        Some(Ok(data)) => show(&data, s.f64("sampleRate")),
+        Some(Ok(data)) => {
+            show(&data, s.f64("sampleRate"));
+            hold(&SPECTRA, 0.0, &data);
+        }
         Some(Err(e)) => warn("BRIR analysis failed:", &e),
         // The core is loaded for the first BRIR only.
         None => spawn(async {
@@ -300,6 +397,9 @@ pub fn unload() {
     engine().set("brirBufferCacheKey", "");
     engine().set("brirBufferCache", NULL);
     PREPARED.set(None);
+    SPECTRA.set(None);
+    IMPULSE.set(None);
+    keep_soon();
 }
 
 pub fn init() {

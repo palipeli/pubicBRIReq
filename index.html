@@ -27,9 +27,9 @@
     content="MyBRIR logo and name above the left and right speaker responses drawn over their target. High-performance Rust DSP engine." />
   <link rel="icon" type="image/png" sizes="512x512" href="media/favicon.png" />
   <link rel="apple-touch-icon" href="media/favicon.png" />
-  <link rel="modulepreload" data-app href="vendor/ui-core/ui-core.js?v=20261229-6" />
-  <link rel="preload" as="fetch" crossorigin href="vendor/ui-core/ui-core_bg.wasm?v=20261229-6" />
-  <link rel="stylesheet" href="css/tailwind.css?v=20261229-6" />
+  <link rel="modulepreload" data-app href="vendor/ui-core/ui-core.js?v=20261229-7" />
+  <link rel="preload" as="fetch" crossorigin href="vendor/ui-core/ui-core_bg.wasm?v=20261229-7" />
+  <link rel="stylesheet" href="css/tailwind.css?v=20261229-7" />
 
 
   <style>
@@ -169,18 +169,16 @@
       left: 0;
       width: 100%;
       height: calc(100% + env(safe-area-inset-top, 0px) + env(safe-area-inset-bottom, 0px));
-      background: var(--bg-image-light) no-repeat center center;
-      background-size: cover;
       transition: background var(--theme-transition-duration) ease;
       z-index: -2;
     }
 
-    [data-theme="dark"] body::before {
+    [data-theme="dark"][data-picture] body::before {
       background: var(--bg-image-dark) no-repeat center center;
       background-size: cover;
     }
 
-    [data-theme="light"] body::before {
+    [data-theme="light"][data-picture] body::before {
       background: var(--bg-image-light) no-repeat center center;
       background-size: cover;
     }
@@ -3060,8 +3058,10 @@
       document.getElementById('theme-color-meta').setAttribute('content', dark ? '#121212' : '#f6f5f4');
     })();
   </script>
-  <link rel="preload" as="image" href="media/bg-light.webp" media="(prefers-color-scheme: light)">
-  <link rel="preload" as="image" href="media/bg-dark.webp" media="(prefers-color-scheme: dark)">
+  <!-- The picture is painted once it is complete: Chrome decodes a WebP still arriving to
+       RGBA (11 MB in the tab), a complete one to YUV (4 MB). -->
+  <link rel="preload" as="image" href="media/bg-light.webp" media="(prefers-color-scheme: light)" onload="document.documentElement.dataset.picture = ''">
+  <link rel="preload" as="image" href="media/bg-dark.webp" media="(prefers-color-scheme: dark)" onload="document.documentElement.dataset.picture = ''">
 </head>
 
 <body class="antialiased selection:bg-sky-400/30 selection:text-sky-100">
@@ -5795,8 +5795,8 @@
   <script type="module">
     // The whole application is native/ui-core. The WASM's address has the version too,
     // so the service worker never pairs new glue with old WASM.
-    import init from "./vendor/ui-core/ui-core.js?v=20261229-6";
-    init({ module_or_path: "vendor/ui-core/ui-core_bg.wasm?v=20261229-6" });
+    import init from "./vendor/ui-core/ui-core.js?v=20261229-7";
+    init({ module_or_path: "vendor/ui-core/ui-core_bg.wasm?v=20261229-7" });
   </script>
   <script>
     // Disk app-shell cache (sw.js): repeat loads serve versioned scripts /
