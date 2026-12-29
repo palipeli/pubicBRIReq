@@ -147,6 +147,45 @@ struct Download {
     cached: bool,
 }
 
+thread_local! {
+    // Loads under way, since when, and the time of the finished ones.
+    static LOADS: Cell<(u32, f64, f64)> = const { Cell::new((0, 0.0, 0.0)) };
+}
+
+/// Time counted as loading for as long as one of these lives; several at once count once.
+struct Loading;
+
+impl Loading {
+    fn new() -> Loading {
+        let (n, since, total) = LOADS.get();
+        LOADS.set((n + 1, if n == 0 { now() } else { since }, total));
+        Loading
+    }
+}
+
+impl Drop for Loading {
+    fn drop(&mut self) {
+        let (n, since, total) = LOADS.get();
+        LOADS.set((n - 1, since, if n == 1 { total + now() - since } else { total }));
+    }
+}
+
+/// Milliseconds spent on loading datasets so far.
+pub fn loaded_ms() -> f64 {
+    let (n, since, total) = LOADS.get();
+    if n > 0 { total + now() - since } else { total }
+}
+
+pub fn loading() -> bool {
+    LOADS.get().0 > 0
+}
+
+/// "fetch 1.24 s · render 95 ms"
+pub fn times(fetch: f64, render: f64) -> String {
+    let text = |ms: f64| if ms < 999.5 { format!("{:.0} ms", ms.max(0.0)) } else { format!("{:.2} s", ms / 1000.0) };
+    format!("fetch {} · render {}", text(fetch), text(render))
+}
+
 /// A download shown in the progress bars, for as long as this lives.
 struct Shown(u32);
 
@@ -184,7 +223,7 @@ impl Progress {
         Some(Progress {
             what: format!("Downloading {}…", what.join(" and ")),
             size: if received == 0.0 { "connecting".into() } else if known { format!("{received:.1} of {total:.1} MB ({:.0}%)", 100.0 * received / total) } else { format!("{received:.1} MB") },
-            share: known.then(|| received / total),
+            share: if received == 0.0 { Some(0.0) } else { known.then(|| received / total) },
         })
     }
 }
@@ -275,6 +314,7 @@ async fn download_shown(url: &str, cache: bool, what: Option<String>) -> R<Downl
             return Ok(Download { bytes, relayed: false, cached: true });
         }
     }
+    let _loading = Loading::new();
     let shown = what.map(Shown::new);
     let mut result = fetch_bytes(url, shown.as_ref()).await.map(|b| (b, false));
     if result.is_err() {
@@ -459,6 +499,7 @@ pub async fn ensure_ir(sofa: J) -> J {
     if !sofa.truthy() || sofa.bool("irFlat") {
         return sofa;
     }
+    let _loading = Loading::new();
     let mut found = match sofa.get("ashParsedKey").0.as_string() {
         Some(key) => parsed(&key).await,
         None => None,
@@ -845,6 +886,7 @@ pub async fn load_room() {
 }
 
 async fn read_room(space: Option<J>) {
+    let _loading = Loading::new();
     let pill = |text: &str| text_of("ashRoomStatusPill", text);
     let room = |code: &str, name: &str, fs: J, rt60: f64| obj! { "id" => code, "name" => name, "fs" => fs, "rt60" => rt60, "channels" => NULL };
     let Some(space) = space else {
@@ -907,7 +949,6 @@ async fn read_room(space: Option<J>) {
             ash().set("loadedRoomIr", room);
             stage();
             pill(&text);
-            toast(&format!("Fetched ASH-Toolset room: {name}"), "success");
         }
         Err(e) => {
             // A generation refuses a room without data.
@@ -949,6 +990,7 @@ pub async fn load_own_listener() {
     }
     let file = persist::get("files", "userSofa").await.get("files").idx(0);
     if file.truthy() {
+        let _loading = Loading::new();
         let name = file.str("name");
         match parse_sofa(&file.get("blob"), &name).await {
             Ok(sofa) => use_own_listener(&sofa, &name),
@@ -977,6 +1019,7 @@ pub async fn load_listener() {
         info(&format!("{name}: No direct SOFA/NPY URL — upload a local .sofa file."));
         return ash().set("loadedListenerSofa", NULL);
     }
+    let _loading = Loading::new();
     pill("Fetching SOFA...");
     info(&format!("Downloading {name}..."));
     let mut last = NULL;
@@ -995,7 +1038,7 @@ pub async fn load_listener() {
                 pill(&format!("{tag} Loaded ({} smp)", sofa.f64("irLen")));
                 info(&format!("{tag} Loaded: {} | {origin}{}{}", describe(&sofa),
                     if sofa.bool("loadedViaProxy") { " via CORS proxy" } else { "" }, if flip { " | polarity flipped" } else { "" }));
-                return toast(&format!("Loaded listener: {name}"), "success");
+                return;
             }
             Err(e) => last = J(e),
         }
@@ -1201,7 +1244,13 @@ pub fn init() {
 
 #[cfg(test)]
 mod tests {
-    use super::{Part, Progress};
+    use super::{times, Part, Progress};
+
+    #[test]
+    fn times_are_short() {
+        assert_eq!(times(0.0, 94.6), "fetch 0 ms · render 95 ms");
+        assert_eq!(times(1240.0, 999.7), "fetch 1.24 s · render 1.00 s");
+    }
 
     #[test]
     fn a_download_says_what_and_how_much() {
@@ -1209,7 +1258,8 @@ mod tests {
         assert!(Progress::of(&[]).is_none());
         let p = Progress::of(&[part("room AS-036", 1.5e6, 6e6)]).unwrap();
         assert_eq!((p.what.as_str(), p.size.as_str(), p.share), ("Downloading room AS-036…", "1.5 of 6.0 MB (25%)", Some(0.25)));
-        assert_eq!(Progress::of(&[part("r", 0.0, 0.0)]).unwrap().size, "connecting");
+        let p = Progress::of(&[part("r", 0.0, 0.0)]).unwrap();
+        assert_eq!((p.size.as_str(), p.share), ("connecting", Some(0.0)));
         // Without a size, or with that of the compressed file, there is no share.
         assert_eq!(Progress::of(&[part("r", 1.5e6, 0.0)]).unwrap().size, "1.5 MB");
         assert_eq!(Progress::of(&[part("r", 3e6, 2e6)]).unwrap().share, None);

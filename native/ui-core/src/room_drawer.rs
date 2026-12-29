@@ -591,14 +591,6 @@ fn wire(room: &Rc<Room>) {
         dom::on_simple(&map, kind, move || r.dragged.set(None));
     }
 
-    // The toast reports the finished time; the bar only shows while generating.
-    let r = room.clone();
-    observe(room.id("ashSynthStageText"), &watch(true, true), move || {
-        let done = r.id("ashSynthStageText").is_some_and(|s| text(&s).starts_with("Complete"));
-        if let Some(wrap) = r.id("ashSynthProgressWrap") {
-            let _ = wrap.class_list().toggle_with_force("is-done", done);
-        }
-    });
     let r = room.clone();
     observe(Some(room.space.clone()), &watch(true, false), move || {
         r.build_list();

@@ -2,7 +2,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue.svg" alt="License: AGPL-3.0"></a>
-  <img src="https://img.shields.io/badge/version-2.7.0-pink.svg" alt="Version 2.7.0">
+  <img src="https://img.shields.io/badge/version-2.7.1-pink.svg" alt="Version 2.7.1">
   <img src="https://img.shields.io/badge/build-cargo%20%2B%20trunk-dea584.svg" alt="Build: cargo + trunk (Rust/WASM cores ship prebuilt in vendor/)">
   <img src="https://img.shields.io/badge/core-Rust%20%E2%86%92%20WASM-orange.svg" alt="Rust/WASM engine core">
   <img src="https://img.shields.io/badge/DSP-BRIQ%20Rust%2FWASM-green.svg" alt="BRIQ Rust/WASM DSP">
@@ -38,7 +38,12 @@ A single browser page with no runtime dependencies that calibrates your headphon
 
 Open the **Spatial** tab and import an `.ec3`, `.m4a` or `.mp4` file with E-AC-3 JOC audio. More in [Spatial player](#spatial-player).
 
-## What's new in 2.7.0
+## What's new in 2.7.1
+
+- **The progress bar shows the result:** it fills up with every change, even an instant one, and stays for six seconds after a BRIR is ready, with the time to fetch the data and the time to render. A toast appears only where no bar is in sight.
+- **Version at a glance:** hover the MyBRIR logo to see the version and the commit it was built from.
+
+From 2.7.0:
 
 - **BRIRs generate by themselves:** every change of room, listener or setting is heard at once. The button is now **Export IR**.
 - **Spatial always plays in your room:** its speakers are generated when you choose a room, listener, setting or layout, or before a track plays. Nothing plays without them.

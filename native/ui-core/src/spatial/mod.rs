@@ -97,7 +97,12 @@ struct Spatial {
     set_used: RefCell<String>,
     /// One set at a time.
     making: futures_util::lock::Mutex<()>,
-    timers: [Cell<i32>; 4],
+    timers: [Cell<i32>; 5],
+    /// `loaded_ms` at the last set, and how long that took to render.
+    fetched: Cell<f64>,
+    /// The bar shows a download that the next set waited for.
+    downloaded: Cell<bool>,
+    render_ms: Cell<f64>,
     /// Being recorded.
     tape: RefCell<Option<Recorded>>,
 }
@@ -121,6 +126,7 @@ const IDLE: usize = 0;
 const SAVE: usize = 1;
 const FADE: usize = 2;
 const FOLLOW: usize = 3;
+const BAR: usize = 4;
 
 thread_local!(static PLAYER: RefCell<Option<Rc<Spatial>>> = const { RefCell::new(None) });
 
@@ -536,18 +542,30 @@ impl Spatial {
                 return Ok(meta);
             }
             self.generating.set(true);
+            self.cancel(BAR);
             self.set_disabled("spatialGenerateBtn", true);
             self.set_class("spatialGenProgressWrap", "hidden", false);
-            self.progress(0.0, "Starting…");
+            ash_synth::fill_up("spatialGenProgressBar", false);
+            if !self.downloaded.get() {
+                self.progress(0.0, "Starting…");
+            }
             if self.phase.get() == Phase::Starting {
                 self.status(&format!("Generating the speakers in {}…", self.room()));
             }
+            let started = self.now();
             let made = self.synthesize(&wanted, layout).await;
             self.generating.set(false);
-            self.set_class("spatialGenProgressWrap", "hidden", true);
+            self.set_class("spatialGenProgressWrap", "hidden", made.is_err());
             self.set_disabled("spatialGenerateBtn", false);
             self.render_room();
-            self.keep_set(Some(made?));
+            let made = made?;
+            let loaded = ash_data::loaded_ms();
+            self.progress(1.0, &format!("Speakers ready · {} · {}", made.space_id, made.layout));
+            self.set_text("spatialGenProgressPct", &ash_data::times(loaded - self.fetched.replace(loaded), self.render_ms.get()));
+            // Too fast for its progress to be seen
+            ash_synth::fill_up("spatialGenProgressBar", !self.downloaded.replace(false) && self.now() - started < 400.0);
+            self.hide_bar(ash_synth::RESULT_MS as i32);
+            self.keep_set(Some(made));
             anew = false;
         }
         Err("The room settings keep changing.".into())
@@ -641,10 +659,17 @@ impl Spatial {
     }
 
     async fn generate(self: Rc<Self>) {
-        match self.ensure_set(true).await {
-            Ok(meta) => self.toast(&format!("Room set for {} ready.", meta.space_id), "success"),
-            Err(e) => self.toast(&format!("Room set failed: {}", text(&e)), "error"),
+        // The bar next to the button shows that it is ready.
+        if let Err(e) = self.ensure_set(true).await {
+            self.toast(&format!("Room set failed: {}", text(&e)), "error");
         }
+    }
+
+    /// Later, unless a generation has it then.
+    fn hide_bar(self: &Rc<Self>, ms: i32) {
+        self.timer(BAR, ms, |a| if !a.generating.get() {
+            a.set_class("spatialGenProgressWrap", "hidden", true);
+        });
     }
 
     /// Something in the Room panel or the layout changed: the set follows at once if the
@@ -675,10 +700,16 @@ impl Spatial {
         let a = self.clone();
         // Storing the set is the last step.
         let on_progress = Closure::<dyn FnMut(JsValue, JsValue)>::new(move |share: JsValue, label: JsValue| {
-            a.progress(share.as_f64().unwrap_or(0.0) * 0.92, &label.as_string().unwrap_or_default());
+            let label = label.as_string().unwrap_or_default();
+            if a.downloaded.get() {
+                a.set_text("spatialGenProgressLabel", &label); // it never goes back
+            } else {
+                a.progress(share.as_f64().unwrap_or(0.0) * 0.92, &label);
+            }
         });
         let args = [directions.into(), numbers(&vec![0.0; ids.len()]), RATE.into(), on_progress.as_ref().clone(), true.into()];
         let capture = self.wait("captureSpeakerPairs", &args).await?;
+        self.render_ms.set(number(&capture, "renderMs"));
         let pairs = Array::from(&reflect_get(&capture, "pairs"));
         let mut paths = Vec::new();
         for &u in layout.channels {
@@ -2033,8 +2064,13 @@ pub fn tab_changed() {
 pub fn show_download(progress: Option<&ash_data::Progress>) {
     let Some(a) = PLAYER.with_borrow(Clone::clone) else { return };
     let Some(p) = progress else {
-        return a.set_class("spatialGenProgressWrap", "hidden", !a.generating.get());
+        let size = a.el("spatialGenProgressPct").and_then(|e| e.text_content()).unwrap_or_default();
+        a.progress(1.0, "Downloaded");
+        a.set_text("spatialGenProgressPct", &size);
+        return a.hide_bar(1500);
     };
+    a.cancel(BAR);
+    a.downloaded.set(true);
     a.set_class("spatialGenProgressWrap", "hidden", false);
     a.progress(p.share.unwrap_or(0.0), &p.what);
     a.set_text("spatialGenProgressPct", &p.size);
@@ -2106,6 +2142,9 @@ pub fn init(window: &Window) {
         underruns: Cell::new(0),
         generating: Cell::new(false),
         set_used: RefCell::default(),
+        fetched: Cell::new(0.0),
+        downloaded: Cell::new(false),
+        render_ms: Cell::new(0.0),
         making: Default::default(),
         timers: Default::default(),
         tape: RefCell::default(),

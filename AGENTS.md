@@ -188,6 +188,8 @@ rows.
 | Advanced-settings controls (`adv*` IDs read by the synthesis job) | markup in `index.html`, Room drawer → Advanced settings; the basic ones and their preview graph (ui-core `room_preview.rs`) are on the Room home view |
 | Rail tabs, side/bottom drawers, Display/Summing/Effects popovers (portaled to `<body>`), MUSHRA hand-off | ui-core `src/layout.rs`; markup and layout CSS in `index.html` |
 | Room picker, RT60 sort, speaker map, previous/next room of a type | ui-core `src/room_drawer.rs` (views of the existing selects; sets them with `change` events) |
+| Version and commit on hovering the logo | `data-name`/`data-desc` of `.rail-logo` in `index.html`, written by `native/stamp.sh VERSION`. Release: commit everything, stamp, commit `index.html` alone, tag that commit |
+| Finished progress bars (result, "fetch · render" times, `RESULT_MS`) | `show_result` in ui-core `src/app/ash_synth.rs`, `ensure_set` in `src/spatial/mod.rs`; a toast only if no bar is in sight. Fetch time is `loaded_ms` in `ash_data.rs`: the time any dataset was loading since the last BRIR |
 | Theme (follows the system) | inline resolver in `index.html` `<head>` + ui-core `src/theme.rs` |
 | MUSHRA | ui-core `src/app/mushra.rs`; pure helpers in app-core `src/mushra.rs` |
 

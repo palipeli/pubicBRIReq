@@ -21,9 +21,9 @@
   <meta name="twitter:image:alt" content="MyBRIR logo and name above the left and right speaker responses drawn over their target. High-performance Rust DSP engine." />
   <link rel="icon" type="image/png" sizes="512x512" href="media/favicon.png" />
   <link rel="apple-touch-icon" href="media/favicon.png" />
-  <link rel="modulepreload" data-app href="vendor/ui-core/ui-core.js?v=20261229-4" />
-  <link rel="preload" as="fetch" crossorigin href="vendor/ui-core/ui-core_bg.wasm?v=20261229-4" />
-  <link rel="stylesheet" href="css/tailwind.css?v=20261229-4" />
+  <link rel="modulepreload" data-app href="vendor/ui-core/ui-core.js?v=20261229-5" />
+  <link rel="preload" as="fetch" crossorigin href="vendor/ui-core/ui-core_bg.wasm?v=20261229-5" />
+  <link rel="stylesheet" href="css/tailwind.css?v=20261229-5" />
   
   
   <style>
@@ -878,7 +878,7 @@
     /* Name and description beside the icon, or below it in a drawer's head; the rail must not clip them */
     @media (min-width: 1024px) {
       #rail { position: relative; z-index: 40; overflow: visible; }
-      .rail-group button::after {
+      .rail-group button::after, .rail-logo::after {
         content: attr(data-name) "\A" attr(data-desc);
         position: absolute; left: calc(100% + 12px); top: 50%; transform: translateY(-50%);
         width: max-content; max-width: 230px; white-space: pre-wrap; text-align: left;
@@ -889,7 +889,7 @@
       }
       .drawer-slot button::after { left: 0; top: calc(100% + 10px); transform: none; }
       #bottomDrawer .drawer-slot button::after { left: 50%; transform: translateX(-50%); }
-      .rail-group button:hover::after, .rail-group button:focus-visible::after { opacity: 1; visibility: visible; transition-delay: 0.15s; }
+      .rail-group button:hover::after, .rail-group button:focus-visible::after, .rail-logo:hover::after { opacity: 1; visibility: visible; transition-delay: 0.15s; }
     }
     .rail-group button {
       position: relative;
@@ -1101,8 +1101,12 @@
     #toastContainer > .text-rose-100 { --tint: rgba(244, 63, 94, 0.18); }
     #toastContainer > .text-amber-100 { --tint: rgba(245, 158, 11, 0.18); }
 
-    /* The toast reports the finished time; the bar only shows while generating */
-    #ashSynthProgressWrap.is-done { display: none; }
+
+    /* A bar finished at once still fills up. Two names, so that the next one starts anew */
+    @keyframes bar-fill-a { from { transform: scaleX(0); } }
+    @keyframes bar-fill-b { from { transform: scaleX(0); } }
+    .bar-fill-a, .bar-fill-b { transform-origin: left; animation: bar-fill-a 0.5s cubic-bezier(0.3, 0, 0.2, 1); }
+    .bar-fill-b { animation-name: bar-fill-b; }
 
     /* Seek bar: only the handle, over the bar drawn behind it */
     input[type="range"].scrub { height: 100%; }
@@ -1333,7 +1337,7 @@
   <div id="app" data-tab="analyze">
     <header id="rail">
       <div class="rail-top">
-        <div class="rail-logo"><img src="media/favicon.png" alt="MyBRIR" width="40" height="40"></div>
+        <div class="rail-logo" data-name="MyBRIR 2.7.1" data-desc="Development build"><img src="media/favicon.png" alt="MyBRIR" width="40" height="40"></div>
       </div>
       <nav id="uiTabBar" class="rail-group" role="tablist" aria-label="Workspace" aria-orientation="vertical">
         <button type="button" role="tab" id="uiTabBtn-analyze" data-ui-tab-btn="analyze" aria-selected="true" aria-controls="analyzeGrid" data-name="Graph" data-desc="Frequency response; draw and edit EQ" aria-description="Frequency response; draw and edit EQ"><svg class="rail-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4v16h16M7 15l4-5 3 3 5-6"/></svg><span class="rail-label">Graph</span></button>
@@ -1403,7 +1407,7 @@
                 <div class="flex items-center justify-between gap-2 text-[11px] font-mono text-slate-300">
                   <span id="spatialGenProgressLabel" class="truncate"></span><span id="spatialGenProgressPct" class="tabular-nums shrink-0"></span>
                 </div>
-                <div class="h-2 rounded-full bg-white/10 border border-white/10 overflow-hidden"><div id="spatialGenProgressBar" class="h-full rounded-full bg-gradient-to-r from-purple-400 via-sky-400 to-emerald-400" style="width:0%"></div></div>
+                <div class="h-2 rounded-full bg-white/10 border border-white/10 overflow-hidden"><div id="spatialGenProgressBar" class="h-full rounded-full transition-all duration-100 bg-gradient-to-r from-purple-400 via-sky-400 to-emerald-400" style="width:0%"></div></div>
               </div>
               <p id="spatialBrirMeta" class="text-[11px] text-slate-400"></p>
             </div>
@@ -3333,8 +3337,8 @@
   <script type="module">
     // The whole application is native/ui-core. The WASM's address has the version too,
     // so the service worker never pairs new glue with old WASM.
-    import init from "./vendor/ui-core/ui-core.js?v=20261229-4";
-    init({ module_or_path: "vendor/ui-core/ui-core_bg.wasm?v=20261229-4" });
+    import init from "./vendor/ui-core/ui-core.js?v=20261229-5";
+    init({ module_or_path: "vendor/ui-core/ui-core_bg.wasm?v=20261229-5" });
   </script>
   <script>
     // Disk app-shell cache (sw.js): repeat loads serve versioned scripts /

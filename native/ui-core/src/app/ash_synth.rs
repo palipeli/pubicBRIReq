@@ -45,6 +45,11 @@ thread_local! {
     static RESPONSES_DUE: Cell<bool> = const { Cell::new(false) };
     static HOLDS: Cell<bool> = const { Cell::new(false) };
     static WANTED: RefCell<Option<J>> = const { RefCell::new(None) };
+    static BAR_TIMER: Cell<Option<Timeout>> = const { Cell::new(None) };
+    // `loaded_ms` at the last BRIR.
+    static FETCHED: Cell<f64> = const { Cell::new(0.0) };
+    /// The bar shows a download that the next BRIR waited for.
+    static DOWNLOADED: Cell<bool> = const { Cell::new(false) };
     static EXPORTING: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -184,40 +189,99 @@ struct Bar {
     started: f64,
     shown: Cell<f64>,
     yielded: Cell<f64>,
+    /// Some progress was shown.
+    drawn: Cell<bool>,
     also: Option<Progress>,
+    /// Whoever asked shows the progress in a bar of its own.
+    elsewhere: bool,
 }
 
+/// How long a finished bar stays, with the times.
+pub const RESULT_MS: u32 = 6000;
+
 fn hide_progress() {
+    BAR_TIMER.set(None);
     id("ashSynthProgressWrap").class("hidden", true);
+}
+
+/// Later, unless something is shown before that.
+fn hide_after(ms: u32) {
+    BAR_TIMER.set(Some(Timeout::new(ms, || {
+        if data::loading() || busy() || DUE.get() || AUTO.get() {
+            hide_after(500);
+        } else {
+            hide_progress();
+        }
+    })));
+}
+
+/// Let a bar that is full fill up from nothing, by CSS alone; `false`: end that.
+pub fn fill_up(bar: &str, on: bool) {
+    thread_local!(static TURN: Cell<bool> = const { Cell::new(false) });
+    let turn = if on { !TURN.replace(!TURN.get()) } else { false };
+    id(bar).class("bar-fill-a", on && turn);
+    id(bar).class("bar-fill-b", on && !turn);
+}
+
+fn draw_bar(percent: f64, label: &str, right: &str, dim: bool) {
+    BAR_TIMER.set(None);
+    let wrap = id("ashSynthProgressWrap");
+    wrap.class("hidden", false);
+    wrap.set("title", "");
+    fill_up("ashSynthProgressBar", false);
+    let style = id("ashSynthProgressBar").get("style");
+    style.set("width", format!("{}%", percent.clamp(0.0, 100.0)));
+    style.set("opacity", if dim { "0.4" } else { "" });
+    text_of("ashSynthStageText", label);
+    text_of("ashSynthTimerText", right);
+}
+
+/// Whether a bar's panel is open; read from attributes, which needs no layout.
+fn in_sight(bar: &str) -> bool {
+    !id(bar).call("closest", args!["[hidden], details:not([open])"]).some()
+}
+
+/// The finished BRIR, in the bar for a while; without one in sight, in a toast.
+fn show_result(room: &str, frames: f64, rate: f64, times: &str, at_once: bool) {
+    let samples = brir::locale(frames);
+    draw_bar(100.0, &format!("BRIR ready · {samples} samples"), times, false);
+    // After a download the bar goes on from there.
+    if at_once && !DOWNLOADED.replace(false) {
+        fill_up("ashSynthProgressBar", true);
+    }
+    let wrap = id("ashSynthProgressWrap");
+    wrap.set("title", format!("{room}: {samples} samples @ {rate} Hz"));
+    hide_after(RESULT_MS);
+    if !in_sight("ashSynthProgressWrap") && !in_sight("spatialGenProgressWrap") {
+        toast::show(&format!("BRIR ready · {samples} samples · {times}"), "success", Some("ashReadyToast"));
+    }
 }
 
 /// A room or listener being downloaded, in the bar of the generation that waits for it
 /// or follows; `None`: finished.
 pub fn show_download(progress: Option<&data::Progress>) {
     let Some(p) = progress else {
-        if !busy() {
-            hide_progress();
-        }
-        return;
+        // The generation follows in the same bar.
+        draw_bar(100.0, "Downloaded", &id("ashSynthTimerText").str("textContent"), false);
+        return hide_after(1500);
     };
-    id("ashSynthProgressWrap").class("hidden", false);
+    DOWNLOADED.set(true);
     // Without a size the bar stays full and dim.
-    let style = id("ashSynthProgressBar").get("style");
-    style.set("width", format!("{:.0}%", 100.0 * p.share.unwrap_or(1.0)));
-    style.set("opacity", if p.share.is_some() { "" } else { "0.4" });
-    text_of("ashSynthStageText", &p.what);
-    text_of("ashSynthTimerText", &p.size);
+    draw_bar(100.0 * p.share.unwrap_or(1.0), &p.what, &p.size, p.share.is_none());
 }
 
 impl Bar {
     fn show(&self, percent: f64, label: &str) {
         self.shown.set(now());
-        id("ashSynthProgressWrap").class("hidden", false);
-        let style = id("ashSynthProgressBar").get("style");
-        style.set("width", format!("{}%", percent.clamp(0.0, 100.0)));
-        style.set("opacity", "");
-        text_of("ashSynthStageText", label);
-        text_of("ashSynthTimerText", &format!("{} ms ({}%)", round(now() - self.started), round(percent)));
+        if !self.elsewhere {
+            self.drawn.set(true);
+            let ms = round(now() - self.started);
+            if DOWNLOADED.get() {
+                draw_bar(100.0, label, &format!("{ms} ms"), false); // it never goes back
+            } else {
+                draw_bar(percent, label, &format!("{ms} ms ({}%)", round(percent)), false);
+            }
+        }
     }
 
     /// At most ten page changes a second, and none in the first 100 ms: a change
@@ -263,7 +327,8 @@ fn word(s: &str) -> String {
 }
 
 async fn run(request: &Request) -> R {
-    let bar = Rc::new(Bar { started: now(), shown: Cell::new(now()), yielded: Cell::new(now()), also: request.progress.clone() });
+    let bar = Rc::new(Bar { started: now(), shown: Cell::new(now()), yielded: Cell::new(now()), drawn: Cell::new(false), also: request.progress.clone(), elsewhere: request.background });
+    let loaded_before = data::loaded_ms();
     let export_fs = number("ashSampleRateSelect", 8000.0, 384_000.0, FS);
     let spatial = number("advSpatialRes", 0.0, 2.0, 0.0).trunc();
     let (left, right) = (Speaker::read("Fl", 30.0), Speaker::read("Fr", 330.0));
@@ -388,12 +453,19 @@ async fn run(request: &Request) -> R {
         let made = channels.clone();
         brir::defer(move || if state().get("brirRawChannels") == made { persist::keep_generated() });
     }
-    let ms = fix(now() - bar.started, 1);
-    let size = format!("{} samples @ {export_fs} Hz", brir::locale(frames));
-    bar.show(100.0, &format!("Complete: {room_name} ({size})"));
-    text_of("ashSynthTimerText", &format!("{ms} ms (100%)"));
-    toast::show(&format!("BRIR ready: {size} ({ms} ms)."), "success", Some("ashReadyToast"));
-    Ok(result.get("capture"))
+    let loaded_now = data::loaded_ms();
+    let render = now() - bar.started - (loaded_now - loaded_before);
+    if request.background {
+        FETCHED.set(FETCHED.get() + loaded_now - loaded_before); // not of the next BRIR
+    } else {
+        show_result(&room_name, frames, export_fs, &data::times(loaded_now - FETCHED.replace(loaded_now), render), !bar.drawn.get());
+        DOWNLOADED.set(false);
+    }
+    let capture = result.get("capture");
+    if capture.truthy() {
+        capture.set("renderMs", render);
+    }
+    Ok(capture)
 }
 
 /// Generate with the current settings; returns the captured pairs, if asked for.
