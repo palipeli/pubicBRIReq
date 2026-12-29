@@ -43,7 +43,53 @@ pub fn eval_biquad_grid_db_trig(
     out: &mut [f64],
     accumulate: bool,
 ) {
-    let n = out.len().min(cos_w.len());
+    let n = out.len().min(cos_w.len()).min(sin_w.len()).min(cos2_w.len()).min(sin2_w.len());
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    unsafe {
+        use core::arch::wasm32::*;
+        let b0 = f64x2_splat(c[0]);
+        let b1 = f64x2_splat(c[1]);
+        let b2 = f64x2_splat(c[2]);
+        let a1 = f64x2_splat(c[3]);
+        let a2 = f64x2_splat(c[4]);
+        let one = f64x2_splat(1.0);
+        let eps = f64x2_splat(1e-30);
+        let cw_p = cos_w.as_ptr();
+        let sw_p = sin_w.as_ptr();
+        let c2_p = cos2_w.as_ptr();
+        let s2_p = sin2_w.as_ptr();
+        let mut i = 0;
+        let even = n & !1;
+        while i < even {
+            let cw = v128_load(cw_p.add(i) as *const v128);
+            let sw = v128_load(sw_p.add(i) as *const v128);
+            let c2 = v128_load(c2_p.add(i) as *const v128);
+            let s2 = v128_load(s2_p.add(i) as *const v128);
+            let num_re = f64x2_add(f64x2_add(b0, f64x2_mul(b1, cw)), f64x2_mul(b2, c2));
+            let num_im = f64x2_neg(f64x2_add(f64x2_mul(b1, sw), f64x2_mul(b2, s2)));
+            let den_re = f64x2_add(f64x2_add(one, f64x2_mul(a1, cw)), f64x2_mul(a2, c2));
+            let den_im = f64x2_neg(f64x2_add(f64x2_mul(a1, sw), f64x2_mul(a2, s2)));
+            let num_sq = f64x2_add(f64x2_mul(num_re, num_re), f64x2_mul(num_im, num_im));
+            let den_sq = f64x2_max(f64x2_add(f64x2_mul(den_re, den_re), f64x2_mul(den_im, den_im)), eps);
+            let ratio = f64x2_max(f64x2_div(num_sq, den_sq), eps);
+            let db0 = 10.0 * fast_log10(f64x2_extract_lane::<0>(ratio));
+            let db1 = 10.0 * fast_log10(f64x2_extract_lane::<1>(ratio));
+            if accumulate {
+                out[i] += db0;
+                out[i + 1] += db1;
+            } else {
+                out[i] = db0;
+                out[i + 1] = db1;
+            }
+            i += 2;
+        }
+        if i < n {
+            let db = biquad_mag_db_pt(c, cos_w[i], sin_w[i], cos2_w[i], sin2_w[i]);
+            if accumulate { out[i] += db; } else { out[i] = db; }
+        }
+        return;
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     for i in 0..n {
         let db = biquad_mag_db_pt(c, cos_w[i], sin_w[i], cos2_w[i], sin2_w[i]);
         if accumulate {

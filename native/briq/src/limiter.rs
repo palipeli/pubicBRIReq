@@ -121,6 +121,8 @@ pub struct Limiter {
     attack_db: f32,
     /// Nothing changed in the last division, and all of it was below the threshold.
     resting: bool,
+    /// Cached `total()` while `resting` is true (avoids calling sin() every block).
+    rest_gain: f32,
     ring: [Vec<f32>; 2],
     pos: usize,
     delay: usize,
@@ -137,6 +139,7 @@ impl Limiter {
             gain: 1.0,
             attack_db: -1.0,
             resting: false,
+            rest_gain: 1.0,
             ring: [vec![0.0; RING], vec![0.0; RING]],
             pos: 0,
             delay: ((0.006 * rate) as usize).min(1023),
@@ -149,7 +152,7 @@ impl Limiter {
     }
 
     pub fn reset(&mut self) {
-        (self.detector, self.gain, self.attack_db, self.resting) = (0.0, 1.0, -1.0, false);
+        (self.detector, self.gain, self.attack_db, self.resting, self.rest_gain) = (0.0, 1.0, -1.0, false, 1.0);
         self.ring.iter_mut().for_each(|r| r.fill(0.0));
     }
 
@@ -162,6 +165,59 @@ impl Limiter {
     }
 
     pub fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
+        let frames = left.len().min(right.len());
+        if frames == 0 {
+            return;
+        }
+        // Whole-block resting fast path: if already at rest and every sample in
+        // the block stays below threshold, skip 32-frame subdivisions, stack peak
+        // buffers, and sin() recomputation — do one SIMD peak scan, one bulk
+        // delay-line copy, and one SIMD constant gain multiply.
+        if self.resting && frames <= RING - self.delay {
+            let mut m0 = f32x4::ZERO;
+            let mut m1 = f32x4::ZERO;
+            let mut i = 0;
+            let lp = left.as_ptr();
+            let rp = right.as_ptr();
+            while i + 8 <= frames {
+                // SAFETY: i + 8 <= frames <= left.len(), right.len().
+                let (l0, r0, l1, r1) = unsafe {
+                    (
+                        f32x4::from_array(*(lp.add(i) as *const [f32; 4])),
+                        f32x4::from_array(*(rp.add(i) as *const [f32; 4])),
+                        f32x4::from_array(*(lp.add(i + 4) as *const [f32; 4])),
+                        f32x4::from_array(*(rp.add(i + 4) as *const [f32; 4])),
+                    )
+                };
+                m0 = m0.fast_max(l0.abs().fast_max(r0.abs()));
+                m1 = m1.fast_max(l1.abs().fast_max(r1.abs()));
+                i += 8;
+            }
+            let mut loudest = m0.fast_max(m1).to_array().into_iter().fold(0.0f32, f32::max);
+            while i < frames {
+                loudest = loudest.max(left[i].abs().max(right[i].abs()));
+                i += 1;
+            }
+            if loudest < self.curve.threshold {
+                let pos = self.pos;
+                let from = (pos + RING - self.delay) & (RING - 1);
+                let gain = self.rest_gain;
+                for (ring, x) in self.ring.iter_mut().zip([&mut left[..frames], &mut right[..frames]]) {
+                    let w1 = frames.min(RING - pos);
+                    ring[pos..pos + w1].copy_from_slice(&x[..w1]);
+                    if w1 < frames {
+                        ring[..frames - w1].copy_from_slice(&x[w1..]);
+                    }
+                    let r1 = frames.min(RING - from);
+                    crate::scale_f32_slice(&mut x[..r1], &ring[from..from + r1], gain);
+                    if r1 < frames {
+                        crate::scale_f32_slice(&mut x[r1..], &ring[..frames - r1], gain);
+                    }
+                }
+                self.pos = (pos + frames) & (RING - 1);
+                return;
+            }
+        }
         for (l, r) in left.chunks_mut(DIVISION).zip(right.chunks_mut(DIVISION)) {
             self.division(l, r);
         }
@@ -187,19 +243,28 @@ impl Limiter {
             ring[self.pos..self.pos + first].copy_from_slice(&x[..first]);
             ring[..x.len() - first].copy_from_slice(&x[first..]);
         }
-        let from = (self.pos + RING - self.delay) % RING;
+        let from = (self.pos + RING - self.delay) & (RING - 1);
         for (ring, x) in self.ring.iter().zip([&mut *l, &mut *r]) {
             let first = x.len().min(RING - from);
             x[..first].copy_from_slice(&ring[from..from + first]);
             let rest = x.len() - first;
             x[first..].copy_from_slice(&ring[..rest]);
         }
-        self.pos = (self.pos + l.len()) % RING;
+        self.pos = (self.pos + l.len()) & (RING - 1);
 
         if quiet && self.resting {
-            let gain = self.total();
+            let gain = self.rest_gain;
+            let gv = f32x4::splat(gain);
             for channel in [l, r] {
-                channel.iter_mut().for_each(|x| *x *= gain);
+                let mut k = 0;
+                while k + 4 <= channel.len() {
+                    let v = f32x4::from(<[f32; 4]>::try_from(&channel[k..k + 4]).unwrap()) * gv;
+                    channel[k..k + 4].copy_from_slice(&v.to_array());
+                    k += 4;
+                }
+                for x in &mut channel[k..] {
+                    *x *= gain;
+                }
             }
             return;
         }
@@ -226,6 +291,9 @@ impl Limiter {
             (*l, *r) = (*l * gain, *r * gain);
         }
         self.resting = quiet && before == (self.detector, self.gain);
+        if self.resting {
+            self.rest_gain = self.total();
+        }
     }
 
     /// The gains to apply: a sine smooths the ends of their way.

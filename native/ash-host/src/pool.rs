@@ -18,7 +18,10 @@ use crate::state;
 use crate::synth::{AZIMS, DF_HALF, ELEVS};
 
 /// Starting them again takes about 75 ms, keeping them about 100 MB.
-const IDLE_MS: i32 = 10_000;
+/// Discard idle workers aggressively after 2.5 s, and trim the pool down to
+/// at most `WARM_KEEP` workers immediately when a session finishes.
+const IDLE_MS: i32 = 2_500;
+const WARM_KEEP: usize = 2;
 /// Safety net only: a silently dead worker must not hang a generation.
 const TASK_TIMEOUT_MS: i32 = 600_000;
 
@@ -320,18 +323,29 @@ impl Session {
         if self.released.replace(true) {
             return;
         }
-        pool(|p| p.sessions = p.sessions.saturating_sub(1));
-        let target = target_count() as usize;
+        let active_sessions = pool(|p| {
+            p.sessions = p.sessions.saturating_sub(1);
+            p.sessions
+        });
+        // Keep at most WARM_KEEP workers warm for immediate follow-up edits;
+        // terminate the rest right away to reclaim ~70-120 MB of WASM memory.
+        let keep = if active_sessions == 0 { WARM_KEEP } else { target_count() as usize };
         for rec in &self.recs {
-            if !rec.failed.get() {
-                let _ = rec.worker.post_message(&js::object(&[("id", 0.into()), ("type", "reset".into())]));
-            }
             rec.claimed.set(false);
-            // Started on top of the pool for an overlapping session.
-            if pool(|p| p.recs.len() > target) {
-                pool(|p| p.recs.retain(|r| !Rc::ptr_eq(r, rec)));
+            let drop_now = pool(|p| {
+                let unclaimed = p.recs.iter().filter(|r| !r.claimed.get() && !r.failed.get()).count();
+                if unclaimed > keep {
+                    p.recs.retain(|r| !Rc::ptr_eq(r, rec));
+                    true
+                } else {
+                    false
+                }
+            });
+            if drop_now {
                 rec.failed.set(true);
                 rec.worker.terminate();
+            } else if !rec.failed.get() {
+                let _ = rec.worker.post_message(&js::object(&[("id", 0.into()), ("type", "reset".into())]));
             }
         }
         schedule_teardown();

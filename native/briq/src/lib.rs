@@ -299,7 +299,96 @@ fn state_is_silent(s: &BState) -> bool {
 
 #[inline]
 fn block_all_zero(a: &[f32]) -> bool {
-    a.iter().all(|&v| v == 0.0)
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    unsafe {
+        use core::arch::wasm32::*;
+        let zero = f32x4_splat(0.0);
+        let p = a.as_ptr();
+        let mut i = 0usize;
+        let n = a.len();
+        while i + 8 <= n {
+            let v0 = v128_load(p.add(i) as *const v128);
+            let v1 = v128_load(p.add(i + 4) as *const v128);
+            // f32x4_ne(v, 0.0) is true for any non-zero float AND NaN, false for ±0.0.
+            let nz = v128_or(f32x4_ne(v0, zero), f32x4_ne(v1, zero));
+            if v128_any_true(nz) {
+                return false;
+            }
+            i += 8;
+        }
+        while i < n {
+            if *p.add(i) != 0.0 {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        a.iter().all(|&v| v == 0.0)
+    }
+}
+
+#[inline]
+fn scale_f32_slice(dst: &mut [f32], src: &[f32], gain: f32) {
+    let n = dst.len().min(src.len());
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    unsafe {
+        use core::arch::wasm32::*;
+        let gv = f32x4_splat(gain);
+        let dp = dst.as_mut_ptr();
+        let sp = src.as_ptr();
+        let mut i = 0;
+        while i + 8 <= n {
+            v128_store(dp.add(i) as *mut v128, f32x4_mul(v128_load(sp.add(i) as *const v128), gv));
+            v128_store(dp.add(i + 4) as *mut v128, f32x4_mul(v128_load(sp.add(i + 4) as *const v128), gv));
+            i += 8;
+        }
+        while i + 4 <= n {
+            v128_store(dp.add(i) as *mut v128, f32x4_mul(v128_load(sp.add(i) as *const v128), gv));
+            i += 4;
+        }
+        while i < n {
+            *dp.add(i) = *sp.add(i) * gain;
+            i += 1;
+        }
+        return;
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    for (o, &w) in dst[..n].iter_mut().zip(&src[..n]) {
+        *o = w * gain;
+    }
+}
+
+#[inline]
+fn scale_f32_in_place(buf: &mut [f32], gain: f32) {
+    let n = buf.len();
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    unsafe {
+        use core::arch::wasm32::*;
+        let gv = f32x4_splat(gain);
+        let p = buf.as_mut_ptr();
+        let mut i = 0;
+        while i + 8 <= n {
+            v128_store(p.add(i) as *mut v128, f32x4_mul(v128_load(p.add(i) as *const v128), gv));
+            v128_store(p.add(i + 4) as *mut v128, f32x4_mul(v128_load(p.add(i + 4) as *const v128), gv));
+            i += 8;
+        }
+        while i + 4 <= n {
+            v128_store(p.add(i) as *mut v128, f32x4_mul(v128_load(p.add(i) as *const v128), gv));
+            i += 4;
+        }
+        while i < n {
+            *p.add(i) *= gain;
+            i += 1;
+        }
+        return;
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    for x in &mut buf[..n] {
+        *x *= gain;
+    }
 }
 
 /// Runs one band over one or two channels. Steady state (no coefficient
@@ -1219,7 +1308,7 @@ pub unsafe extern "C" fn process(in_ptr: *const f32, out_ptr: *mut f32, frames: 
                 for (channel, gain) in buf.chunks_exact_mut(MAX_FRAMES).zip(gains) {
                     let gain = gain as f32;
                     if gain != 1.0 {
-                        channel[..frames].iter_mut().for_each(|x| *x *= gain);
+                        scale_f32_in_place(&mut channel[..frames], gain);
                     }
                 }
                 i = end;
@@ -1843,20 +1932,25 @@ impl Op {
     ) {
         let spec = self.channel_spec();
         let (first, count) = routed_channels(spec, total_channels);
-        // Gather routed channels into the scratch buffer.
-        for c in 0..count {
-            let src = (first + c) * MAX_FRAMES;
-            let dst = c * MAX_FRAMES;
-            scratch.audio[dst..dst + frames].copy_from_slice(&buf[src..src + frames]);
-        }
+        // Full stereo ops run directly on `buf` without gathering/scattering through `scratch`.
+        let direct = first == 0 && count == MAX_CHANNELS;
+        let audio: &mut [f32] = if direct {
+            buf
+        } else {
+            for c in 0..count {
+                let src = (first + c) * MAX_FRAMES;
+                let dst = c * MAX_FRAMES;
+                scratch.audio[dst..dst + frames].copy_from_slice(&buf[src..src + frames]);
+            }
+            &mut scratch.audio
+        };
         let consumed = match self {
             Op::Volume { gain, .. } => {
-                let a = &mut scratch.audio;
                 for f in 0..frames {
                     let g = gain.advance();
                     for c in 0..count {
                         let i = c * MAX_FRAMES + f;
-                        a[i] = (a[i] as f64 * g) as f32;
+                        audio[i] = (audio[i] as f64 * g) as f32;
                     }
                 }
                 true
@@ -1865,7 +1959,6 @@ impl Op {
                 if count < 2 {
                     false
                 } else {
-                    let a = &mut scratch.audio;
                     for f in 0..frames {
                         let cur = gain.advance();
                         let lg = if cur <= 0.0 { 1.0 } else { 1.0 - cur };
@@ -1873,7 +1966,7 @@ impl Op {
                         for c in 0..count {
                             let g = if c & 1 == 0 { lg } else { rg };
                             let i = c * MAX_FRAMES + f;
-                            a[i] = (a[i] as f64 * g) as f32;
+                            audio[i] = (audio[i] as f64 * g) as f32;
                         }
                     }
                     true
@@ -1883,8 +1976,7 @@ impl Op {
                 if count < 2 {
                     false
                 } else {
-                    let a = &mut scratch.audio;
-                    let (l, r) = a.split_at_mut(MAX_FRAMES);
+                    let (l, r) = audio.split_at_mut(MAX_FRAMES);
                     if gain.remaining == 0 {
                         let (own, other) = (((1.0 + gain.current) * 0.5) as f32, ((1.0 - gain.current) * 0.5) as f32);
                         for (l, r) in l[..frames].iter_mut().zip(&mut r[..frames]) {
@@ -1904,18 +1996,18 @@ impl Op {
                 }
             }
             Op::Tilt { op, .. } => {
-                op.process(&mut scratch.audio, count, frames);
+                op.process(audio, count, frames);
                 true
             }
             Op::Peq { op, .. } => {
-                op.process(&mut scratch.audio, count, frames, fs);
+                op.process(audio, count, frames, fs);
                 true
             }
             Op::Crossfeed { op, .. } => {
                 if count != 2 {
                     false
                 } else {
-                    op.process(&mut scratch.audio, frames);
+                    op.process(audio, frames);
                     true
                 }
             }
@@ -1923,55 +2015,60 @@ impl Op {
                 if count != 2 {
                     false
                 } else {
-                    op.process(&mut scratch.audio, frames, fs);
+                    op.process(audio, frames, fs);
                     true
                 }
             }
             Op::Mute { .. } => {
-                for v in scratch.audio[..count * MAX_FRAMES].iter_mut() {
-                    *v = 0.0;
+                for c in 0..count {
+                    audio[c * MAX_FRAMES..c * MAX_FRAMES + frames].fill(0.0);
                 }
                 true
             }
             Op::Polarity { .. } => {
-                for v in scratch.audio[..count * MAX_FRAMES].iter_mut() {
-                    *v = -*v;
+                for c in 0..count {
+                    for v in audio[c * MAX_FRAMES..c * MAX_FRAMES + frames].iter_mut() {
+                        *v = -*v;
+                    }
                 }
                 true
             }
             Op::Delay { op, .. } => {
-                op.process(&mut scratch.audio, count, frames, fs, false);
+                op.process(audio, count, frames, fs, false);
                 true
             }
             Op::TimeAlign { op, .. } => {
-                op.process(&mut scratch.audio, count, frames, fs, true);
+                op.process(audio, count, frames, fs, true);
                 true
             }
             Op::HiPass { ramp, states, .. } | Op::LoPass { ramp, states, .. } => {
-                let a = &mut scratch.audio;
                 for c in 0..count {
                     let st = &mut states[c];
                     for f in 0..frames {
                         let co = ramp.value(f);
                         let i = c * MAX_FRAMES + f;
-                        let y = biquad_df1(a[i] as f64, &co, st);
-                        a[i] = y as f32;
+                        let y = biquad_df1(audio[i] as f64, &co, st);
+                        audio[i] = y as f32;
                     }
                 }
                 ramp.advance(frames);
                 true
             }
             Op::Ir { op, .. } => {
-                op.process(&mut scratch.audio, count, frames);
+                op.process(audio, count, frames);
                 true
             }
             Op::Limiter { op, .. } => {
-                let (l, r) = scratch.audio.split_at_mut(MAX_FRAMES);
-                op.process(&mut l[..frames], &mut r[..frames]);
-                count == 2
+                if count == 2 {
+                    let (l, r) = audio.split_at_mut(MAX_FRAMES);
+                    op.process(&mut l[..frames], &mut r[..frames]);
+                    true
+                } else {
+                    false
+                }
             }
         };
-        if consumed {
+        if consumed && !direct {
             for c in 0..count {
                 let dst = (first + c) * MAX_FRAMES;
                 let src = c * MAX_FRAMES;
@@ -2395,27 +2492,51 @@ impl IrOp {
             return;
         }
         let delay = self.pre_ramp.current;
-        if self.pre_ramp.remaining == 0 && delay.fract() == 0.0 && delay as usize + frames <= self.pre_len {
-            self.pre_delay_copy(left, right, frames, delay as usize);
+        let zero_pre_delay = self.pre_ramp.remaining == 0 && delay == 0.0 && frames <= self.pre_len;
+        if zero_pre_delay {
+            // Keep pre_delay history updated in case patch_params starts a ramp later,
+            // but pass left/right straight into the convolver (skipping wet_in copy).
+            let (len, pos) = (self.pre_len, self.pre_pos);
+            let head = frames.min(len - pos);
+            for (c, input) in [&left[..frames], &right[..frames]].into_iter().enumerate() {
+                let line = &mut self.pre_delay[c * len..(c + 1) * len];
+                line[pos..pos + head].copy_from_slice(&input[..head]);
+                if head < frames {
+                    line[..frames - head].copy_from_slice(&input[head..]);
+                }
+            }
+            self.pre_pos = if pos + frames >= len { pos + frames - len } else { pos + frames };
+            let [wet_l, wet_r] = &mut self.wet_out;
+            self.convolver.process_block(
+                [&left[..frames], &right[..frames]],
+                [&mut wet_l[..frames], &mut wet_r[..frames]],
+            );
         } else {
-            self.pre_delay_block(left, right, frames);
+            if self.pre_ramp.remaining == 0 && delay.fract() == 0.0 && delay as usize + frames <= self.pre_len {
+                self.pre_delay_copy(left, right, frames, delay as usize);
+            } else {
+                self.pre_delay_block(left, right, frames);
+            }
+            let [in_l, in_r] = &self.wet_in;
+            let [wet_l, wet_r] = &mut self.wet_out;
+            self.convolver.process_block(
+                [&in_l[..frames], &in_r[..frames]],
+                [&mut wet_l[..frames], &mut wet_r[..frames]],
+            );
         }
-        let [in_l, in_r] = &self.wet_in;
-        let [wet_l, wet_r] = &mut self.wet_out;
-        self.convolver.process_block(
-            [&in_l[..frames], &in_r[..frames]],
-            [&mut wet_l[..frames], &mut wet_r[..frames]],
-        );
+        let [wet_l, wet_r] = &self.wet_out;
         if self.wet.remaining == 0 && self.dry.remaining == 0 && self.dry.current == 0.0 {
             // The usual case: the BRIR alone, at a settled level.
             let gain = self.wet.current as f32;
             for (c, (out, wet)) in [(left, wet_l), (right, wet_r)].into_iter().enumerate() {
-                store_ring(&mut self.dry_delay[c * self.dry_len..][..self.dry_len], self.dry_pos, &out[..frames]);
-                for (o, w) in out[..frames].iter_mut().zip(&wet[..frames]) {
-                    *o = w * gain;
+                if !self.in_step {
+                    store_ring(&mut self.dry_delay[c * self.dry_len..][..self.dry_len], self.dry_pos, &out[..frames]);
                 }
+                scale_f32_slice(&mut out[..frames], &wet[..frames], gain);
             }
-            self.dry_pos = (self.dry_pos + frames) % self.dry_len;
+            if !self.in_step {
+                self.dry_pos = (self.dry_pos + frames) % self.dry_len;
+            }
             self.pre_ramp.advance(frames);
             return;
         }

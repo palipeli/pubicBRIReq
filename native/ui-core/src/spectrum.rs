@@ -21,12 +21,53 @@ const DEFAULT_DETAIL: f64 = 6.0; // bands per octave
 
 /// Power of a level in dB, within 0.001 dB: `powf` for every bin took more time
 /// than the FFT and the drawing together.
+#[inline(always)]
 fn power(db: f32) -> f32 {
     let x = db.max(-200.0) * (std::f32::consts::LOG2_10 / 10.0);
     let whole = x.floor();
     let f = x - whole;
     let mantissa = 1.0 + f * (0.695_976_1 + f * (0.224_940_4 + f * 0.079_083_5));
     mantissa * f32::from_bits(((whole as i32 + 127) << 23) as u32)
+}
+
+/// Sum of `power(db)` over a contiguous slice of FFT bins, vectorized 4-wide with SIMD128.
+#[inline]
+fn sum_power(slice: &[f32]) -> f32 {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    unsafe {
+        use core::arch::wasm32::*;
+        let n = slice.len();
+        let p = slice.as_ptr();
+        let mut i = 0;
+        let mut acc = f32x4_splat(0.0);
+        let floor = f32x4_splat(-200.0);
+        let scale = f32x4_splat(std::f32::consts::LOG2_10 / 10.0);
+        let c0 = f32x4_splat(1.0);
+        let c1 = f32x4_splat(0.695_976_1);
+        let c2 = f32x4_splat(0.224_940_4);
+        let c3 = f32x4_splat(0.079_083_5);
+        let bias = i32x4_splat(127);
+        while i + 4 <= n {
+            let db = v128_load(p.add(i) as *const v128);
+            let x = f32x4_mul(f32x4_pmax(floor, db), scale);
+            let whole = f32x4_floor(x);
+            let f = f32x4_sub(x, whole);
+            let m = f32x4_add(c0, f32x4_mul(f, f32x4_add(c1, f32x4_mul(f, f32x4_add(c2, f32x4_mul(f, c3))))));
+            let exp = i32x4_shl(i32x4_add(i32x4_trunc_sat_f32x4(whole), bias), 23);
+            acc = f32x4_add(acc, f32x4_mul(m, exp));
+            i += 4;
+        }
+        let s = f32x4_add(acc, i32x4_shuffle::<2, 3, 0, 1>(acc, acc));
+        let s = f32x4_add(s, i32x4_shuffle::<1, 0, 3, 2>(s, s));
+        let mut total = f32x4_extract_lane::<0>(s);
+        while i < n {
+            total += power(*p.add(i));
+            i += 1;
+        }
+        return total;
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    slice.iter().map(|&db| power(db)).sum()
 }
 
 /// Reads levels at fractional-octave bands from an FFT.
@@ -65,7 +106,7 @@ impl Bands {
         out.extend(self.bands.iter().map(|&(lo, hi, mix, tilt)| {
             let mean = match mix {
                 Some(m) => power(bins[lo]) * (1.0 - m) + power(bins[hi]) * m,
-                None => bins[lo..=hi].iter().map(|&db| power(db)).sum::<f32>() / (hi - lo + 1) as f32,
+                None => sum_power(&bins[lo..=hi]) / (hi - lo + 1) as f32,
             };
             (10.0 * mean.log10() + tilt).max(FLOOR_DB)
         }));
@@ -79,8 +120,8 @@ struct Spectrum {
     key: [f64; 5],
     bands: Option<Bands>,
     window: Option<Window>,
-    /// The analyser read last and its sample rate.
-    source: Option<(AnalyserNode, f64)>,
+    /// The analyser read last, its sample rate, bin count, and last smoothing constant.
+    source: Option<(AnalyserNode, f64, u32, f64)>,
     bins: Vec<f32>,
     levels: Vec<f32>,
     drawn: Vec<f32>,
@@ -88,8 +129,8 @@ struct Spectrum {
     visible: bool,
     allocated: bool,
     target: Option<(HtmlCanvasElement, CanvasRenderingContext2d)>,
-    /// The fill, for the plot height and theme it was made for.
-    fill: Option<(CanvasGradient, f64, bool)>,
+    /// The fill gradient and stroke style, for the plot height and theme they were made for.
+    fill: Option<(CanvasGradient, JsValue, f64, bool)>,
 }
 
 thread_local! {
@@ -150,22 +191,33 @@ impl Spectrum {
     }
 
     fn read(&mut self, analyser: &AnalyserNode, dt_ms: f64) {
-        let count = analyser.frequency_bin_count();
+        // Another analyser belongs to another context.
+        let (rate, count, prev_smooth) = match &self.source {
+            Some((known, rate, count, sm)) if known == analyser => (*rate, *count, *sm),
+            _ => {
+                let count = analyser.frequency_bin_count();
+                if count == 0 {
+                    return;
+                }
+                let rate = f64::from(analyser.context().sample_rate());
+                self.source = Some((analyser.clone(), rate, count, -1.0));
+                (rate, count, -1.0)
+            }
+        };
         if count == 0 {
             return;
         }
-        // Another analyser belongs to another context.
-        let rate = match &self.source {
-            Some((known, rate)) if known == analyser => *rate,
-            _ => {
-                let rate = f64::from(analyser.context().sample_rate());
-                self.source = Some((analyser.clone(), rate));
-                rate
-            }
-        };
         // The analyser smooths once per read, so scale it to the frame time.
-        analyser.set_smoothing_time_constant((-dt_ms / SMOOTHING_MS).exp());
-        self.bins.resize(count as usize, 0.0);
+        let smooth = (-dt_ms / SMOOTHING_MS).exp();
+        if (smooth - prev_smooth).abs() > 0.005 {
+            analyser.set_smoothing_time_constant(smooth);
+            if let Some(s) = &mut self.source {
+                s.3 = smooth;
+            }
+        }
+        if self.bins.len() != count as usize {
+            self.bins.resize(count as usize, 0.0);
+        }
         analyser.get_float_frequency_data(&mut self.bins);
 
         let (f_min, f_max) = graph::freq_range();
@@ -198,38 +250,38 @@ impl Spectrum {
         let y = |db: f32| {
             bottom - ((db as f64 - FLOOR_DB as f64) / (TOP_DB - FLOOR_DB as f64)).clamp(0.0, 1.0) * plot_h
         };
-        let contour = || {
-            // Through the middles between bands, bent by the bands themselves.
-            for (i, pair) in self.levels.windows(2).enumerate() {
-                let x = left + i as f64 * step;
-                ctx.quadratic_curve_to(x, y(pair[0]), x + step / 2.0, (y(pair[0]) + y(pair[1])) / 2.0);
-            }
-            ctx.line_to(left + plot_w, y(*self.levels.last().unwrap_or(&FLOOR_DB)));
-        };
+        // Trace the open contour once with zero Path2d allocations: stroke it first,
+        // then close the bottom and fill behind the stroke via "destination-over"
+        // (mathematically identical to fill-then-stroke on a cleared transparent canvas).
         let (fill, stroke) = graph::spectrum_colours(is_light);
-        ctx.begin_path();
-        ctx.move_to(left, bottom);
-        ctx.line_to(left, y(self.levels[0]));
-        contour();
-        ctx.line_to(left + plot_w, bottom);
-        ctx.close_path();
-        if !matches!(&self.fill, Some((_, b, l)) if *b == bottom && *l == is_light) {
+        if !matches!(&self.fill, Some((_, _, b, l)) if *b == bottom && *l == is_light) {
             let gradient = ctx.create_linear_gradient(0.0, top, 0.0, bottom);
             for (at, colour) in [0.0, 0.55, 1.0].into_iter().zip(fill) {
                 let _ = gradient.add_color_stop(at, colour);
             }
-            self.fill = Some((gradient, bottom, is_light));
+            self.fill = Some((gradient, JsValue::from_str(stroke), bottom, is_light));
         }
-        if let Some((gradient, ..)) = &self.fill {
+        if let Some((gradient, stroke_style, ..)) = &self.fill {
+            ctx.begin_path();
+            ctx.move_to(left, y(self.levels[0]));
+            for (i, pair) in self.levels.windows(2).enumerate() {
+                let x = left + i as f64 * step;
+                let y0 = y(pair[0]);
+                ctx.quadratic_curve_to(x, y0, x + step * 0.5, (y0 + y(pair[1])) * 0.5);
+            }
+            ctx.line_to(left + plot_w, y(*self.levels.last().unwrap_or(&FLOOR_DB)));
+            ctx.set_stroke_style(stroke_style);
+            ctx.set_line_width(1.1);
+            ctx.stroke();
+
+            ctx.line_to(left + plot_w, bottom);
+            ctx.line_to(left, bottom);
+            ctx.close_path();
+            let _ = ctx.set_global_composite_operation("destination-over");
             ctx.set_fill_style(gradient);
+            ctx.fill();
+            let _ = ctx.set_global_composite_operation("source-over");
         }
-        ctx.fill();
-        ctx.begin_path();
-        ctx.move_to(left, y(self.levels[0]));
-        contour();
-        ctx.set_stroke_style(&JsValue::from_str(stroke));
-        ctx.set_line_width(1.1);
-        ctx.stroke();
         self.drawn.clone_from(&self.levels);
         self.drawn_size = look;
         self.visible = true;

@@ -45,7 +45,7 @@ async fn wasm() -> R {
         None => cores::fetch_bytes("vendor/briq/briq-simd.wasm").await?,
     };
     BYTES.set(Some(bytes.clone()));
-    DROP.set(Some(gloo_timers::callback::Timeout::new(20_000, || BYTES.set(None))));
+    DROP.set(Some(gloo_timers::callback::Timeout::new(5_000, || BYTES.set(None))));
     Ok(bytes)
 }
 

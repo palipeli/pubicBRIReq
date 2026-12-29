@@ -13,13 +13,17 @@
 // holes when it grows: an engine is empty while idle, is reused only for an impulse
 // response of about the same length, and goes after IDLE_SECONDS.
 const idleCores = []; // {core, samples}
-const IDLE_SECONDS = 5;
-const IDLE_MOST = 4; // then any is reused
+const IDLE_SECONDS = 2;
+const IDLE_MOST = 2; // discard excess engines immediately
 let idleSince = 0;
 let collections = 0; // still to ask for
 
 function keepCore(core, samples) {
   core.load_program(0); // frees the chain
+  if (idleCores.length >= IDLE_MOST) {
+    idleCores.shift();
+    collections = Math.max(collections, 2);
+  }
   idleCores.push({ core, samples });
   idleSince = currentTime;
 }
@@ -195,6 +199,9 @@ class Upmix71Processor extends AudioWorkletProcessor {
     this.closed = false;
     this.core = null;
     this.mem32 = null;
+    this.outViews = null;
+    this.outViewLen = 0;
+    this.stagePtr = 0;
     this.pending = [];
     this.port.onmessage = (e) => this.handleMessage(e.data);
   }
@@ -202,11 +209,24 @@ class Upmix71Processor extends AudioWorkletProcessor {
   handleMessage(msg) {
     if (!msg || typeof msg.type !== "string") return;
     if (msg.type === "init") { this.init(msg); return; }
-    if (msg.type === "close") { this.closed = true; this.core = this.mem32 = null; this.ready = false; return; }
+    if (msg.type === "close") {
+      this.closed = true;
+      this.core = this.mem32 = this.outViews = null;
+      this.outViewLen = 0;
+      this.pending.length = 0;
+      this.ready = false;
+      return;
+    }
     if (msg.type === "uploadIRs" || msg.type === "setParams" || msg.type === "loadIR" || msg.type === "reset") {
       if (this.ready && this.core) this.applyOne(msg);
       else this.pending.push(msg);
     }
+  }
+
+  cacheViews() {
+    this.mem32 = new Float32Array(this.core.memory.buffer);
+    this.outViews = null;
+    this.outViewLen = 0;
   }
 
   async init(msg) {
@@ -216,11 +236,12 @@ class Upmix71Processor extends AudioWorkletProcessor {
       const ex = instance.exports;
       if (ex.abi_version() !== 5) throw new Error("briq-surround ABI version mismatch (want 5)");
       this.core = ex;
-      this.mem32 = new Float32Array(ex.memory.buffer);
+      this.stagePtr = ex.staging_ptr();
       this.paramWords = ex.params_ptr() / 4;
-      this.stageWords = ex.staging_ptr() / 4;
+      this.stageWords = this.stagePtr / 4;
       this.maxFrames = ex.max_frames();
       this.partitionSize = ex.partition_size ? ex.partition_size() : 128;
+      this.cacheViews();
       ex.init(sampleRate);
       this.ready = true;
       this.port.postMessage({ type: "ready", abi: 5, partition: this.partitionSize });
@@ -232,7 +253,7 @@ class Upmix71Processor extends AudioWorkletProcessor {
   applyOne(msg) {
     // ir_reserve can grow WASM memory (detaching the old buffer): refresh
     // the view before every message so following writes land correctly.
-    this.mem32 = new Float32Array(this.core.memory.buffer);
+    if (!this.mem32 || this.mem32.buffer !== this.core.memory.buffer) this.cacheViews();
     const mem = this.mem32;
     try {
       if (msg.type === "uploadIRs") {
@@ -240,7 +261,7 @@ class Upmix71Processor extends AudioWorkletProcessor {
           const ptr = this.core.ir_reserve(msg.data.length);
           if (!ptr) throw new Error("briq-surround ir_reserve failed");
           new Float32Array(this.core.memory.buffer, ptr, msg.data.length).set(msg.data);
-          this.mem32 = new Float32Array(this.core.memory.buffer);
+          this.cacheViews();
         }
       } else if (msg.type === "setParams") {
         if (msg.data && msg.data.length === 128) mem.set(msg.data, this.paramWords);
@@ -277,8 +298,8 @@ class Upmix71Processor extends AudioWorkletProcessor {
     }
     this.applyPending();
     try {
-      if (this.mem32.buffer !== this.core.memory.buffer) {
-        this.mem32 = new Float32Array(this.core.memory.buffer);
+      if (!this.mem32 || this.mem32.buffer !== this.core.memory.buffer) {
+        this.cacheViews();
       }
       const input = inputs[0] || [];
       const frames = output[0] ? output[0].length : 0;
@@ -286,15 +307,24 @@ class Upmix71Processor extends AudioWorkletProcessor {
       const mem = this.mem32, st = this.stageWords, mf = this.maxFrames;
       // Staging: 8 input slots (0..7), then outL (8), outR (9).
       for (let c = 0; c < 8; c++) {
-        if (!input[c]) mem.fill(0, st + c * mf, st + c * mf + n);
+        const src = input[c];
+        const base = st + c * mf;
+        if (!src) mem.fill(0, base, base + n);
         // Full-buffer fast case: no subarray view allocation in process().
-        else if (input[c].length === n) mem.set(input[c], st + c * mf);
-        else mem.set(input[c].subarray(0, n), st + c * mf);
+        else if (src.length === n) mem.set(src, base);
+        else { for (let i = 0; i < n; i++) mem[base + i] = src[i]; }
       }
-      const base = this.core.staging_ptr();
+      const base = this.stagePtr;
       this.core.process(base, base + 8 * mf * 4, base + 9 * mf * 4, n);
-      if (output[0]) output[0].set(mem.subarray(st + 8 * mf, st + 8 * mf + n));
-      if (output[1]) output[1].set(mem.subarray(st + 9 * mf, st + 9 * mf + n));
+      if (!this.outViews || this.outViewLen !== n) {
+        this.outViews = [
+          new Float32Array(mem.buffer, base + 8 * mf * 4, n),
+          new Float32Array(mem.buffer, base + 9 * mf * 4, n)
+        ];
+        this.outViewLen = n;
+      }
+      if (output[0]) output[0].set(this.outViews[0]);
+      if (output[1]) output[1].set(this.outViews[1]);
       if (frames > n && output[0]) {
         output[0].fill(0, n);
         if (output[1]) output[1].fill(0, n);
@@ -380,8 +410,30 @@ registerProcessor("spatial-out", class extends AudioWorkletProcessor {
       this.gain = 0;
       return !this.over;
     }
-    for (let i = 0; i < left.length && this.queue.length; i++) {
-      const block = this.queue[0], half = block.length / 2;
+    const len = left.length;
+    if (this.gain === 1 && target === 1 && !this.drop) {
+      // Steady-state playback fast path: bulk copy with no per-sample fade math.
+      let off = 0;
+      while (off < len && this.queue.length) {
+        const block = this.queue[0], half = block.length >> 1;
+        const take = Math.min(len - off, half - this.at);
+        const at = this.at;
+        if (right) {
+          for (let i = 0; i < take; i++) {
+            left[off + i] = block[at + i];
+            right[off + i] = block[half + at + i];
+          }
+        } else {
+          for (let i = 0; i < take; i++) left[off + i] = block[at + i];
+        }
+        off += take;
+        this.at = at + take;
+        if (this.at === half) this.done();
+      }
+      return !this.over;
+    }
+    for (let i = 0; i < len && this.queue.length; i++) {
+      const block = this.queue[0], half = block.length >> 1;
       this.gain = target ? Math.min(1, this.gain + step) : Math.max(0, this.gain - step);
       left[i] = block[this.at] * this.gain;
       if (right) right[i] = block[half + this.at] * this.gain;

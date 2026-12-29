@@ -27,8 +27,8 @@ const LIBRARY_KEY: &str = "spatialLibraryV1";
 const ROOM_KEY: &str = "spatialBrirV2";
 /// Streams are 48 kHz in practice; the worker refuses a set at another rate.
 const RATE: f64 = 48000.0;
-/// A paused player gives its memory back after this long.
-const IDLE_MS: i32 = 60_000;
+/// A paused player gives its memory back after this long (or at once when the tab is hidden).
+const IDLE_MS: i32 = 15_000;
 const SAVE_MS: i32 = 400;
 const FADE_MS: i32 = 40;
 /// After the last change of the room settings; the BRIR of the analyzer comes first.
@@ -2112,6 +2112,15 @@ pub fn end_tape() {
         // It never played.
         Some(port) => drop(call_method(&port, "postMessage", &[JsValue::NULL])),
         None => player.post(&[("cmd", "untape".into())]),
+    }
+}
+
+/// Immediately discard a paused Spatial worker when the tab is hidden to reclaim 40-60 MB.
+pub fn on_hidden() {
+    let Some(player) = PLAYER.with_borrow(Clone::clone) else { return };
+    if player.phase.get() == Phase::Paused && player.tape.borrow().is_none() {
+        player.cancel(IDLE);
+        player.release();
     }
 }
 

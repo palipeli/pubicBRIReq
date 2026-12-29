@@ -3,7 +3,7 @@
 //! texts; a BRIR's samples never change once loaded and are shared by reference.
 //! The history is kept across visits.
 
-use std::{cell::{Cell, RefCell}, collections::{HashMap, HashSet}};
+use std::{cell::{Cell, RefCell}, collections::{HashMap, HashSet}, rc::Rc};
 
 use app_core::undo::{self as rules, UNDO_STACK_MAX};
 use js_sys::{Float32Array, JsString, WeakMap};
@@ -13,8 +13,9 @@ use wasm_bindgen::{JsCast, JsValue};
 use super::{ash_synth, brir, calc, cores, files, graph, persist, state::target, surround, toast};
 use crate::{args, js::*, obj};
 
-const SETTINGS: [&str; 20] = [
-    "iemPointsL", "iemPointsR", "iemLoaded", "iemLabel", "speakerTargetId", "anchorMode", "offsetTrimDb",
+const IEM_KEYS: [&str; 2] = ["iemPointsL", "iemPointsR"];
+const SETTINGS: [&str; 18] = [
+    "iemLoaded", "iemLabel", "speakerTargetId", "anchorMode", "offsetTrimDb",
     "preset", "presetFileName", "apoOverlay", "smoothOctaves", "smoothDomain",
     "brirTimeWindow", "brirNorm1k", "brirNormLinear", "brirSumMode", "channelOrder",
     "upmix71", "spatial", "visibleCurves",
@@ -24,9 +25,32 @@ const BRIR: [&str; 11] = [
     "sampleRate", "brirExportScale", "brirMaxAmpEst", "brirCropSamples", "brirProvenance",
 ];
 
+thread_local! {
+    /// Cached serialized `{iemPointsL, iemPointsR}` keyed by JS array identity:
+    /// avoids re-stringifying and duplicating ~60-100 KB of IEM points on every undo step.
+    static LAST_IEM: RefCell<Option<(J, J, Rc<JsString>)>> = const { RefCell::new(None) };
+}
+
+fn snapshot_iem(l: J, r: J) -> Rc<JsString> {
+    LAST_IEM.with_borrow_mut(|slot| {
+        if let Some((pl, pr, s)) = slot.as_ref() {
+            if *pl == l && *pr == r {
+                return s.clone();
+            }
+        }
+        let part = J::object();
+        part.set("iemPointsL", &l);
+        part.set("iemPointsR", &r);
+        let text = Rc::new(js_sys::JSON::stringify(&part.0).unwrap_or_else(|_| "{}".into()));
+        *slot = Some((l, r, text.clone()));
+        text
+    })
+}
+
 #[derive(Clone)]
 struct Snapshot {
     settings: JsString,
+    iem: Rc<JsString>,
     brir: JsString,
     channels: RefCell<Option<J>>,
     blob: RefCell<Option<(String, Vec<usize>)>>, // id and channel lengths in the store
@@ -44,6 +68,7 @@ impl Snapshot {
         };
         Snapshot {
             settings: text(&SETTINGS),
+            iem: snapshot_iem(s.get("iemPointsL"), s.get("iemPointsR")),
             brir: text(&BRIR),
             channels: RefCell::new(s.get("brirRawChannels").opt()),
             blob: RefCell::default(),
@@ -51,7 +76,10 @@ impl Snapshot {
     }
 
     fn same(&self, other: &Snapshot) -> bool {
-        self.settings == other.settings && self.brir == other.brir && *self.channels.borrow() == *other.channels.borrow()
+        self.settings == other.settings
+            && (Rc::ptr_eq(&self.iem, &other.iem) || *self.iem == *other.iem)
+            && self.brir == other.brir
+            && *self.channels.borrow() == *other.channels.borrow()
     }
 
     fn blob_id(&self) -> Option<String> {
@@ -59,7 +87,17 @@ impl Snapshot {
     }
 
     fn parts(&self) -> [J; 2] {
-        [&self.settings, &self.brir].map(|t| js_sys::JSON::parse(&String::from(t)).map_or(UNDEF, J))
+        let settings = js_sys::JSON::parse(&String::from(&self.settings)).map_or(UNDEF, J);
+        let iem = js_sys::JSON::parse(&String::from(&*self.iem)).map_or(UNDEF, J);
+        if settings.some() && iem.some() {
+            for key in IEM_KEYS {
+                if iem.has(key) {
+                    settings.set(key, iem.get(key));
+                }
+            }
+        }
+        let brir = js_sys::JSON::parse(&String::from(&self.brir)).map_or(UNDEF, J);
+        [settings, brir]
     }
 }
 
@@ -152,7 +190,7 @@ fn sync_buttons() {
 }
 
 fn poll() {
-    let hidden = doc().bool("hidden");
+    let hidden = super::quick::hidden();
     let run = HISTORY.with_borrow_mut(|h| {
         h.tick += 1;
         rules::poll_decision(false, paused(), h.last.is_some(), hidden, VERSION.get(), h.seen, h.tick) == rules::POLL_RUN_HASH
@@ -216,7 +254,7 @@ async fn apply(snap: Snapshot) {
     load_channels(&snap).await;
     let s = state();
     let [settings, brir_part] = snap.parts();
-    for key in SETTINGS {
+    for key in IEM_KEYS.iter().chain(&SETTINGS) {
         // One that an older version did not save stays.
         if settings.has(key) {
             s.set(key, settings.get(key));
@@ -408,22 +446,46 @@ async fn load_channels(snap: &Snapshot) {
 async fn load_history() -> Option<Snapshot> {
     let saved = persist::get("kv", "historyV1").await.opt()?;
     let stored: HashSet<String> = persist::keys("brirBlobs").await.into_iter().collect();
-    let text = |v: J| js_sys::JSON::stringify(&v.or(J::object()).0).unwrap_or_else(|_| "{}".into());
-    let read = |s: &J| -> Option<Snapshot> {
+    let text = |v: &J| js_sys::JSON::stringify(&v.clone().or(J::object()).0).unwrap_or_else(|_| "{}".into());
+    let mut prev_iem: Option<Rc<JsString>> = None;
+    let mut read = |s: &J| -> Option<Snapshot> {
         let s = s.clone().opt()?;
         let blob = match s.get("brirBlobId").0.as_string() {
             None => None,
             Some(id) if stored.contains(&id) => Some((id, s.get("chLens").iter().map(|n| n.num() as usize).collect())),
             Some(_) => return None,
         };
-        Some(Snapshot { settings: text(s.get("j")), brir: text(s.get("b")), channels: RefCell::default(), blob: RefCell::new(blob) })
+        let j = s.get("j").or(J::object());
+        let iem_obj = J::object();
+        for key in IEM_KEYS {
+            if j.has(key) {
+                iem_obj.set(key, j.get(key));
+            }
+        }
+        let iem_str = text(&iem_obj);
+        let iem = match &prev_iem {
+            Some(p) if **p == iem_str => p.clone(),
+            _ => {
+                let rc = Rc::new(iem_str);
+                prev_iem = Some(rc.clone());
+                rc
+            }
+        };
+        let settings_obj = J::object();
+        for key in SETTINGS {
+            if j.has(key) {
+                settings_obj.set(key, j.get(key));
+            }
+        }
+        Some(Snapshot { settings: text(&settings_obj), iem, brir: text(&s.get("b")), channels: RefCell::default(), blob: RefCell::new(blob) })
     };
-    let steps = |key: &str| saved.get(key).iter()
+    let mut steps = |key: &str| saved.get(key).iter()
         .filter_map(|e| Some(Step { snap: read(&e.get("snap"))?, label: e.get("label").or("change".into()).text() }))
         .collect::<Vec<_>>();
+    let (undo, redo) = (steps("undo"), steps("redo"));
     HISTORY.with_borrow_mut(|h| {
-        h.undo = steps("undo");
-        h.redo = steps("redo");
+        h.undo = undo;
+        h.redo = redo;
     });
     read(&saved.get("current"))
 }

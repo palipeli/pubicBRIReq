@@ -920,25 +920,15 @@ async fn refresh_device_lists(window: &Window) {
 // ---------------------------------------------------------------------------
 
 fn tick(window: &Window) {
-    let Some(doc) = window.document() else { return };
-    let hidden = doc.hidden();
-    let ls = live_state(window);
-    let active = ls
-        .as_ref()
-        .map(|l| js_truthy(&obj_get(l, "active")))
-        .unwrap_or(false);
-    let paused = {
-        let ael = audio_el(window);
-        obj_get(&ael, "paused").as_bool().unwrap_or(true)
-    };
-    if hidden && !active && paused {
+    let hidden = crate::app::quick::hidden();
+    let active = crate::app::quick::live(|l| l.active()).unwrap_or(false);
+    let playing_file = crate::app::quick::file_playing();
+    if hidden && !active && !playing_file {
         return;
     }
-    let _ = call_window(window, "detectAndRecoverWedge", &[]);
-    let _ = call_window(window, "maybeAutoSuspendContext", &[]);
-    let tab = dom::str_prop(&dom::window_js(window), "__uiActiveTab");
-    let tab = if tab.is_empty() { "analyze".to_string() } else { tab };
-    if !hidden && tab == "live" {
+    crate::app::live::detect_wedge(crate::js::now());
+    crate::app::live::suspend_if_idle();
+    if !hidden && crate::layout::tab_is("live") {
         refresh_details(window);
         refresh_labels(window);
     }

@@ -127,7 +127,7 @@ pub fn settle_ash() {
 
 /// After an analysis; after a generation its own release does it.
 pub fn renew_ash_soon() {
-    SETTLE.set(Some(gloo_timers::callback::Timeout::new(8000, || {
+    SETTLE.set(Some(gloo_timers::callback::Timeout::new(3_000, || {
         if !ash_synth::holds_edits() {
             settle_ash();
         }
@@ -181,6 +181,10 @@ pub async fn decode_wav(bytes: J) -> R {
     let out = heap.alloc(channels as usize * n * 4);
     heap.run("wav_decode", args![input, data.length(), out, frames, channels, offset, frame_bytes, sample_bytes, code])?;
     let list: J = (0..channels as usize).map(|c| heap.read_f32(out + (c * n * 4) as u32, n).into()).collect();
+    drop(heap);
+    if data.length() >= 1024 * 1024 {
+        collect_soon();
+    }
     Ok(obj! { "sampleRate" => rate, "numChannels" => channels, "numFrames" => frames, "channels" => list })
 }
 
@@ -207,6 +211,10 @@ pub async fn parse_npy(bytes: J) -> R {
     }
     let values: J = if double { heap.read_f64(out, n).into() } else { heap.read_f32(out, n).into() };
     let shape: J = m[6..6 + m[4] as usize].iter().map(|&d| d.into()).collect();
+    drop(heap);
+    if data.length() >= 1024 * 1024 {
+        collect_soon();
+    }
     Ok(obj! { "descr" => descr, "shape" => shape, "values" => values })
 }
 

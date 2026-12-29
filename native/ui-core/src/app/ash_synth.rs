@@ -72,9 +72,34 @@ pub fn wanted() -> bool {
 /// How long after a generation or a loaded dataset what edits reuse stays, up to
 /// 200 MB: the engine, the workers, WebGPU and the datasets. An edit after that takes
 /// about 0.2 s longer.
-pub const KEEP_MS: u32 = 10_000;
+pub const KEEP_MS: u32 = 5_000;
+/// Raw SOFA impulse responses (up to 40 MB) are only needed to build the grid.
+const RESPONSES_MS: u32 = 3_000;
 /// The listener's finished grid (4 MB) stays longer: with it no listener is read again.
 const KEEP_GRID_MS: u32 = 120_000;
+
+fn release_now() {
+    if busy() {
+        return;
+    }
+    REUSE_TIMER.set(None);
+    HOLDS.set(false);
+    ash_host::release_caches();
+    GRID_TIMER.set(Some(Timeout::new(KEEP_GRID_MS, ash_host::release_grid)));
+    data::release_caches();
+    data::release_sectors(&ash().get("loadedRoomIr"));
+    release_responses();
+    cores::settle_ash();
+    cores::collect_soon();
+}
+
+/// Immediately release idle workers and transient synthesis caches when the tab is hidden.
+pub fn on_hidden() {
+    ash_host::release_helpers();
+    if !busy() && (HOLDS.get() || cores::ash().is_some()) {
+        release_now();
+    }
+}
 
 /// What edits reuse goes `delay` ms after the last generation: `KEEP_MS`, or sooner
 /// after a speaker set, which is not edited afterwards.
@@ -85,17 +110,10 @@ pub fn schedule_release(delay: u32) {
         if busy() {
             return schedule_release(delay);
         }
-        HOLDS.set(false);
-        ash_host::release_caches();
-        GRID_TIMER.set(Some(Timeout::new(KEEP_GRID_MS, ash_host::release_grid)));
-        data::release_caches();
-        data::release_sectors(&ash().get("loadedRoomIr"));
-        release_responses();
-        cores::settle_ash();
-        cores::collect_soon();
+        release_now();
     })));
     if !RESPONSES_DUE.replace(true) {
-        after(KEEP_MS, release_responses_later);
+        after(RESPONSES_MS, release_responses_later);
     }
 }
 
@@ -178,7 +196,7 @@ pub fn prewarm() {
     spawn(async {
         if cores::init_ash().await.is_some() {
             let _ = ash_host::prewarm();
-            schedule_release(KEEP_MS); // there may be no generation
+            schedule_release(3_000); // there may be no generation
         }
     });
 }
@@ -479,7 +497,7 @@ pub async fn generate(request: Request) -> R {
     RUNNING.set(RUNNING.get() + 1);
     let result = run(&request).await;
     RUNNING.set(RUNNING.get() - 1);
-    schedule_release(if request.capture.is_some() { 5000 } else { KEEP_MS });
+    schedule_release(if request.capture.is_some() { 2_500 } else { KEEP_MS });
     result
 }
 

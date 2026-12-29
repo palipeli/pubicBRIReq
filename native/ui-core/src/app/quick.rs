@@ -34,6 +34,18 @@ extern "C" {
 
     /// An AudioContext, or what a test puts in its place.
     pub type Context;
+    #[wasm_bindgen(method, getter, js_name = state)]
+    pub fn state_val(this: &Context) -> JsValue;
+    #[wasm_bindgen(method, getter, js_name = currentTime)]
+    pub fn current_time(this: &Context) -> f64;
+    #[wasm_bindgen(method, getter, js_name = baseLatency)]
+    pub fn base_latency(this: &Context) -> Option<f64>;
+    #[wasm_bindgen(method, js_name = getOutputTimestamp)]
+    pub fn output_timestamp(this: &Context) -> Option<OutputTimestamp>;
+
+    pub type OutputTimestamp;
+    #[wasm_bindgen(method, getter, js_name = contextTime)]
+    pub fn context_time(this: &OutputTimestamp) -> Option<f64>;
 
     /// `window.liveRoutingState`
     pub type Live;
@@ -45,6 +57,18 @@ extern "C" {
     pub fn analyser_connected(this: &Live) -> bool;
     #[wasm_bindgen(method, getter, js_name = wedgeLastSampleTs)]
     pub fn wedge_sampled(this: &Live) -> f64;
+    #[wasm_bindgen(method, setter, js_name = wedgeLastSampleTs)]
+    pub fn set_wedge_sampled(this: &Live, at: f64);
+    #[wasm_bindgen(method, getter, js_name = recoveryPromise)]
+    pub fn recovery_promise(this: &Live) -> JsValue;
+    #[wasm_bindgen(method, getter, js_name = inRecoveryLadder)]
+    pub fn in_recovery_ladder(this: &Live) -> bool;
+    #[wasm_bindgen(method, getter, js_name = sinkTransitionInFlight)]
+    pub fn sink_transition_in_flight(this: &Live) -> bool;
+    #[wasm_bindgen(method, getter, js_name = autoSuspended)]
+    pub fn auto_suspended(this: &Live) -> bool;
+    #[wasm_bindgen(method, getter)]
+    pub fn wedged(this: &Live) -> bool;
     #[wasm_bindgen(method, setter, js_name = lastMeterTs)]
     pub fn set_last_meter(this: &Live, at: f64);
     #[wasm_bindgen(method, getter, js_name = meterFrames)]
@@ -132,4 +156,20 @@ pub fn hidden() -> bool {
 
 pub fn focused() -> bool {
     DOCUMENT.with(|d| d.as_ref().and_then(|d| d.has_focus().ok())).unwrap_or(false)
+}
+
+/// 0 = running, 2 = closed, 1 = other — without allocating a Rust String.
+pub fn ctx_state_code(c: &Context) -> i32 {
+    thread_local! {
+        static RUNNING: JsValue = JsValue::from_str("running");
+        static CLOSED: JsValue = JsValue::from_str("closed");
+    }
+    let s = c.state_val();
+    if RUNNING.with(|r| *r == s) {
+        0
+    } else if CLOSED.with(|r| *r == s) {
+        2
+    } else {
+        1
+    }
 }

@@ -18,7 +18,7 @@ mod export;
 mod files;
 mod graph;
 mod heap;
-mod live;
+pub(crate) mod live;
 mod mushra;
 mod persist;
 mod pipeline;

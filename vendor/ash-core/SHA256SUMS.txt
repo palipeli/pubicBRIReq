@@ -1,1 +1,1 @@
-161345db1eb055fcaeb2d2da529f0e67deb6b5ea21596f6f6965adc917b230c4  ash-core-simd.wasm
+ed6e4dc3f734b75bd5240881c84e6ceee0392f56c0a2fc64ec719fd144b0d640  ash-core-simd.wasm

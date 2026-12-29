@@ -19,6 +19,14 @@ mod v {
         f32x4_splat(x)
     }
     #[inline(always)]
+    pub unsafe fn load_u(ptr: *const f32) -> V {
+        v128_load(ptr as *const v128)
+    }
+    #[inline(always)]
+    pub unsafe fn store_u(ptr: *mut f32, val: V) {
+        v128_store(ptr as *mut v128, val)
+    }
+    #[inline(always)]
     pub fn from(x: [f32; 4]) -> V {
         f32x4(x[0], x[1], x[2], x[3])
     }
@@ -84,6 +92,12 @@ mod v {
     }
     pub fn splat(x: f32) -> V {
         [x; 4]
+    }
+    pub unsafe fn load_u(ptr: *const f32) -> V {
+        *(ptr as *const [f32; 4])
+    }
+    pub unsafe fn store_u(ptr: *mut f32, val: V) {
+        *(ptr as *mut [f32; 4]) = val;
     }
     pub fn from(x: [f32; 4]) -> V {
         x
@@ -202,7 +216,17 @@ macro_rules! kernels {
             }
             while size > 1 {
                 let quarter = size / 4;
-                for block in 0..pairs / size {
+                // block == 0 has unity twiddles (1, 0): skip all three complex multiplies.
+                for j in 0..quarter {
+                    let (a0, a1, a2, a3) = (get(j), get(j + quarter), get(j + 2 * quarter), get(j + 3 * quarter));
+                    let (s0, s1, s2, d) = (plus(a0, a2), minus(a0, a2), plus(a1, a3), minus(a1, a3));
+                    let (c3, c2) = turned(s1, d);
+                    set(j, plus(s0, s2));
+                    set(j + quarter, minus(s0, s2));
+                    set(j + 2 * quarter, c2);
+                    set(j + 3 * quarter, c3);
+                }
+                for block in 1..pairs / size {
                     let t = tw.block(block);
                     let at = block * size;
                     for j in at..at + quarter {
@@ -269,7 +293,17 @@ macro_rules! kernels {
             let mut quarter = 1;
             while quarter * 8 <= pairs {
                 let size = 4 * quarter;
-                for block in 0..pairs / size {
+                // block == 0 has unity twiddles (1, 0): skip all three complex multiplies.
+                for j in 0..quarter {
+                    let (c0, c1, c2, c3) = (get(j), get(j + quarter), get(j + 2 * quarter), get(j + 3 * quarter));
+                    let (s0, s1, s2, s3) = (plus(c0, c1), minus(c0, c1), plus(c2, c3), minus(c2, c3));
+                    let (b1, b3) = turned(s1, s3);
+                    set(j, plus(s0, s2));
+                    set(j + quarter, b1);
+                    set(j + 2 * quarter, minus(s0, s2));
+                    set(j + 3 * quarter, b3);
+                }
+                for block in 1..pairs / size {
                     let t = tw.block(block);
                     let at = block * size;
                     for j in at..at + quarter {
@@ -416,8 +450,11 @@ pub fn add_mirrored(a: &mut [V], c: &[V]) {
 pub fn load(z: &mut [V], at: usize, re: &[f32], im: &[f32]) {
     let to = z[2 * at..].chunks_exact_mut(2);
     for ((z, re), im) in to.zip(re.chunks_exact(4)).zip(im.chunks_exact(4)) {
-        z[0] = v::from(re.try_into().unwrap());
-        z[1] = v::from(im.try_into().unwrap());
+        // SAFETY: chunks_exact(4) guarantees 4 contiguous f32s.
+        unsafe {
+            z[0] = v::load_u(re.as_ptr());
+            z[1] = v::load_u(im.as_ptr());
+        }
     }
 }
 
@@ -425,9 +462,10 @@ pub fn load(z: &mut [V], at: usize, re: &[f32], im: &[f32]) {
 pub fn unload(z: &[V], at: usize, re: &mut [f32], im: &mut [f32]) {
     let from = z[2 * at..].chunks_exact(2);
     for ((z, re), im) in from.zip(re.chunks_exact_mut(4)).zip(im.chunks_exact_mut(4)) {
-        for (to, z) in [(re, z[0]), (im, z[1])] {
-            let sum = v::add(v::from((&*to).try_into().unwrap()), z);
-            to.copy_from_slice(&v::array(sum));
+        // SAFETY: chunks_exact_mut(4) guarantees 4 contiguous f32s.
+        unsafe {
+            v::store_u(re.as_mut_ptr(), v::add(v::load_u(re.as_ptr()), z[0]));
+            v::store_u(im.as_mut_ptr(), v::add(v::load_u(im.as_ptr()), z[1]));
         }
     }
 }

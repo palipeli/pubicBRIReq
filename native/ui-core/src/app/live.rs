@@ -171,7 +171,7 @@ fn blink() {
 }
 
 fn set_wedged(on: bool) {
-    if is("wedged") != on {
+    if quick::live(|l| l.wedged()) != Some(on) {
         set("wedged", on);
         sync_icon();
     }
@@ -990,10 +990,12 @@ fn suspends_idle() -> bool {
 }
 
 /// Once a second: rest while nothing has played for a minute.
-fn suspend_if_idle() {
+pub fn suspend_if_idle() {
+    if active() || spatial_playing() || file_playing() {
+        return;
+    }
     let idle = now() - live().f64_or("lastActivityTs", 0.0);
-    let quiet = audio_el().bool("paused") && !spatial_playing();
-    if running() && suspends_idle() && !active() && quiet && idle >= 60_000.0 {
+    if running() && suspends_idle() && idle >= 60_000.0 {
         suspend_unless(spatial_playing);
     }
 }
@@ -1009,21 +1011,27 @@ fn wake_suspended() {
 
 /// Sound should flow but does not: the context is suspended, or a clock stands still
 /// or crawls. Called by the meter tick, and once a second in case that has stopped.
+/// Hot path (runs ~4 Hz even while hidden): uses typed `quick` getters exclusively.
 pub fn detect_wedge(at: f64) {
-    if (at - quick::live(|l| l.wedge_sampled()).unwrap_or(0.0)).abs() < 240.0 {
+    let Some((busy, auto_suspended, is_active)) = quick::live(|l| {
+        if (at - l.wedge_sampled()).abs() < 240.0 {
+            return None;
+        }
+        l.set_wedge_sampled(at);
+        let busy = l.recovery_promise().is_truthy() || l.in_recovery_ladder() || l.sink_transition_in_flight();
+        Some((busy, l.auto_suspended(), l.active()))
+    }).flatten() else {
         return;
-    }
-    set("wedgeLastSampleTs", at);
-    let busy = is("recoveryPromise") || is("inRecoveryLadder") || is("sinkTransitionInFlight");
-    let should_flow = active() || spatial_playing() || file_playing();
-    let ctx = ctx().filter(|_| should_flow && !is("autoSuspended"));
+    };
+    let should_flow = is_active || spatial_playing() || file_playing();
+    let ctx = if should_flow && !auto_suspended { quick::engine(|e| e.ctx()).flatten() } else { None };
     let verdict = DETECTOR.with_borrow_mut(|d| match ctx {
         _ if busy => d.sample(at, 2, 0, 0.0, 0.0, 0.0),
         None => d.sample(at, 0, 0, 0.0, 0.0, 0.0),
         Some(c) => {
-            let code = match c.str("state").as_str() { "running" => 0, "closed" => 2, _ => 1 };
-            let heard = c.call("getOutputTimestamp", &[]).f64("contextTime");
-            d.sample(at, 1, code, c.f64("currentTime"), heard, c.f64_or("baseLatency", 0.0))
+            let code = quick::ctx_state_code(&c);
+            let heard = c.output_timestamp().and_then(|t| t.context_time()).unwrap_or(f64::NAN);
+            d.sample(at, 1, code, c.current_time(), heard, c.base_latency().unwrap_or(0.0))
         }
     });
     match verdict {
@@ -1190,10 +1198,13 @@ fn init_power() {
     });
     audio_el().on("pause", |_| set("lastActivityTs", now()));
     doc().on("visibilitychange", |_| {
-        if doc().bool("hidden") {
+        if quick::hidden() {
             save_log();
-            if suspends_idle() && !active() && audio_el().bool("paused") && !spatial_playing() && running() {
-                suspend_unless(|| !doc().bool("hidden"));
+            // Immediately release idle workers and transient synthesis caches when backgrounded.
+            super::ash_synth::on_hidden();
+            crate::spatial::on_hidden();
+            if suspends_idle() && !active() && !file_playing() && !spatial_playing() && running() {
+                suspend_unless(|| !quick::hidden());
             }
             return;
         }

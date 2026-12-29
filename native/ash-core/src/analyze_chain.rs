@@ -13,10 +13,60 @@
 //! pipeline walk, BRIR application math, 1 kHz reference/anchor math and
 //! target RMSE/adherence.
 
+use std::cell::RefCell;
+
 use serde_json::Value;
 
 use crate::analyzer;
 use crate::spectrum;
+
+struct TrigTables {
+    fs: f64,
+    n: usize,
+    first: f64,
+    last: f64,
+    cos_w: Vec<f64>,
+    sin_w: Vec<f64>,
+    cos2_w: Vec<f64>,
+    sin2_w: Vec<f64>,
+}
+
+thread_local! {
+    static TRIG_CACHE: RefCell<Option<TrigTables>> = const { RefCell::new(None) };
+}
+
+fn with_trig<R>(freqs: &[f64], fs: f64, f: impl FnOnce(&[f64], &[f64], &[f64], &[f64]) -> R) -> R {
+    let n = freqs.len();
+    let first = freqs.first().copied().unwrap_or(0.0);
+    let last = freqs.last().copied().unwrap_or(0.0);
+    TRIG_CACHE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let hit = guard.as_ref().is_some_and(|t| {
+            t.n == n && t.fs.to_bits() == fs.to_bits()
+                && t.first.to_bits() == first.to_bits()
+                && t.last.to_bits() == last.to_bits()
+        });
+        if !hit {
+            let mut cos_w = vec![0.0; n];
+            let mut sin_w = vec![0.0; n];
+            let mut cos2_w = vec![0.0; n];
+            let mut sin2_w = vec![0.0; n];
+            let k = 2.0 * std::f64::consts::PI / fs;
+            for i in 0..n {
+                let w = k * freqs[i];
+                let (s, c) = w.sin_cos();
+                let (s2, c2) = (2.0 * w).sin_cos();
+                cos_w[i] = c;
+                sin_w[i] = s;
+                cos2_w[i] = c2;
+                sin2_w[i] = s2;
+            }
+            *guard = Some(TrigTables { fs, n, first, last, cos_w, sin_w, cos2_w, sin2_w });
+        }
+        let t = guard.as_ref().unwrap();
+        f(&t.cos_w, &t.sin_w, &t.cos2_w, &t.sin2_w)
+    })
+}
 
 const INV_LN10: f64 = 1.0 / std::f64::consts::LN_10;
 
@@ -386,20 +436,9 @@ pub extern "C" fn analyze_chain(
     let ref_base_l = band_1k(&smooth_base_l, freqs, power_domain);
     let ref_base_r = band_1k(&smooth_base_r, freqs, power_domain);
 
-    // 2. Trig tables.
-    let mut cos_w = vec![0.0; n];
-    let mut sin_w = vec![0.0; n];
-    let mut cos2_w = vec![0.0; n];
-    let mut sin2_w = vec![0.0; n];
-    for i in 0..n {
-        let w = 2.0 * std::f64::consts::PI * freqs[i] / fs;
-        let (s, c) = w.sin_cos();
-        let (s2, c2) = (2.0 * w).sin_cos();
-        cos_w[i] = c;
-        sin_w[i] = s;
-        cos2_w[i] = c2;
-        sin2_w[i] = s2;
-    }
+    // 2. Cached trig tables (avoids recomputing 2*N sin_cos on every EQ drag).
+    with_trig(freqs, fs, |cos_w, sin_w, cos2_w, sin2_w| {
+    let (cos_w, sin_w, cos2_w, sin2_w) = (cos_w, sin_w, cos2_w, sin2_w);
 
     // BRIR spectra views + 1 kHz norm (step 3 preamble).
     let sp_all: Vec<f64> = if brir_loaded != 0 {
@@ -946,4 +985,5 @@ pub extern "C" fn analyze_chain(
     meta_out[6] = brir_norm_linear;
     meta_out[7] = if need_preapo != 0 { 1.0 } else { 0.0 };
     1
+    })
 }

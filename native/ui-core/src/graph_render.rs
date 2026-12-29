@@ -240,25 +240,21 @@ fn to_vec_f64(v: &JsValue) -> Vec<f64> {
     }
 }
 
-fn get_log_grid(window: &Window) -> Vec<f64> {
+fn with_log_grid<R>(window: &Window, f: impl FnOnce(&[f64]) -> R) -> R {
     let grid = call_bridge(window, "getFreqGrid", &[]).unwrap_or(JsValue::NULL);
-    let hit = LOG_GRID.with(|c| {
-        let c = c.borrow();
-        match &*c {
-            Some((g, logs)) if g == &grid => Some(logs.clone()),
-            _ => None,
+    LOG_GRID.with(|c| {
+        let mut guard = c.borrow_mut();
+        let hit = guard.as_ref().is_some_and(|(g, _)| g == &grid);
+        if !hit {
+            let freqs = to_vec_f64(&grid);
+            let logs: Vec<f64> = freqs.iter().map(|f| f.log10()).collect();
+            *guard = Some((grid, logs));
         }
-    });
-    if let Some(logs) = hit {
-        return logs;
-    }
-    let freqs = to_vec_f64(&grid);
-    let logs: Vec<f64> = freqs.iter().map(|f| f.log10()).collect();
-    LOG_GRID.with(|c| *c.borrow_mut() = Some((grid, logs.clone())));
-    logs
+        f(&guard.as_ref().unwrap().1)
+    })
 }
 
-struct Geom {
+struct Geom<'a> {
     plot_w: f64,
     plot_h: f64,
     f_min: f64,
@@ -267,17 +263,20 @@ struct Geom {
     y_max: f64,
     log_min: f64,
     log_max: f64,
-    logs: Vec<f64>,
+    logs: &'a [f64],
 }
 
-impl Geom {
+impl Geom<'_> {
+    #[inline(always)]
     fn x_of_f(&self, f: f64) -> f64 {
         PAD_LEFT + ((f.log10() - self.log_min) / (self.log_max - self.log_min)) * self.plot_w
     }
+    #[inline(always)]
     fn x_of_i(&self, i: usize) -> f64 {
         let lg = self.logs.get(i).copied().unwrap_or(f64::NAN);
         PAD_LEFT + ((lg - self.log_min) / (self.log_max - self.log_min)) * self.plot_w
     }
+    #[inline(always)]
     fn y_of_db(&self, db: f64) -> f64 {
         PAD_TOP + ((self.y_max - db) / (self.y_max - self.y_min)) * self.plot_h
     }
@@ -289,16 +288,16 @@ fn ctx_set(ctx: &CanvasRenderingContext2d, prop: &str, val: &JsValue) {
 }
 
 fn fill_style(ctx: &CanvasRenderingContext2d, color: &str) {
-    ctx.set_fill_style(&JsValue::from_str(color));
+    ctx.set_fill_style_str(color);
 }
 
 fn stroke_style(ctx: &CanvasRenderingContext2d, color: &str) {
-    ctx.set_stroke_style(&JsValue::from_str(color));
+    ctx.set_stroke_style_str(color);
 }
 
 fn draw_polyline(
     ctx: &CanvasRenderingContext2d,
-    geom: &Geom,
+    geom: &Geom<'_>,
     arr: &[f64],
     color: &str,
     line_width: f64,
@@ -314,11 +313,11 @@ fn draw_polyline(
         for d in dash {
             a.push(&JsValue::from_f64(*d));
         }
-        ctx.set_line_dash(&a);
+        let _ = ctx.set_line_dash(&a);
     }
     stroke_style(ctx, color);
     ctx.set_line_width(line_width);
-    ctx_set(ctx, "lineJoin", &JsValue::from_str("round"));
+    ctx.set_line_join("round");
     ctx.begin_path();
     for i in 0..n {
         let x = geom.x_of_i(i);
@@ -500,6 +499,7 @@ pub fn render(window: &Window) {
     let f_max = state_num(window, "fMax", 20000.0);
     let y_min = state_num(window, "yMin", -30.0);
     let y_max = state_num(window, "yMax", 30.0);
+    with_log_grid(window, |logs| {
     let geom = Geom {
         plot_w: (width - PAD_LEFT - PAD_RIGHT).max(50.0),
         plot_h: (height - PAD_TOP - PAD_BOTTOM).max(50.0),
@@ -509,7 +509,7 @@ pub fn render(window: &Window) {
         y_max,
         log_min: f_min.log10(),
         log_max: f_max.log10(),
-        logs: get_log_grid(window),
+        logs,
     };
     let n_grid = geom.logs.len();
     match ctx.create_radial_gradient(
@@ -539,8 +539,8 @@ pub fn render(window: &Window) {
     ];
     ctx_set(&ctx, "letterSpacing", &JsValue::from_str("0px"));
     ctx.set_font("600 9px -apple-system, BlinkMacSystemFont, system-ui, sans-serif");
-    ctx_set(&ctx, "textAlign", &JsValue::from_str("center"));
-    ctx_set(&ctx, "textBaseline", &JsValue::from_str("middle"));
+    ctx.set_text_align("center");
+    ctx.set_text_baseline("middle");
     for (label, f0, f1, bg, fg) in zones {
         let zf0 = f_min.max(f0);
         let zf1 = f_max.min(f1);
@@ -551,7 +551,7 @@ pub fn render(window: &Window) {
             ctx.fill_rect(zx0, 6.0, zx1 - zx0, 16.0);
             if zx1 - zx0 > 38.0 {
                 fill_style(&ctx, fg);
-                ctx.fill_text(label, 0.5 * (zx0 + zx1), 14.0);
+                let _ = ctx.fill_text(label, 0.5 * (zx0 + zx1), 14.0);
             }
         }
     }
@@ -567,19 +567,7 @@ pub fn render(window: &Window) {
         10000.0, 20000.0,
     ];
     let major_freqs: [f64; 10] = [20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0, 20000.0];
-    for gf in grid_freqs {
-        if gf < f_min || gf > f_max {
-            continue;
-        }
-        let x = geom.x_of_f(gf);
-        stroke_style(&ctx, if major_freqs.contains(&gf) { p.grid_major } else { p.grid_minor });
-        ctx.set_line_width(1.0);
-        ctx.begin_path();
-        ctx.move_to(x, PAD_TOP);
-        ctx.line_to(x, PAD_TOP + geom.plot_h);
-        ctx.stroke();
-    }
-
+    // Batch all minor vertical grid lines into one stroke, and all major ones into one stroke.
     let y_span = y_max - y_min;
     let db_step = if y_span <= 16.0 {
         1.0
@@ -591,25 +579,58 @@ pub fn render(window: &Window) {
         6.0
     };
     let first_db = (y_min / db_step).ceil() * db_step;
+    ctx.set_line_width(1.0);
+    stroke_style(&ctx, p.grid_minor);
+    ctx.begin_path();
+    for gf in grid_freqs {
+        if gf < f_min || gf > f_max || major_freqs.contains(&gf) {
+            continue;
+        }
+        let x = geom.x_of_f(gf);
+        ctx.move_to(x, PAD_TOP);
+        ctx.line_to(x, PAD_TOP + geom.plot_h);
+    }
+    let mut zero_y = None;
     let mut db = first_db;
     while db <= y_max {
         let y = geom.y_of_db(db);
-        let is_zero = db.abs() < 1e-6;
-        stroke_style(&ctx, if is_zero { p.zero_line } else { p.grid_minor });
-        ctx.set_line_width(if is_zero { 1.25 } else { 1.0 });
+        if db.abs() < 1e-6 {
+            zero_y = Some(y);
+        } else {
+            ctx.move_to(PAD_LEFT, y);
+            ctx.line_to(PAD_LEFT + geom.plot_w, y);
+        }
+        db += db_step;
+    }
+    ctx.stroke();
+
+    stroke_style(&ctx, p.grid_major);
+    ctx.begin_path();
+    for gf in major_freqs {
+        if gf < f_min || gf > f_max {
+            continue;
+        }
+        let x = geom.x_of_f(gf);
+        ctx.move_to(x, PAD_TOP);
+        ctx.line_to(x, PAD_TOP + geom.plot_h);
+    }
+    ctx.stroke();
+
+    if let Some(y) = zero_y {
+        stroke_style(&ctx, p.zero_line);
+        ctx.set_line_width(1.25);
         ctx.begin_path();
         ctx.move_to(PAD_LEFT, y);
         ctx.line_to(PAD_LEFT + geom.plot_w, y);
         ctx.stroke();
-        db += db_step;
     }
 
     ctx.restore();
     ctx_set(&ctx, "letterSpacing", &JsValue::from_str("0px"));
     fill_style(&ctx, p.axis_text);
     ctx.set_font("11px -apple-system, BlinkMacSystemFont, system-ui, sans-serif");
-    ctx_set(&ctx, "textAlign", &JsValue::from_str("right"));
-    ctx_set(&ctx, "textBaseline", &JsValue::from_str("middle"));
+    ctx.set_text_align("right");
+    ctx.set_text_baseline("middle");
     let mut db = first_db;
     while db <= y_max {
         let y = geom.y_of_db(db);
@@ -618,11 +639,11 @@ pub fn render(window: &Window) {
         } else {
             js_num_str(db)
         };
-        ctx.fill_text(&label, PAD_LEFT - 8.0, y);
+        let _ = ctx.fill_text(&label, PAD_LEFT - 8.0, y);
         db += db_step;
     }
-    ctx_set(&ctx, "textAlign", &JsValue::from_str("center"));
-    ctx_set(&ctx, "textBaseline", &JsValue::from_str("top"));
+    ctx.set_text_align("center");
+    ctx.set_text_baseline("top");
     for gf in major_freqs {
         if gf < f_min || gf > f_max {
             continue;
@@ -633,7 +654,7 @@ pub fn render(window: &Window) {
         } else {
             js_num_str(gf)
         };
-        ctx.fill_text(&label, x, PAD_TOP + geom.plot_h + 8.0);
+        let _ = ctx.fill_text(&label, x, PAD_TOP + geom.plot_h + 8.0);
     }
 
     ctx.save();
@@ -651,16 +672,6 @@ pub fn render(window: &Window) {
         }
     };
 
-    // Curves data (converted once per frame).
-    let target_curve = to_vec_f64(&obj_get(&comp, "targetCurve"));
-    let final_l = to_vec_f64(&obj_get(&comp, "finalL"));
-    let final_r = to_vec_f64(&obj_get(&comp, "finalR"));
-    let base_r = to_vec_f64(&obj_get(&comp, "baseR"));
-    let pre_apo_r = to_vec_f64(&obj_get(&comp, "preApoR"));
-    let net_l = to_vec_f64(&obj_get(&comp, "netDspL"));
-    let net_r = to_vec_f64(&obj_get(&comp, "netDspR"));
-    let brir_paths = obj_get(&comp, "brirPaths");
-    let surr_df = obj_get(&comp, "surroundDf");
     let iem_loaded = js_truthy(&state_val(window, "iemLoaded"));
     // Curves without data are hidden in the legend (calculation-engine.js).
     let available = |key: &str| {
@@ -670,81 +681,92 @@ pub fn render(window: &Window) {
     };
     let pre_eq_shown = vc_get("preEqChain") && available("preEqChain");
     let net_eq_shown = vc_get("netEqCurve") && available("netEqCurve");
+    let final_l = to_vec_f64(&obj_get(&comp, "finalL"));
+    let final_r = to_vec_f64(&obj_get(&comp, "finalR"));
 
     let draw_curves = |c2: &CanvasRenderingContext2d| {
-        // 1. Target + bounds.
-        if vc_get("speakerTarget") && !target_curve.is_empty() {
-            let bounds_db = call_bridge(window, "getTargetBoundsDb", &[])
-                .and_then(|v| v.as_f64())
-                .unwrap_or(2.5);
-            if vc_get("targetBounds") {
+        // 1. Target + bounds (copy only when visible).
+        if vc_get("speakerTarget") {
+            let target_curve = to_vec_f64(&obj_get(&comp, "targetCurve"));
+            if !target_curve.is_empty() {
+                let bounds_db = call_bridge(window, "getTargetBoundsDb", &[])
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(2.5);
+                if vc_get("targetBounds") {
+                    c2.save();
+                    c2.begin_path();
+                    for i in 0..n_grid.min(target_curve.len()) {
+                        let x = geom.x_of_i(i);
+                        let y = geom.y_of_db(target_curve[i] + bounds_db);
+                        if i == 0 {
+                            c2.move_to(x, y);
+                        } else {
+                            c2.line_to(x, y);
+                        }
+                    }
+                    for i in (0..n_grid.min(target_curve.len())).rev() {
+                        let x = geom.x_of_i(i);
+                        let y = geom.y_of_db(target_curve[i] - bounds_db);
+                        c2.line_to(x, y);
+                    }
+                    c2.close_path();
+                    fill_style(c2, p.bounds_fill);
+                    c2.fill();
+                    stroke_style(c2, p.bounds_stroke);
+                    c2.set_line_width(1.0);
+                    c2.stroke();
+                    c2.restore();
+                }
                 c2.save();
+                let dash = js_sys::Array::new();
+                dash.push(&JsValue::from(7u32));
+                dash.push(&JsValue::from(4u32));
+                let _ = c2.set_line_dash(&dash);
+                stroke_style(c2, p.target);
+                c2.set_line_width(2.0);
                 c2.begin_path();
                 for i in 0..n_grid.min(target_curve.len()) {
                     let x = geom.x_of_i(i);
-                    let y = geom.y_of_db(target_curve[i] + bounds_db);
+                    let y = geom.y_of_db(target_curve[i]);
                     if i == 0 {
                         c2.move_to(x, y);
                     } else {
                         c2.line_to(x, y);
                     }
                 }
-                for i in (0..n_grid.min(target_curve.len())).rev() {
-                    let x = geom.x_of_i(i);
-                    let y = geom.y_of_db(target_curve[i] - bounds_db);
-                    c2.line_to(x, y);
-                }
-                c2.close_path();
-                fill_style(c2, p.bounds_fill);
-                c2.fill();
-                stroke_style(c2, p.bounds_stroke);
-                c2.set_line_width(1.0);
                 c2.stroke();
                 c2.restore();
             }
-            c2.save();
-            let dash = js_sys::Array::new();
-            dash.push(&JsValue::from(7u32));
-            dash.push(&JsValue::from(4u32));
-            c2.set_line_dash(&dash);
-            stroke_style(c2, p.target);
-            c2.set_line_width(2.0);
-            c2.begin_path();
-            for i in 0..n_grid.min(target_curve.len()) {
-                let x = geom.x_of_i(i);
-                let y = geom.y_of_db(target_curve[i]);
-                if i == 0 {
-                    c2.move_to(x, y);
-                } else {
-                    c2.line_to(x, y);
-                }
-            }
-            c2.stroke();
-            c2.restore();
         }
         // 3. BRIR paths.
-        if vc_get("brirPaths") && !brir_paths.is_null() && !brir_paths.is_undefined() {
-            draw_polyline(c2, &geom, &to_vec_f64(&obj_get(&brir_paths, "LL")), p.brir_ll, 1.2, &[]);
-            draw_polyline(c2, &geom, &to_vec_f64(&obj_get(&brir_paths, "RR")), p.brir_rr, 1.2, &[3.0, 3.0]);
-            draw_polyline(c2, &geom, &to_vec_f64(&obj_get(&brir_paths, "LR")), p.brir_lr, 1.0, &[]);
-            draw_polyline(c2, &geom, &to_vec_f64(&obj_get(&brir_paths, "RL")), p.brir_rl, 1.0, &[2.0, 2.0]);
+        if vc_get("brirPaths") {
+            let brir_paths = obj_get(&comp, "brirPaths");
+            if !brir_paths.is_null() && !brir_paths.is_undefined() {
+                draw_polyline(c2, &geom, &to_vec_f64(&obj_get(&brir_paths, "LL")), p.brir_ll, 1.2, &[]);
+                draw_polyline(c2, &geom, &to_vec_f64(&obj_get(&brir_paths, "RR")), p.brir_rr, 1.2, &[3.0, 3.0]);
+                draw_polyline(c2, &geom, &to_vec_f64(&obj_get(&brir_paths, "LR")), p.brir_lr, 1.0, &[]);
+                draw_polyline(c2, &geom, &to_vec_f64(&obj_get(&brir_paths, "RL")), p.brir_rl, 1.0, &[2.0, 2.0]);
+            }
         }
         // 3b. Surround DF average.
-        if !surr_df.is_null() && !surr_df.is_undefined() && vc_get("surroundDf") {
-            draw_polyline(c2, &geom, &to_vec_f64(&obj_get(&surr_df, "avg")), p.surr_avg, 2.4, &[]);
+        if vc_get("surroundDf") {
+            let surr_df = obj_get(&comp, "surroundDf");
+            if !surr_df.is_null() && !surr_df.is_undefined() {
+                draw_polyline(c2, &geom, &to_vec_f64(&obj_get(&surr_df, "avg")), p.surr_avg, 2.4, &[]);
+            }
         }
         // 4. Base IEM (right only, as JS).
         if vc_get("baseIem") && iem_loaded {
-            draw_polyline(c2, &geom, &base_r, p.base, 1.5, &[3.0, 3.0]);
+            draw_polyline(c2, &geom, &to_vec_f64(&obj_get(&comp, "baseR")), p.base, 1.5, &[3.0, 3.0]);
         }
         // 5. Pre-APO.
         if pre_eq_shown {
-            draw_polyline(c2, &geom, &pre_apo_r, p.pre_apo, 1.6, &[6.0, 4.0]);
+            draw_polyline(c2, &geom, &to_vec_f64(&obj_get(&comp, "preApoR")), p.pre_apo, 1.6, &[6.0, 4.0]);
         }
         // 6. Net DSP.
         if net_eq_shown {
-            draw_polyline(c2, &geom, &net_l, p.net_l, 1.6, &[]);
-            draw_polyline(c2, &geom, &net_r, p.net_r, 1.6, &[4.0, 3.0]);
+            draw_polyline(c2, &geom, &to_vec_f64(&obj_get(&comp, "netDspL")), p.net_l, 1.6, &[]);
+            draw_polyline(c2, &geom, &to_vec_f64(&obj_get(&comp, "netDspR")), p.net_r, 1.6, &[4.0, 3.0]);
         }
         // 7. Final L/R glow + core.
         if vc_get("leftFinal") {
@@ -1035,6 +1057,7 @@ pub fn render(window: &Window) {
     ctx_set(&ctx, "letterSpacing", &JsValue::from_str("0px"));
     ctx.restore();
     ctx.restore();
+    });
 }
 
 fn js_num_str(v: f64) -> String {

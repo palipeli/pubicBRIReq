@@ -19,8 +19,22 @@ fn level(peak: f64) -> (f64, f64) {
     (db, ((db - FLOOR_DB) / -FLOOR_DB).clamp(0.0, 1.0))
 }
 
+/// Quantized dB in tenths (i32::MIN for -∞) so steady-state frames allocate no Strings.
+fn db_tenths(db: f64) -> i32 {
+    if db <= -90.0 { i32::MIN } else { (db * 10.0).round() as i32 }
+}
+
+fn format_tenths(t: i32) -> String {
+    if t == i32::MIN {
+        "-∞".into()
+    } else {
+        format!("{:.1}", f64::from(t) / 10.0)
+    }
+}
+
+#[cfg(test)]
 fn readout(db: f64) -> String {
-    if db <= -90.0 { "-∞".into() } else { format!("{db:.1}") }
+    format_tenths(db_tenths(db))
 }
 
 /// Highest absolute sample an analyser holds.
@@ -48,26 +62,46 @@ struct Meters {
     ctx: CanvasRenderingContext2d,
     /// What the layout below was measured for: window width, pixel ratio, theme.
     look: (f64, f64, bool),
+    /// Set by `window` resize so steady-state frames avoid querying `inner_width()`.
+    dirty: bool,
     size: (f64, f64),
+    bars_right: f64,
+    text_style: JsValue,
     rows: Vec<Row>,
-    text: [String; 2],
-    /// Filled device pixels and texts on the canvas.
-    drawn: Option<([i32; 2], [String; 2])>,
+    tenths: [i32; 2],
+    /// Filled device pixels and quantized dB tenths on the canvas.
+    drawn: Option<([i32; 2], [i32; 2])>,
 }
 
 impl Meters {
     fn new(window: &Window) -> Option<Meters> {
         let canvas: HtmlCanvasElement = dom::by_id(&window.document()?, "playerMeters")?.dyn_into().ok()?;
         let ctx = canvas.get_context("2d").ok()??.dyn_into().ok()?;
-        let text = [readout(-96.0), readout(-96.0)];
-        Some(Meters { canvas, ctx, look: (0.0, 0.0, false), size: (0.0, 0.0), rows: vec![], text, drawn: None })
+        let tenths = [i32::MIN, i32::MIN];
+        Some(Meters {
+            canvas,
+            ctx,
+            look: (0.0, 0.0, false),
+            dirty: true,
+            size: (0.0, 0.0),
+            bars_right: 0.0,
+            text_style: JsValue::from_str("#cbd5e1"),
+            rows: vec![],
+            tenths,
+            drawn: None,
+        })
     }
 
     /// False while the meters are not shown (small screens, blind test).
     fn measure(&mut self, window: &Window) -> bool {
+        let light = graph::is_light(window);
+        if !self.dirty && self.look.2 == light && self.rows.len() == 2 {
+            return true;
+        }
         let inner = window.inner_width().ok().and_then(|w| w.as_f64()).unwrap_or(0.0);
-        let look = (inner, window.device_pixel_ratio(), graph::is_light(window));
-        if look == self.look {
+        let look = (inner, window.device_pixel_ratio(), light);
+        if look == self.look && self.rows.len() == 2 {
+            self.dirty = false;
             return true;
         }
         let Some(parent) = self.canvas.parent_element() else { return false };
@@ -93,16 +127,19 @@ impl Meters {
             });
         }
         self.size = (area.width(), area.height());
+        self.bars_right = self.rows.iter().map(|r| r.left + r.width).fold(0.0, f64::max) + 1.0;
         self.canvas.set_width((area.width() * look.1).round() as u32);
         self.canvas.set_height((area.height() * look.1).round() as u32);
         if let Ok(Some(style)) = window.get_computed_style(&self.canvas) {
             let get = |key: &str| style.get_property_value(key).unwrap_or_default();
             self.ctx.set_font(&format!("{} {}", get("font-size"), get("font-family")));
-            self.ctx.set_fill_style(&JsValue::from_str(&get("color")));
+            self.text_style = JsValue::from_str(&get("color"));
+            self.ctx.set_fill_style(&self.text_style);
         }
         self.ctx.set_text_align("right");
         self.ctx.set_text_baseline("middle");
         self.look = look;
+        self.dirty = false;
         self.drawn = None;
         true
     }
@@ -110,25 +147,27 @@ impl Meters {
     fn frame(&mut self, window: &Window, peaks: [f64; 2], repaint_text: bool) {
         let levels = peaks.map(level);
         if repaint_text {
-            self.text = levels.map(|(db, _)| readout(db));
+            self.tenths = levels.map(|(db, _)| db_tenths(db));
         }
         if !self.measure(window) || self.rows.len() != 2 {
             return;
         }
         let ratio = self.look.1;
         let filled = [0, 1].map(|i| (levels[i].1 * self.rows[i].width * ratio).round() as i32);
-        if self.drawn.as_ref().is_some_and(|(f, t)| *f == filled && *t == self.text) {
+        if self.drawn.is_some_and(|(f, t)| f == filled && t == self.tenths) {
             return;
         }
         let ctx = &self.ctx;
         let _ = ctx.set_transform(ratio, 0.0, 0.0, ratio, 0.0, 0.0);
         // The texts, right of the bars, change less often.
-        let bars = self.rows.iter().map(|r| r.left + r.width).fold(0.0, f64::max) + 1.0;
+        let bars = self.bars_right;
         ctx.clear_rect(0.0, 0.0, bars, self.size.1);
-        if self.drawn.as_ref().is_none_or(|(_, t)| *t != self.text) {
+        if self.drawn.is_none_or(|(_, t)| t != self.tenths) {
             ctx.clear_rect(bars, 0.0, self.size.0 - bars, self.size.1);
-            for (row, text) in self.rows.iter().zip(&self.text) {
-                let _ = ctx.fill_text(text, self.size.0, row.top + row.height / 2.0 + 0.5);
+            ctx.set_fill_style(&self.text_style);
+            for (row, &t) in self.rows.iter().zip(&self.tenths) {
+                let text = format_tenths(t);
+                let _ = ctx.fill_text(&text, self.size.0, row.top + row.height / 2.0 + 0.5);
             }
         }
         for (row, &pixels) in self.rows.iter().zip(&filled) {
@@ -146,7 +185,7 @@ impl Meters {
                 ctx.restore();
             }
         }
-        self.drawn = Some((filled, self.text.clone()));
+        self.drawn = Some((filled, self.tenths));
     }
 }
 
@@ -288,6 +327,13 @@ pub fn init(window: &Window) {
         m.frame(window, [0.0; 2], true);
     }
     PANEL.set(Some(Panel { window: window.clone(), meters, ring: Ring::new(window), reader: PeakReader::default() }));
+    dom::on_simple(&dom::window_js(window), "resize", || {
+        PANEL.with_borrow_mut(|p| {
+            if let Some(m) = p.as_mut().and_then(|p| p.meters.as_mut()) {
+                m.dirty = true;
+            }
+        });
+    });
     // For the console and the tests.
     let read = Closure::wrap(Box::new(|analyser: AnalyserNode| peak(&analyser)) as Box<dyn FnMut(AnalyserNode) -> f64>);
     dom::reflect_set(&dom::window_js(window), "analyserPeak", read.as_ref());

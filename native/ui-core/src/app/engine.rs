@@ -473,14 +473,17 @@ const CLIPPED: &str = "lg-pill px-2.5 py-1 text-[10px] font-mono font-bold bg-ro
 fn tick() {
     TICK.set(None);
     let at = now();
-    let Some(Some([left, right, fft])) = quick::engine(|e| {
-        e.ctx()?;
+    let has_ctx = quick::engine(|e| {
+        if e.ctx().is_none() {
+            return false;
+        }
         e.set_last_meter(at);
-        Some([e.left(), e.right(), e.fft()])
-    }) else {
+        true
+    }) == Some(true);
+    if !has_ctx {
         TICKING.set(false);
         return;
-    };
+    }
     let mut m = METER.get();
     let (playing, hidden) = (playing(), quick::hidden());
     let repaint = at - m.text >= 190.0 || !playing;
@@ -490,9 +493,10 @@ fn tick() {
     // Before they are read.
     sync_fft_tap();
     sync_meter_tap();
-    // Once more after the end, for the resting state.
+    // Once more after the end, for the resting state. Skip fetching analyser handles when hidden.
     if (playing || m.was_playing) && !hidden {
         m.was_playing = playing;
+        let (left, right) = quick::engine(|e| (e.left(), e.right())).unwrap_or((None, None));
         let peak = meters::draw([left.as_ref(), right.as_ref()], !tab_is("mushra"), repaint);
         if peak > 3.2e-5 {
             m.audible = at;
@@ -511,9 +515,12 @@ fn tick() {
     if spatial_playing() {
         win().call("spatialTick", &[]);
     }
-    // It fades out after playback.
-    let show = quick::engine(|e| e.fft_tap()) == Some(true) || (!playing && m.spectrum);
-    m.spectrum = spectrum::draw(fft.as_ref().filter(|_| show), playing, (at - m.last).min(200.0));
+    // It fades out after playback. Only fetch the FFT analyser handle when drawing or fading.
+    let show = !hidden && quick::engine(|e| e.fft_tap()) == Some(true) || (!playing && m.spectrum);
+    if show || m.spectrum {
+        let fft = if show { quick::engine(|e| e.fft()).flatten() } else { None };
+        m.spectrum = spectrum::draw(fft.as_ref(), playing, (at - m.last).min(200.0));
+    }
     m.last = at;
     METER.set(m);
     if !playing && !m.was_playing && !m.spectrum {
