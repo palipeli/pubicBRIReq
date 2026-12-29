@@ -74,7 +74,7 @@ def main():
             return make.call(this);
           };""")
         page.goto(f"http://127.0.0.1:{PORT}/index.html")
-        page.wait_for_function("window.briqLimiter && window.startLiveInput")
+        page.wait_for_function("!!(window.briqLimiter && window.startLiveInput)")
         for rate in (44100, 48000, 96000):
             for kind in ("quiet", "edge", "loud", "bursts", "silence"):
                 r = page.evaluate(COMPARE, [rate, kind])
