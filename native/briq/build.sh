@@ -2,7 +2,7 @@
 # Build the briq DSP cores (ABI 1) into vendor/briq/.
 # Requires rustup with the wasm32-unknown-unknown target (see rust-toolchain.toml).
 # Variants:
-#   briq-simd.wasm  simd128 (only variant shipped; SIMD MAC kernels + rustfft wasm_simd)
+#   briq-simd.wasm  simd128 (only variant shipped; its own FFTs and filter kernels)
 set -eu
 cd "$(dirname "$0")"
 export PATH="$HOME/.cargo/bin:$PATH"
@@ -27,7 +27,7 @@ cp ../target/wasm32-unknown-unknown/release/briq.wasm "$OUT/briq-simd.wasm"
 opt_wasm "$OUT/briq-simd.wasm" "--enable-simd --enable-relaxed-simd --enable-nontrapping-float-to-int --enable-bulk-memory --enable-sign-ext"
 
 {
-  echo "briq WASM DSP core (BRIR convolution, PEQ, tilt, crossfeed, blend, balance, volume, matrix, delays)"
+  echo "briq WASM DSP core (BRIR convolution, PEQ, tilt, crossfeed, blend, balance, volume, matrix, delays, limiter)"
   echo "source: native/briq/ (Rust, wasm32-unknown-unknown)"
   echo "variants: briq-simd.wasm (+simd128, only shipped variant)"
   echo "rustc: $(rustc --version)"

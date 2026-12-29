@@ -310,6 +310,7 @@ semantics from EffeTune; speaker targets after Olive, Toole/Floyd and Harman.
 Performance optimization contributions by **tempora**.
 Object-audio decoding by [OpenJOC](https://github.com/chyinan/OpenJOC) (Apache-2.0), with changes in `native/openjoc/openjoc.patch`.
 briq-surround peak-estimator WASM port by **Shubham Mahajan** ([@imshubhamsocial](https://github.com/imshubhamsocial)).
+Limiter after the compressor of Chromium's Blink (BSD, notice in `native/briq/src/limiter.rs`).
 UI/theming adapted from [palipeli/pubicStaticBlog](https://github.com/palipeli/pubicStaticBlog).
 Link-preview image: `media/social-card.png`.
 

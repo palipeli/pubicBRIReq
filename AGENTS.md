@@ -41,7 +41,7 @@ Non-negotiable while migrating:
 |---|---|
 | Live idle CPU ≤ 5% of one core | Browser Task Manager, 3×60 s median, live input running, conditions card recorded. Headless numbers are relative A/B only. |
 | Analyzer idle heap ≤ 80 MB | `usedJSHeapSize` idle-visible via `tests/perf-idle.py` (cross-check `performance.memory` in Live details). |
-| Total WASM ≤ 2.5 MB | Sum of shipped `.wasm` bytes under `vendor/` (raw, on disk). Now 11,457,456 B, **over budget**. At start the page loads only ui-core (2.63 MB, of which about 1.4 MB is what the JS used to be plus the linked cores); app-core (0.57 MB) is for tests; the recorder (1.82 MB) and the spatial player (1.83 MB) load only while used. `tests/r7-budget.py` lists all. |
+| Total WASM ≤ 2.5 MB | Sum of shipped `.wasm` bytes under `vendor/` (raw, on disk). Now 10,994,994 B, **over budget**. At start the page loads only ui-core (2.63 MB, of which about 1.4 MB is what the JS used to be plus the linked cores); app-core (0.57 MB) is for tests; the recorder (1.82 MB) and the spatial player (1.83 MB) load only while used. `tests/r7-budget.py` lists all. |
 | Boot ≤ 1.5 s warm | Warm-cache load → interactive per `tests/perf-idle.py` load scenario (navigation timing). |
 | Zero allocations / zero `postMessage` in steady-state live processing (isolated origin) | briq alloc-counter test (`native/briq` `alloc_guard_tests`) + processor code path audit; SAB/rayon paths only when `crossOriginIsolated` (R5). |
 
@@ -154,6 +154,8 @@ rows.
 | Auto EQ, Simplify | ui-core `src/app/corrections.rs` |
 | Playback graph, meter tick, BRIR convolver | ui-core `src/app/engine.rs`; IR prep in ash-core, called by `app/brir.rs` |
 | Realtime WASM engine | ui-core `src/app/briq.rs` (program, nodes, offline render), processor in `js/worklet.js`; core `native/briq/` → `vendor/briq/` |
+| Audio core kernels | `native/briq/src/cascade.rs` (PEQ and tilt bands; stays loaded between blocks, so call `Engine::settle` before reading or changing an op's filter states), `fft.rs` (the convolver's own transforms and products, scrambled order), `limiter.rs`. Gates: `cargo test -p briq`, `tests/briq.mjs`, `tests/briq-edits.mjs OLD.wasm` (edits while playing, against an earlier build), `tests/limiter.py` |
+| Output limiter | the core's port of Chrome's DynamicsCompressor (`limiter.rs`) in a briq node of its own. `wire_output` in ui-core `src/app/engine.rs` starts with the browser's node, which acts at once; `own_limiter` replaces it after a second. Gate: `tests/limiter.py` (the same to the last bit or two while nothing is limited) |
 | ASH catalog/SOFA/EQ-FIR fetching, resampling | ui-core `src/app/ash_data.rs` |
 | Uploaded room file | `own_room` in ui-core `src/app/ash_data.rs`: a room without a catalog id. Every generation uses it, across reloads, until it is unloaded or a catalog room is chosen; MUSHRA rooms come from the catalog. Gate: `tests/own-room.py` (network) |
 | ASH catalog | built in (app-core), identical to the pinned upstream commit's files; only the Sync button downloads and parses them (app-core `src/csv.rs`) |
@@ -555,3 +557,40 @@ a real E-AC-3 JOC track, 7.1.4, `tests/tab-usage.py` (3 x 7-10 s), one browser a
   first. A real change of the system theme costs the same.
 - `tests/spatial-player.py` fails 4 checks with other tracks than the one it was
   written for (tags, library, repeat, end), before and after this change.
+
+## Audio core on the efficiency cores, measured 2026-12-29 (`fd2c220` against now)
+
+Conditions: Apple M1 with 8 GB, factory preset and reference BRIR (26,424 taps), 48 kHz,
+512-frame blocks. macOS runs a background tab's audio on the efficiency cores, so the core
+is measured there too: `taskpolicy -b`, cycles from `/usr/bin/time -l`, per frame.
+
+| Cycles per frame | Fast core before | now | Efficiency core before | now |
+|---|---|---|---|---|
+| Whole chain | 287 | 156 | 489-503 | 308 |
+| BRIR | 136 | 81 | 293-300 | 158-167 |
+| EQ (43 bands) | 137-142 | 74 | 172 | 150 |
+| Limiter at rest / limiting | Chrome's | 4 / 83 | Chrome's | 29 / 140 |
+
+| Tab, live input | Before | Now |
+|---|---|---|
+| Hidden, limiter off (BlackHole), 3 pairs: CPU, Minstr/s | 5.3-5.5%, 89 | 4.6-4.8%, 71 |
+| Hidden, limiter on, 2 pairs | 6.0-6.5%, 108 | 4.9-5.1%, 78 |
+| Graph in view, limiter on, 2 pairs | 10.5-10.9%, 125 Mcycles/s | 9.4%, 107 Mcycles/s |
+| Hidden, live and Spatial, 2 pairs | 13.3-13.6%, 196 Mcycles/s | 11.9-12.0%, 177 Mcycles/s |
+
+Memory is level (hidden 93-103 MB before and after). `tests/tab-usage.py`, 20 s warm-up, builds in turn.
+
+- **What helps a fast core can hurt an efficiency core.** The first new EQ form took 151 -> 84
+  cycles on one and 194 -> 290 on the other. There a register copy costs as much as a
+  multiply-add, and long dependent chains are not hidden. Measure both.
+- EQ: the direct form II divided by b2 needs four multiply-adds a band and no copy; bands of a
+  group work a frame apart. The history must be found again after an edit (`history`): the
+  tilt shelves have a pole on a zero, so that equation can be singular.
+- BRIR: spectra stay in scrambled order, and C Z is summed instead of keeping the mirrored
+  spectra. rustfft is gone from the core: 729 -> 221 KB, with the limiter.
+- Chrome's DynamicsCompressor takes logarithms, powers and a sine per frame, always.
+- Chrome's own share: with the effects and the limiter out of the graph the hidden tab still
+  takes about 3.2% and 39-42 Mcycles/s.
+- Fixed on the way: with blocks under 240 frames a tilt edit started its ramp over in every
+  block and ended in a jump.
+- Not done: bands in f32 (two per vector) would save about 3% of the tab, at a higher noise floor.

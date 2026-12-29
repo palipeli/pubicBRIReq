@@ -28,9 +28,9 @@
 
 mod cascade;
 pub mod compiler;
-#[macro_use]
-mod multiply;
 mod convolver;
+mod fft;
+mod limiter;
 use convolver::Timing;
 
 // talc dynamic WASM allocator (replaces dlmalloc in the shipped build;
@@ -105,6 +105,7 @@ const OP_DELAY: u32 = 10;
 const OP_TIME_ALIGN: u32 = 11;
 const OP_HIPASS: u32 = 12;
 const OP_LOPASS: u32 = 13;
+const OP_LIMITER: u32 = 14;
 
 // ---------------------------------------------------------------------------
 // Static host-visible buffers
@@ -850,6 +851,7 @@ enum Op {
     Delay { ch: i32, op: DelayOp },
     TimeAlign { ch: i32, op: DelayOp },
     HiPass { ch: i32, params: Vec<f64>, ramp: Ramp, states: Vec<BState> },
+    Limiter { ch: i32, op: limiter::Limiter },
     LoPass { ch: i32, params: Vec<f64>, ramp: Ramp, states: Vec<BState> },
     Ir { ch: i32, op: IrOp },
 }
@@ -863,12 +865,81 @@ struct Scratch {
 struct Work {
     buf: [f32; MAX_CHANNELS * MAX_FRAMES],
     scratch: Scratch,
+    /// For the cascades.
+    pairs: Vec<cascade::V2>,
+}
+
+/// Consecutive PEQ and tilt ops, which run as one cascade while no coefficient ramps.
+struct Run {
+    ops: core::ops::Range<usize>,
     cascade: cascade::Cascade,
+}
+
+impl Run {
+    fn all(ops: &[Op]) -> Vec<Run> {
+        let bands = |i: usize| match ops.get(i) {
+            Some(Op::Peq { .. }) => PEQ_BANDS,
+            Some(Op::Tilt { .. }) => 2,
+            _ => 0,
+        };
+        let starts = (0..ops.len()).filter(|&i| bands(i) > 0 && (i == 0 || bands(i - 1) == 0));
+        starts
+            .map(|start| {
+                let end = (start..).find(|&i| bands(i) == 0).unwrap();
+                Run { ops: start..end, cascade: cascade::Cascade::new((start..end).map(bands).sum()) }
+            })
+            .collect()
+    }
+
+    /// Loads the filters if they are not and may be: not while something ramps.
+    fn ready(&mut self, ops: &[Op]) -> bool {
+        if self.cascade.loaded() {
+            return true;
+        }
+        let ops = &ops[self.ops.clone()];
+        if !ops.iter().all(Op::ramps_idle) {
+            return false;
+        }
+        self.cascade.begin();
+        for (index, op) in ops.iter().enumerate() {
+            let (first, count) = routed_channels(op.channel_spec(), MAX_CHANNELS);
+            let mut push = |band: usize, ramp: &Ramp, states: &[BState]| {
+                if ramp.processing_required() {
+                    self.cascade.push(&ramp.target, first, count, index, band * MAX_CHANNELS, states);
+                }
+            };
+            match op {
+                Op::Peq { op, .. } => {
+                    op.bands.iter().enumerate().for_each(|(band, b)| push(band, &b.ramp, &op.states));
+                    self.cascade.push_gain(op.master.current, first, count);
+                }
+                Op::Tilt { op, .. } => {
+                    push(0, &op.low, &op.states);
+                    push(1, &op.high, &op.states);
+                }
+                _ => {}
+            }
+        }
+        true
+    }
+
+    fn settle(&mut self, ops: &mut [Op]) {
+        let ops = &mut ops[self.ops.clone()];
+        self.cascade.settle(|index, slot, state| {
+            match &mut ops[index] {
+                Op::Peq { op, .. } => op.states[slot] = state,
+                Op::Tilt { op, .. } => op.states[slot] = state,
+                _ => {}
+            }
+        });
+    }
 }
 
 struct Engine {
     sample_rate: f64,
     ops: Vec<Op>,
+    /// Has the state of its PEQs while loaded: `settle` before touching them.
+    runs: Vec<Run>,
     work: Box<Work>,
     /// Consecutive all-zero input frames seen by `process` (saturating).
     /// Drives the engine silence bypass: once the run covers every op's
@@ -878,6 +949,14 @@ struct Engine {
     /// Longest flush span over all ops (IR tail + stage spans, delay-line
     /// lengths, pre/dry delay lengths) in frames. See `Op::tail_frames`.
     tail_frames: u64,
+}
+
+impl Engine {
+    fn settle(&mut self) {
+        for run in &mut self.runs {
+            run.settle(&mut self.ops);
+        }
+    }
 }
 
 static mut ENGINE: Option<Engine> = None;
@@ -918,6 +997,7 @@ pub extern "C" fn load_program(byte_len: u32) -> u32 {
 #[cfg_attr(feature = "ffi", no_mangle)]
 pub extern "C" fn patch_params(op_index: u32, offset: u32, values_ptr: *const f64, count: u32) -> u32 {
     let Some(engine) = engine() else { return 1 };
+    engine.settle();
     let Some(op) = engine.ops.get_mut(op_index as usize) else { return 2 };
     let values = unsafe { core::slice::from_raw_parts(values_ptr, count as usize) };
     match op.params_mut() {
@@ -968,6 +1048,7 @@ pub extern "C" fn op_kind(index: u32) -> i32 {
         Some(Op::TimeAlign { .. }) => OP_TIME_ALIGN as i32,
         Some(Op::HiPass { .. }) => OP_HIPASS as i32,
         Some(Op::LoPass { .. }) => OP_LOPASS as i32,
+        Some(Op::Limiter { .. }) => OP_LIMITER as i32,
         None => -1,
     }
 }
@@ -988,6 +1069,7 @@ pub extern "C" fn op_param(index: u32, param: u32) -> f64 {
         Op::Ir { op, .. } => op.params.get(param as usize).copied().unwrap_or(f64::NAN),
         Op::Matrix { op, .. } => op.params.get(param as usize).copied().unwrap_or(f64::NAN),
         Op::Delay { op, .. } | Op::TimeAlign { op, .. } => op.params.get(param as usize).copied().unwrap_or(f64::NAN),
+        Op::Limiter { op, .. } => op.params.get(param as usize).copied().unwrap_or(f64::NAN),
         Op::Mute { .. } | Op::Polarity { .. } => f64::NAN,
     }
 }
@@ -1013,6 +1095,7 @@ pub extern "C" fn debug_ir(index: u32) -> f64 {
 pub extern "C" fn reset() {
     let Some(engine) = engine() else { return };
     engine.silent_run = 0;
+    engine.settle();
     for op in &mut engine.ops {
         op.reset();
     }
@@ -1088,13 +1171,13 @@ pub unsafe extern "C" fn process(in_ptr: *const f32, out_ptr: *mut f32, frames: 
     // Only the live frames of each channel are copied (ops never read past
     // `frames` in a channel stride).
     let live = |c: usize| c * MAX_FRAMES..c * MAX_FRAMES + frames;
-    let Some(Engine { sample_rate, ops, work, silent_run, tail_frames }) = engine() else {
+    let Some(Engine { sample_rate, ops, runs, work, silent_run, tail_frames }) = engine() else {
         for c in 0..MAX_CHANNELS {
             dst[live(c)].copy_from_slice(&src[live(c)]);
         }
         return;
     };
-    let Work { buf, scratch, cascade } = &mut **work;
+    let Work { buf, scratch, pairs } = &mut **work;
     for c in 0..MAX_CHANNELS {
         buf[live(c)].copy_from_slice(&src[live(c)]);
     }
@@ -1111,8 +1194,13 @@ pub unsafe extern "C" fn process(in_ptr: *const f32, out_ptr: *mut f32, frames: 
         // Gate on the run completed by *previous* blocks: the tail
         // frames must have been processed through the ops (flushing
         // delay lines/convolver rings) before any block is skipped.
-        let ready = *silent_run >= *tail_frames
-            && ops.iter().all(|op| op.ramps_idle() && op.states_silent());
+        let mut ready = *silent_run >= *tail_frames;
+        if ready {
+            for run in runs.iter_mut() {
+                run.settle(ops);
+            }
+            ready = ops.iter().all(|op| op.ramps_idle() && op.states_silent());
+        }
         *silent_run = silent_run.saturating_add(frames as u64);
         ready
     } else {
@@ -1124,16 +1212,30 @@ pub unsafe extern "C" fn process(in_ptr: *const f32, out_ptr: *mut f32, frames: 
             op.flush_silent_states();
         }
     } else {
-        let mut i = 0;
+        let (mut i, mut next) = (0, runs.iter_mut().peekable());
         while i < ops.len() {
-            let run = peq_run(&ops[i..]);
-            if run > 0 {
-                process_peqs(&mut ops[i..i + run], buf, frames, cascade);
-                i += run;
-            } else {
-                ops[i].process(buf, MAX_CHANNELS, frames, scratch, *sample_rate);
-                i += 1;
+            let (gains, end) = settled_gains(ops, i);
+            if end > i {
+                for (channel, gain) in buf.chunks_exact_mut(MAX_FRAMES).zip(gains) {
+                    let gain = gain as f32;
+                    if gain != 1.0 {
+                        channel[..frames].iter_mut().for_each(|x| *x *= gain);
+                    }
+                }
+                i = end;
+                continue;
             }
+            if let Some(run) = next.next_if(|run| run.ops.start == i) {
+                if run.ready(ops) {
+                    let (l, r) = buf.split_at_mut(MAX_FRAMES);
+                    let (gains, end) = settled_gains(ops, run.ops.end);
+                    run.cascade.run(&mut l[..frames], &mut r[..frames], gains, pairs);
+                    i = end;
+                    continue;
+                }
+            }
+            ops[i].process(buf, MAX_CHANNELS, frames, scratch, *sample_rate);
+            i += 1;
         }
     }
     for c in 0..MAX_CHANNELS {
@@ -1141,51 +1243,29 @@ pub unsafe extern "C" fn process(in_ptr: *const f32, out_ptr: *mut f32, frames: 
     }
 }
 
-/// How many ops from the start are PEQs with no coefficient ramp pending: they
-/// run as one cascade. A master gain ends the run after its op.
-fn peq_run(ops: &[Op]) -> usize {
-    let mut n = 0;
-    for op in ops {
-        let Op::Peq { op, .. } = op else { break };
-        if op.master.remaining != 0 || op.bands.iter().any(|b| b.ramp.remaining != 0) {
-            break;
-        }
-        n += 1;
-        if op.master.current != 1.0 {
-            break;
-        }
-    }
-    n
-}
-
-fn process_peqs(ops: &mut [Op], buf: &mut [f32], frames: usize, cascade: &mut cascade::Cascade) {
-    cascade.begin();
-    let mut master = None;
-    for (index, op) in ops.iter().enumerate() {
-        let Op::Peq { ch, op } = op else { continue };
-        let (first, count) = routed_channels(*ch, MAX_CHANNELS);
-        for (band, b) in op.bands.iter().enumerate() {
-            if b.ramp.processing_required() {
-                cascade.push(&b.ramp.target, first, count, index, band * MAX_CHANNELS, &op.states);
+/// The ops from `start` on that only scale the channels, by gains that do not ramp:
+/// their product, and where they end.
+fn settled_gains(ops: &[Op], start: usize) -> ([f64; MAX_CHANNELS], usize) {
+    let mut gains = [1.0; MAX_CHANNELS];
+    let mut end = start;
+    for op in &ops[start..] {
+        let each = match op {
+            Op::Volume { gain, .. } if gain.remaining == 0 => [gain.current; 2],
+            Op::Balance { gain, .. } if gain.remaining == 0 => [1.0 - gain.current.max(0.0), 1.0 + gain.current.min(0.0)],
+            Op::Polarity { .. } => [-1.0; 2],
+            Op::Mute { .. } => [0.0; 2],
+            _ => break,
+        };
+        let (first, count) = routed_channels(op.channel_spec(), MAX_CHANNELS);
+        // Balance needs both channels.
+        if count == MAX_CHANNELS || !matches!(op, Op::Balance { .. }) {
+            for (c, gain) in each.into_iter().enumerate().take(count) {
+                gains[first + c] *= gain;
             }
         }
-        if op.master.current != 1.0 {
-            master = Some((op.master.current, first, count));
-        }
+        end += 1;
     }
-    let (l, r) = buf.split_at_mut(MAX_FRAMES);
-    cascade.run(&mut l[..frames], &mut r[..frames], |index, slot, state| {
-        if let Op::Peq { op, .. } = &mut ops[index] {
-            op.states[slot] = state;
-        }
-    });
-    if let Some((gain, first, count)) = master {
-        for c in first..first + count {
-            for v in &mut buf[c * MAX_FRAMES..c * MAX_FRAMES + frames] {
-                *v = (*v as f64 * gain) as f32;
-            }
-        }
-    }
+    (gains, end)
 }
 
 // ---------------------------------------------------------------------------
@@ -1280,13 +1360,13 @@ fn parse_program(bytes: &[u8]) -> Option<Engine> {
     }
     unsafe { IR_STAGING = Vec::new() };
     let tail_frames = ops.iter().map(Op::tail_frames).max().unwrap_or(0);
-    let bands = ops.iter().filter(|op| matches!(op, Op::Peq { .. })).count() * PEQ_BANDS;
+    let runs = Run::all(&ops);
     let work = Box::new(Work {
         buf: [0.0; MAX_CHANNELS * MAX_FRAMES],
         scratch: Scratch { audio: [0.0; MAX_CHANNELS * MAX_FRAMES] },
-        cascade: cascade::Cascade::new(bands, MAX_FRAMES),
+        pairs: vec![cascade::zero(); if runs.is_empty() { 0 } else { MAX_FRAMES }],
     });
-    Some(Engine { sample_rate, ops, work, silent_run: 0, tail_frames })
+    Some(Engine { sample_rate, ops, runs, work, silent_run: 0, tail_frames })
 }
 
 impl<'a> Reader<'a> {
@@ -1402,6 +1482,7 @@ fn build_op(kind: u32, ch: i32, p: Vec<f64>, fs: f64, ctx: &mut ConvolverCtx) ->
                 Op::LoPass { ch, params: p, ramp, states: vec![BState::default(); MAX_CHANNELS] }
             })
         }
+        OP_LIMITER => Some(Op::Limiter { ch, op: limiter::Limiter::new(p, fs) }),
         OP_IR => {
             if !ctx.has_ir || ctx.ir_frames == 0 || ctx.ir_channels == 0 {
                 return None;
@@ -1539,6 +1620,7 @@ impl Op {
             Op::Ir { op, .. } => Some(&mut op.params),
             Op::Delay { op, .. } | Op::TimeAlign { op, .. } => Some(&mut op.params),
             Op::Matrix { op, .. } => Some(&mut op.params),
+            Op::Limiter { op, .. } => Some(&mut op.params),
             Op::Mute { .. } | Op::Polarity { .. } => None,
         }
     }
@@ -1615,6 +1697,7 @@ impl Op {
                     }
                 }
             }
+            Op::Limiter { op, .. } => op.refresh(),
             Op::Mute { .. } | Op::Polarity { .. } => {}
         }
     }
@@ -1630,6 +1713,7 @@ impl Op {
             }
             Op::Delay { op, .. } | Op::TimeAlign { op, .. } => op.max_samples as u64,
             Op::Crossfeed { op, .. } => op.delay_l.len() as u64,
+            Op::Limiter { op, .. } => op.delay() as u64,
             _ => 0,
         }
     }
@@ -1654,7 +1738,7 @@ impl Op {
             Op::Ir { op, .. } => {
                 op.wet.remaining == 0 && op.dry.remaining == 0 && op.pre_ramp.remaining == 0
             }
-            Op::Mute { .. } | Op::Polarity { .. } => true,
+            Op::Mute { .. } | Op::Polarity { .. } | Op::Limiter { .. } => true,
         }
     }
 
@@ -1672,6 +1756,7 @@ impl Op {
             Op::HiPass { states, .. } | Op::LoPass { states, .. } => {
                 states.iter().all(state_is_silent)
             }
+            Op::Limiter { op, .. } => op.resting(),
             _ => true,
         }
     }
@@ -1743,6 +1828,7 @@ impl Op {
                     *s = BState::default();
                 }
             }
+            Op::Limiter { op, .. } => op.reset(),
             _ => {}
         }
     }
@@ -1799,7 +1885,13 @@ impl Op {
                 } else {
                     let a = &mut scratch.audio;
                     let (l, r) = a.split_at_mut(MAX_FRAMES);
-                    for f in 0..frames {
+                    if gain.remaining == 0 {
+                        let (own, other) = (((1.0 + gain.current) * 0.5) as f32, ((1.0 - gain.current) * 0.5) as f32);
+                        for (l, r) in l[..frames].iter_mut().zip(&mut r[..frames]) {
+                            (*l, *r) = (*l * own + *r * other, *r * own + *l * other);
+                        }
+                    }
+                    for f in if gain.remaining == 0 { 0..0 } else { 0..frames } {
                         let g = gain.advance();
                         let ls = l[f] as f64;
                         let rs = r[f] as f64;
@@ -1873,6 +1965,11 @@ impl Op {
                 op.process(&mut scratch.audio, count, frames);
                 true
             }
+            Op::Limiter { op, .. } => {
+                let (l, r) = scratch.audio.split_at_mut(MAX_FRAMES);
+                op.process(&mut l[..frames], &mut r[..frames]);
+                count == 2
+            }
         };
         if consumed {
             for c in 0..count {
@@ -1898,6 +1995,7 @@ impl Op {
             | Op::TimeAlign { ch, .. }
             | Op::HiPass { ch, .. }
             | Op::LoPass { ch, .. }
+            | Op::Limiter { ch, .. }
             | Op::Ir { ch, .. } => *ch,
         }
     }
@@ -1989,6 +2087,8 @@ fn set_ramp_step(r: &mut Ramp, target: Coefs, step: &mut Coefs, frames: u32) {
     step.b2 = (target.b2 - r.current.b2) / d;
     step.a1 = (target.a1 - r.current.a1) / d;
     step.a2 = (target.a2 - r.current.a2) / d;
+    // For `advance`: a ramp goes on in the next block where this one ends.
+    r.step = *step;
     r.target = target;
 }
 
