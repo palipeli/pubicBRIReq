@@ -2,7 +2,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue.svg" alt="License: AGPL-3.0"></a>
-  <img src="https://img.shields.io/badge/version-2.6.0-blue.svg" alt="Version 2.6.0">
+  <img src="https://img.shields.io/badge/version-2.6.1-blue.svg" alt="Version 2.6.1">
   <img src="https://img.shields.io/badge/build-cargo%20%2B%20trunk-dea584.svg" alt="Build: cargo + trunk (Rust/WASM cores ship prebuilt in vendor/)">
   <img src="https://img.shields.io/badge/core-Rust%20%E2%86%92%20WASM-dea584.svg" alt="Rust/WASM engine core">
   <img src="https://img.shields.io/badge/DSP-BRIQ%20Rust%2FWASM-dea584.svg" alt="BRIQ Rust/WASM DSP">
@@ -38,11 +38,17 @@ A single browser page with no runtime dependencies that calibrates your headphon
 
 Open the **Spatial** tab and import an `.ec3`, `.m4a` or `.mp4` file with E-AC-3 JOC audio. More in [Spatial player](#spatial-player).
 
-## What's new in 2.6.0
+## What's new in 2.6.1
+
+- **The app is the same as in 2.6.0.** This release corrects its memory figures and fixes one of the tests.
+- **Memory in the background:** with live input, a hidden tab settles at about 90 MB after two minutes, when Chrome has tidied up; 2.5.1 settled at about 84 MB. The figures of 2.6.0 were taken too early.
+- **Tip for less memory:** open the app on the **Live** tab, or switch to it and reload once. The EQ panel is then never drawn, and the hidden tab settles at about 82 MB (Apple M1, headless Chromium).
+
+From 2.6.0:
 
 - **13 speaker layouts in the Spatial player:** 9.1.6, 9.1.4, 22.2, 7.1.6 and others join 7.1.4, each with its own generated room set. The room view, level bars and solo/mute buttons show the speakers of the chosen layout. A room set from an earlier version has to be generated once more; until then the listener's plain HRIRs play.
 - **Tabs where they belong:** Files/Room, EQ/Surround and Player/Renderer sit in the head of their panel, and the graph's panels stay open. On narrow windows they work as before.
-- **Lighter live input:** with a BRIR, EQ and the limiter, 4.8% instead of 5.9% of one core in the background and 8.7% instead of 10.9% with the graph open. The tab holds about 8 MB more, because the EQ panel is always there (Apple M1, headless Chromium).
+- **Lighter live input:** with a BRIR, EQ and the limiter, 4.8% instead of 5.9% of one core in the background and 8.7% instead of 10.9% with the graph open. The tab holds about 6 MB more, because the EQ panel is always there (Apple M1, headless Chromium).
 - **Less work in the audio core:** new SIMD code for the EQ, the BRIR and the limiter. The core shrinks from 729 to 221 KB, and the sound stays the same.
 - **Fixed:** in browsers with small audio blocks, changing the Tilt EQ no longer clicks.
 
