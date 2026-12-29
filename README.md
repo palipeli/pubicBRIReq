@@ -2,11 +2,11 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue.svg" alt="License: AGPL-3.0"></a>
-  <img src="https://img.shields.io/badge/version-2.6.1-blue.svg" alt="Version 2.6.1">
+  <img src="https://img.shields.io/badge/version-2.6.1-pink.svg" alt="Version 2.6.1">
   <img src="https://img.shields.io/badge/build-cargo%20%2B%20trunk-dea584.svg" alt="Build: cargo + trunk (Rust/WASM cores ship prebuilt in vendor/)">
-  <img src="https://img.shields.io/badge/core-Rust%20%E2%86%92%20WASM-dea584.svg" alt="Rust/WASM engine core">
-  <img src="https://img.shields.io/badge/DSP-BRIQ%20Rust%2FWASM-dea584.svg" alt="BRIQ Rust/WASM DSP">
-  <img src="https://img.shields.io/badge/data-ASH%20Toolset-orange.svg" alt="ASH-Toolset data">
+  <img src="https://img.shields.io/badge/core-Rust%20%E2%86%92%20WASM-orange.svg" alt="Rust/WASM engine core">
+  <img src="https://img.shields.io/badge/DSP-BRIQ%20Rust%2FWASM-green.svg" alt="BRIQ Rust/WASM DSP">
+  <img src="https://img.shields.io/badge/data-ASH%20Toolset-red.svg" alt="ASH-Toolset data">
 </p>
 
 <p align="center"><strong>Measure it. Synthesize it. Blind-test it.</strong><br>
