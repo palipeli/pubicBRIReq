@@ -201,8 +201,8 @@ Synthesize your own 4ch BRIR in the browser, following upstream ASH-Toolset's `g
 
 - **199 acoustic spaces** + dummy heads / human HRTF listeners from the ASH catalog — or your own `.sofa` / custom room
 - Per-speaker azimuth/elevation/gain, direct-sound gain, room target, driver-to-ear interaction, LF extension
-- Pick the room from a searchable list (sortable by RT60), drag speakers on the map, then **Generate IR** loads the result straight into the analyzer; **Files → BRIR WAV** writes 4ch WAV (24-bit / 32-bit float, up to 192 kHz)
-- **‹ ›** beside Generate IR generate the previous or next room of the same type
+- Pick the room from a searchable list (sortable by RT60), drag speakers on the map: every change of room, listener or setting generates the BRIR by itself and loads it straight into the analyzer; **Export IR** writes it as a 4ch WAV (24-bit / 32-bit float, up to 192 kHz)
+- **‹ ›** beside Export IR go to the previous or next room of the same type
 - Verified against the upstream fixtures in `golden/` (gated at ≤ −80 dB rel. RMS across spaces, resolutions and export rates; exact frame counts, crop and peaks)
 
 ## MUSHRA studio

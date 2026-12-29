@@ -10,7 +10,7 @@ use js_sys::{Float32Array, JsString, WeakMap};
 use serde_json::json;
 use wasm_bindgen::{JsCast, JsValue};
 
-use super::{brir, calc, cores, files, graph, persist, state::target, surround, toast};
+use super::{ash_synth, brir, calc, cores, files, graph, persist, state::target, surround, toast};
 use crate::{args, js::*, obj};
 
 const SETTINGS: [&str; 20] = [
@@ -82,6 +82,7 @@ thread_local! {
     static HISTORY: RefCell<History> = RefCell::default();
     static VERSION: Cell<u64> = const { Cell::new(1) };
     static BUSY: Cell<u32> = const { Cell::new(0) };
+    static RESTORING: Cell<bool> = const { Cell::new(false) };
     // Channels -> id of their blob in the store.
     static BLOBS: WeakMap = WeakMap::new();
     static DIRTY: Cell<bool> = const { Cell::new(false) };
@@ -113,6 +114,11 @@ pub fn bump() {
 
 pub fn paused() -> bool {
     BUSY.get() > 0
+}
+
+/// Whether the last visit is being brought back: its settings are no changes.
+pub fn restoring() -> bool {
+    RESTORING.get()
 }
 
 fn set_last(snap: Snapshot) {
@@ -244,6 +250,7 @@ fn step(back: bool) {
     let Some(Step { snap, label }) = taken else {
         return toast(&format!("Nothing to {}.", if back { "undo" } else { "redo" }), "info");
     };
+    ash_synth::cancel_auto();
     spawn(async move {
         // Analyzed later, the BRIR would count as a new change and end the redo list.
         cores::renew_ash_soon();
@@ -410,6 +417,7 @@ async fn load_history() -> Option<Snapshot> {
 /// Bring back the last visit.
 pub async fn restore() {
     let paused = Paused::new();
+    RESTORING.set(true);
     toast::quiet(true);
     let settings = persist::read_settings();
     persist::restore_slots().await;
@@ -423,6 +431,7 @@ pub async fn restore() {
     persist::restore_listener(&settings.get("listener")).await;
     toast::quiet(false);
     set_last(Snapshot::take());
+    RESTORING.set(false);
     drop(paused);
     sync_buttons();
 }

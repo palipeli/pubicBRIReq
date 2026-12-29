@@ -159,7 +159,8 @@ rows.
 | ASH catalog/SOFA/EQ-FIR fetching, resampling | ui-core `src/app/ash_data.rs` |
 | Uploaded room file | `own_room` in ui-core `src/app/ash_data.rs`: a room without a catalog id. Every generation uses it, across reloads, until it is unloaded or a catalog room is chosen; MUSHRA rooms come from the catalog. Gate: `tests/own-room.py` (network) |
 | ASH catalog | built in (app-core), identical to the pinned upstream commit's files; only the Sync button downloads and parses them (app-core `src/csv.rs`) |
-| When room/listener datasets load (first setting changed in the Room panel, Generate, surround on; never at boot, nor when a panel is only opened or clicked) | `want_loaded` in ui-core `src/app/ash_synth.rs`; an uploaded SOFA in `ash_data.rs`. WASM memory never shrinks: decode large files in an instance of their own (`app/cores.rs`) |
+| When room/listener datasets load (first setting changed in the Room panel, a generation, surround on; never at boot, nor when a panel is only opened or clicked) | `want_loaded` in ui-core `src/app/ash_synth.rs`; an uploaded SOFA in `ash_data.rs`. WASM memory never shrinks: decode large files in an instance of their own (`app/cores.rs`) |
+| When a BRIR is generated: by itself, 150 ms after the last changed room, listener or setting (owner request 2026-12-29; no Generate button, `#ashSynthesizeBtn` is **Export IR**) | `changed`, `cancel_auto`, `settled` in ui-core `src/app/ash_synth.rs`. A run whose settings changed meanwhile is not published; undo and loading or unloading a BRIR cancel it; the session restore starts none. Gate: `tests/auto-brir.py` (network) |
 | ASH synthesis pipeline (must follow upstream order) | Rust: `native/ash-host/src/synth.rs` (job, grid, room, EQ, render) + `grid.rs`/`room.rs`; inputs, progress, state and export in ui-core `src/app/ash_synth.rs` |
 | Worker pool, job sharing, shared memory | `native/ash-host/src/{pool,shared,worker,state}.rs` → `vendor/ash-host/` via `native/ash-host/build.sh` (wasm-bindgen no-modules, global `ashHost`, for the workers; the page links the crate); set up in ui-core `src/app/cores.rs` |
 | App-shell disk cache (service worker: cache-first for `?v=`-versioned scripts/WASM, SWR for unversioned vendor assets; `APP_ASSET_V` must stay in sync with the `index.html` cache-buster, bump both together) | `sw.js` (repo root) is **generated** by `native/sw-core/build.sh` from `native/sw-core/src/lib.rs` (embedded-wasm `initSync` glue — do not hand-edit; registration inline in `index.html` unchanged) |
@@ -367,8 +368,7 @@ Retina scale. Headless numbers are relative only; compare Mcycles/s.
 `Edits` in `native/ash-host/src/synth.rs`: the calibration basis, the EQ's parts
 and the last four unscaled outputs are kept, so repeat, gain, target and factor
 edits take 1-3 ms (5-10 ms before), bit-identical to a new computation
-(`tests/ash-warm.py`). A changed setting generates by itself once listener and
-room are loaded (`scheduleAshEarly`); Generate then only scales the result (2 ms).
+(`tests/ash-warm.py`).
 **Left out (owner decision 2026-12-27):** rendering neighbouring settings ahead
 on the GPU (`js/ash-webgpu-ahead.js`), because its buffers take hundreds of MB.
 Do not port it unless asked. **Not ported yet:** the calibration filter design

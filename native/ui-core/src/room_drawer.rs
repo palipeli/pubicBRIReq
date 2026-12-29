@@ -382,17 +382,11 @@ impl Room {
             .map(text)
     }
 
-    /// Select the previous or next room of the same type, in the list's order,
-    /// and generate it.
+    /// Select the previous or next room of the same type, in the list's order.
     fn step(&self, step: isize) {
-        let bridge = dom::reflect_get(&dom::window_js(&self.window), "__peqBridge");
-        let busy = dom::call_method(&bridge, "isAshGenerating", &[]).and_then(|v| v.as_bool());
         let rooms = options(&self.space);
         let current = value(&self.space);
         let Some(at) = rooms.iter().position(|o| value(o) == current) else { return };
-        if busy != Some(false) {
-            return;
-        }
         let times: Vec<Option<f64>> = rooms.iter().map(|o| parse_room(&text(o)).1).collect();
         let categories: Vec<String> = rooms.iter().map(|o| attr(o, "data-category")).collect();
         let Some(next) = neighbour(&sort_order(&times, self.sort.get()), &categories, at, step) else {
@@ -401,9 +395,6 @@ impl Room {
             return;
         };
         set_select(&self.space, &value(&rooms[next]));
-        if let Some(generate) = self.id("ashSynthesizeBtn") {
-            let _ = dom::call_method(&generate.into(), "click", &[]);
-        }
     }
 
     fn draw_map(&self) {

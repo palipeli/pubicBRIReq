@@ -104,27 +104,20 @@ async () => {
 """
 
 
-# A changed setting generates by itself, publishes nothing, and Generate then
-# only scales the result.
-CHECK_EARLY = r"""
+# A changed setting generates and publishes by itself, the same as a new computation.
+CHECK_AUTO = r"""
 async () => {
   await wantAshDatasets();
   const wait = (ms) => new Promise((r) => setTimeout(r, ms));
-  const el = document.getElementById("ashDriverEarSelect"), before = state.brirRawChannels, name = state.brirFileName;
+  const el = document.getElementById("ashDriverEarSelect"), before = state.brirRawChannels;
   el.selectedIndex = (el.selectedIndex + 1) % el.options.length;
-  let ran = false, current = null; // it may be over between two looks at ashEarly
-  Object.defineProperty(window, "ashEarly", { configurable: true, get: () => current, set: (v) => { ran ||= !!v; current = v; } });
   el.dispatchEvent(new Event("change", { bubbles: true }));
-  for (let i = 0; i < 100 && !ran; i++) await wait(20);
-  if (current) await current;
-  if (state.brirRawChannels !== before || state.brirFileName !== name) throw Error("early generation published");
-  const t = performance.now();
-  await synthesizeAsh4chBrir();
-  const ms = performance.now() - t, first = state.brirRawChannels;
+  for (let i = 0; i < 250 && state.brirRawChannels === before; i++) await wait(20);
+  const made = state.brirRawChannels;
+  if (made === before) throw Error("no automatic generation");
   ashHost.dropEdits();
   await synthesizeAsh4chBrir();
-  if (first === before || !first.every((ch, c) => ch.every((v, i) => Object.is(v, state.brirRawChannels[c][i])))) throw Error("early result differs");
-  return { ran, ms };
+  if (!made.every((ch, c) => ch.every((v, i) => Object.is(v, state.brirRawChannels[c][i])))) throw Error("automatic result differs");
 }
 """
 
@@ -182,10 +175,8 @@ def main():
                 if key == "G1_AS043":
                     page.evaluate(CHECK_EDITS)
                     print("G1 capture and cache invalidation checks passed")
-                    early = page.evaluate(CHECK_EARLY)
-                    print("early generation", early)
-                    if not early["ran"]:
-                        raise RuntimeError("no early generation")
+                    page.evaluate(CHECK_AUTO)
+                    print("automatic generation passed")
                 page.close()
             browser.close()
         if errors:
