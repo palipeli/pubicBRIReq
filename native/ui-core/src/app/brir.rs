@@ -199,7 +199,8 @@ fn show(data: &J, fs: f64) {
 
 /// `Number.toLocaleString()`
 pub fn locale(x: f64) -> String {
-    J::from(js_sys::Object::from(wasm_bindgen::JsValue::from(js_sys::Number::from(x)))).call("toLocaleString", &[]).text()
+    // Not through `J::call`: a plain number has no properties for `Reflect.get`.
+    js_sys::Number::from(x).to_locale_string("default").into()
 }
 
 /// Spectra and telemetry of the loaded BRIR.

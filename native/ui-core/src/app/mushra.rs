@@ -613,6 +613,7 @@ fn constants() -> String {
 }
 
 async fn generate_brir(combo: &Combo) -> R<(J, f64, String)> {
+    synth::settled().await;
     let _aside = synth::Aside::new();
     let l = &combo.listener;
     data::choose(Some(&combo.space.id), &l.kind, &l.dataset, &l.id)?;
@@ -1045,6 +1046,7 @@ fn apply(i: usize) {
                 data::show_own_listener(&l.sofa);
             }
         }
+        synth::cancel_auto();
         brir::load(&b.channels, b.fs, 4.0, b.channels.idx(0).len() as f64, &b.file);
         persist::keep_generated();
         brir::analyze();

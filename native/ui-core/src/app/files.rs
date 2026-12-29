@@ -5,7 +5,7 @@ use std::cell::Cell;
 
 use app_core::parsers;
 
-use super::{brir, calc, persist, pipeline, state::{no_apo, points_js, unity_baseline}};
+use super::{ash_synth, brir, calc, persist, pipeline, state::{no_apo, points_js, unity_baseline}};
 use crate::{args, arr, js::*, obj};
 
 const OFF: &str = "w-2 h-2 rounded-full bg-slate-600 shrink-0";
@@ -172,7 +172,9 @@ async fn brir_wav(files: &J) -> R<()> {
     let (file, name) = (files.idx(0), files.idx(0).str("name"));
     let wav = brir::parse_wav(file.ask("arrayBuffer", &[]).await?).await?;
     let (fs, frames) = (wav.f64("sampleRate"), wav.f64("numFrames"));
+    ash_synth::cancel_auto();
     brir::load(&wav.get("fourCh"), fs, wav.f64("numChannels"), frames, &name);
+    state().set("brirProvenance", NULL);
     brir::analyze();
     sync_slots();
     calc::recalculate(false);
@@ -229,6 +231,7 @@ fn unload(slot: &'static str) {
             "Unloaded preset."
         }
         "brir" => {
+            ash_synth::cancel_auto();
             brir::unload();
             brir::analyze();
             "Unloaded BRIR WAV."
@@ -249,6 +252,7 @@ fn clear_all() {
     s.set("preset", NULL);
     s.set("presetFileName", "");
     s.set("apoOverlay", no_apo());
+    ash_synth::cancel_auto();
     brir::unload();
     brir::analyze();
     refresh_all();

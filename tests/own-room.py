@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""An uploaded room file stays in use: for each generation, early ones and after a
+"""An uploaded room file stays in use: for each generation, automatic ones and after a
 reload, until it is unloaded or a catalog room is chosen; MUSHRA's rooms still come
 from the catalog. Needs network (listener, rooms).
 
@@ -66,7 +66,7 @@ def main():
             page.wait_for_timeout(1500)
             page.evaluate(f"ashDriverEarSelect.selectedIndex = {ear}; ashDriverEarSelect.dispatchEvent(new Event('change', {{ bubbles: true }}))")
             page.wait_for_timeout(1500)
-            check("after early generations", generate()["hash"] == own["hash"])
+            check("after automatic generations", generate()["hash"] == own["hash"])
             upload(b)
             other = generate()
             check("another file replaces it", other["space"] == "roomB.wav" and other["hash"] != own["hash"], other)

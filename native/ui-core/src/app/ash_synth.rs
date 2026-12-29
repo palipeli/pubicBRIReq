@@ -19,9 +19,8 @@ type Progress = Rc<dyn Fn(f64, &str)>;
 
 #[derive(Clone, Default)]
 pub struct Request {
-    /// Stop before publishing and leave the page's texts alone: Generate then finds
-    /// the outputs in the host and only scales them.
-    pub early: bool,
+    /// Made for this revision of the settings; not published if they changed since.
+    pub auto: Option<u32>,
     /// The caller puts the loaded BRIR back.
     pub background: bool,
     /// Directions `{azimDeg, elevDeg}` to return as ear pairs too, with gains in dB.
@@ -29,15 +28,23 @@ pub struct Request {
     pub progress: Option<Progress>,
 }
 
+impl Request {
+    fn outdated(&self) -> bool {
+        self.auto.is_some_and(|revision| revision != REVISION.get())
+    }
+}
+
 thread_local! {
     static RUNNING: Cell<u32> = const { Cell::new(0) };
-    static EARLY: RefCell<Option<J>> = const { RefCell::new(None) };
-    static EARLY_TIMER: Cell<Option<Timeout>> = const { Cell::new(None) };
+    static REVISION: Cell<u32> = const { Cell::new(0) };
+    static DUE: Cell<bool> = const { Cell::new(false) };
+    static AUTO: Cell<bool> = const { Cell::new(false) };
+    static AUTO_TIMER: Cell<Option<Timeout>> = const { Cell::new(None) };
     static LOADS_TIMER: Cell<Option<Timeout>> = const { Cell::new(None) };
     static REUSE_TIMER: Cell<Option<Timeout>> = const { Cell::new(None) };
     static HOLDS: Cell<bool> = const { Cell::new(false) };
     static WANTED: RefCell<Option<J>> = const { RefCell::new(None) };
-    static ASKED: Cell<bool> = const { Cell::new(false) };
+    static EXPORTING: Cell<bool> = const { Cell::new(false) };
 }
 
 pub fn busy() -> bool {
@@ -146,7 +153,7 @@ fn prefetch() {
     });
 }
 
-/// On the way to the Generate button.
+/// Get everything ready for a generation.
 pub fn prewarm() {
     prefetch();
     spawn(async {
@@ -163,8 +170,11 @@ struct Bar {
     started: f64,
     shown: Cell<f64>,
     yielded: Cell<f64>,
-    early: bool,
     also: Option<Progress>,
+}
+
+fn hide_progress() {
+    id("ashSynthProgressWrap").class("hidden", true);
 }
 
 impl Bar {
@@ -179,7 +189,7 @@ impl Bar {
     /// At most ten page changes a second, and none in the first 100 ms: a change
     /// queues a frame, which would run before the workers' replies.
     async fn step(self: Rc<Self>, percent: f64, label: String) {
-        if !self.early && (percent >= 100.0 || now() - self.shown.get() >= 100.0) {
+        if percent >= 100.0 || now() - self.shown.get() >= 100.0 {
             self.show(percent, &label);
         }
         if let Some(also) = &self.also {
@@ -219,7 +229,7 @@ fn word(s: &str) -> String {
 }
 
 async fn run(request: &Request) -> R {
-    let bar = Rc::new(Bar { started: now(), shown: Cell::new(now()), yielded: Cell::new(now()), early: request.early, also: request.progress.clone() });
+    let bar = Rc::new(Bar { started: now(), shown: Cell::new(now()), yielded: Cell::new(now()), also: request.progress.clone() });
     let export_fs = number("ashSampleRateSelect", 8000.0, 384_000.0, FS);
     let spatial = number("advSpatialRes", 0.0, 2.0, 0.0).trunc();
     let (left, right) = (Speaker::read("Fl", 30.0), Speaker::read("Fr", 330.0));
@@ -248,7 +258,7 @@ async fn run(request: &Request) -> R {
     }
     let sofa = ash().get("loadedListenerSofa");
     if !sofa.truthy() {
-        return Err(error("No listener HRTF loaded — select a listener (or upload a .sofa) and generate again."));
+        return Err(error("No listener HRTF loaded — select a listener (or upload a .sofa)."));
     }
     let code = value_of("ashSpaceSelect");
     let own = data::own_room();
@@ -306,9 +316,10 @@ async fn run(request: &Request) -> R {
         "calibSmoothN" => number("advCalibSmoothN", 1.0, 48.0, 6.0).trunc(), "calibFactor" => number("advCalibFactor", 0.0, 1.0, 1.0),
         "firLen" => number("advGeneralFirLen", 256.0, 8192.0, 4096.0).trunc(),
         "legacy" => Float64Array::from(target_biquads(&target).as_slice()),
-        "exportFs" => export_fs, "early" => request.early, "captureDirs" => dirs, "capturePairGainsDb" => gains,
+        "exportFs" => export_fs, "captureDirs" => dirs, "capturePairGainsDb" => gains,
     }.0).await?);
-    if request.early {
+    if request.outdated() {
+        hide_progress();
         return Ok(UNDEF);
     }
 
@@ -353,71 +364,86 @@ async fn run(request: &Request) -> R {
 
 /// Generate with the current settings; returns the captured pairs, if asked for.
 pub async fn generate(request: Request) -> R {
-    if !request.early {
-        EARLY_TIMER.set(None);
-        // One already running is most likely this one.
-        let early = EARLY.with_borrow(Clone::clone);
-        if let Some(early) = early {
-            let _ = early.wait().await;
-        }
+    if request.auto.is_none() && !request.background {
+        cancel_auto(); // this one has the current settings
+    }
+    while busy() {
+        sleep(20).await;
     }
     RUNNING.set(RUNNING.get() + 1);
-    let button = id("ashSynthesizeBtn");
-    let slow = (!request.early).then(|| {
-        let button = button.clone();
-        Timeout::new(100, move || button.set("disabled", true))
-    });
     let result = run(&request).await;
-    drop(slow);
     RUNNING.set(RUNNING.get() - 1);
-    if !busy() {
-        button.set("disabled", false);
-    }
     schedule_release(if request.capture.is_some() { 5000 } else { KEEP_MS });
     result
 }
 
-/// `generate` for the button: failures are shown.
+/// `generate` with failures shown.
 async fn generate_shown(request: Request) -> J {
-    let early = request.early;
+    let attempt = request.clone();
     generate(request).await.unwrap_or_else(|e| {
         warn("ASH synthesis failed:", &e);
-        if !early {
+        hide_progress();
+        if !attempt.outdated() {
             toast(&format!("ASH synthesis failed: {}", message(&e)), "error");
         }
         UNDEF
     })
 }
 
-/// Generate a changed setting before Generate is pressed, once listener and room are
-/// loaded; their change handlers do that.
-fn schedule_early(tries: u32) {
-    EARLY_TIMER.set(Some(Timeout::new(150, move || {
-        if undo::paused() || !wanted() {
-            return;
+// --- Generation by itself ---
+
+/// Settings of the panel that do not change the BRIR. The collection only filters the
+/// room list; its handler announces the room if that changed.
+const NOT_IN_BRIR: [&str; 3] = ["advCorsProxy", "ashSpaceCategorySelect", "ashExportBitDepthSelect"];
+
+/// A setting of the BRIR changed: generate it once no other change follows.
+fn changed() {
+    REVISION.set(REVISION.get() + 1);
+    DUE.set(true);
+    schedule_auto(150);
+}
+
+fn schedule_auto(delay: u32) {
+    AUTO_TIMER.set(Some(Timeout::new(delay, || {
+        // A speaker set or a blind test has the settings and the engine.
+        if busy() || AUTO.get() || undo::paused() {
+            return schedule_auto(50);
         }
-        if busy() || !loaded() {
-            if tries > 0 {
-                schedule_early(tries - 1);
-            }
-            return;
-        }
-        let run: J = wasm_bindgen_futures::future_to_promise(async {
-            generate_shown(Request { early: true, ..Default::default() }).await;
-            EARLY.set(None);
-            win().set("ashEarly", NULL);
-            DONE
-        }).into();
-        win().set("ashEarly", &run);
-        EARLY.set(Some(run));
+        DUE.set(false);
+        AUTO.set(true);
+        spawn(async {
+            generate_changed(REVISION.get()).await;
+            AUTO.set(false);
+        });
     })));
 }
 
-fn loaded() -> bool {
-    let sofa = ash().get("loadedListenerSofa");
-    sofa.truthy() && (data::own_room().is_some() || ash().at("loadedRoomIr.id").text() == value_of("ashSpaceSelect"))
-        && (value_of("ashListenerTypeSelect") == "user_sofa"
-            || data::chosen_listener().is_some_and(|l| sofa.str("loadedListenerKey").starts_with(&format!("{}|", l.str("id")))))
+async fn generate_changed(revision: u32) {
+    let _ = want().wait().await;
+    if value_of("ashListenerTypeSelect") == "user_sofa" {
+        data::load_own_listener().await;
+        if !ash().at("loadedListenerSofa.loadedListenerKey").text().starts_with("user|") {
+            return; // no file chosen yet; its upload generates
+        }
+    }
+    surround::grid_built().await; // it uses the same workers
+    if revision == REVISION.get() {
+        generate_shown(Request { auto: Some(revision), ..Default::default() }).await;
+    }
+}
+
+/// Another BRIR takes the place of the one being generated for a change.
+pub fn cancel_auto() {
+    REVISION.set(REVISION.get() + 1);
+    DUE.set(false);
+    AUTO_TIMER.set(None);
+}
+
+/// Wait until the BRIR belongs to the settings shown.
+pub async fn settled() {
+    while DUE.get() || AUTO.get() || busy() {
+        sleep(20).await;
+    }
 }
 
 /// The room and the listener load with the first setting changed in the Room panel, a
@@ -512,6 +538,7 @@ impl Drop for Aside {
 /// Ear pairs of speakers in several directions, from one run in the background.
 pub async fn capture_pairs(dirs: J, gains: J, rate: f64, progress: Option<Progress>) -> R {
     want_loaded().await;
+    settled().await;
     let _aside = Aside::new();
     let rates = id("ashSampleRateSelect");
     if rates.get("options").iter().any(|o| o.str("value").parse() == Ok(rate)) {
@@ -569,6 +596,7 @@ async fn own_listener(file: J) -> R<String> {
     data::use_own_listener(&sofa, &name);
     persist::keep_upload("userSofa", &file);
     surround::listener_changed();
+    changed();
     Ok(format!("Loaded local listener SOFA: {name}"))
 }
 
@@ -576,6 +604,7 @@ async fn own_room(file: J) -> R<String> {
     let name = file.str("name");
     data::use_own_room(&file, &name).await?;
     persist::keep_upload("customRoom", &file);
+    changed();
     Ok(format!("Loaded custom room IR: {name}"))
 }
 
@@ -585,6 +614,7 @@ async fn own_target(file: J) -> R<String> {
     persist::use_room_target(&npy, &name);
     persist::keep_upload("userRoomTarget", &file);
     id("ashRoomTargetSelect").set("value", "user");
+    changed();
     Ok(format!("Loaded user room target FIR: {name} ({} taps)", ash().get("userRoomTargetFir").len()))
 }
 
@@ -594,7 +624,20 @@ async fn own_sub(file: J) -> R<String> {
     persist::use_sub(&npy, &name);
     persist::keep_upload("userSub", &file);
     id("ashLfExtSelect").set("value", "user");
+    changed();
     Ok(format!("Loaded user LF-extension BRIR: {name} ({} smp/ch)", ash().get("userSubChs").idx(0).len()))
+}
+
+/// Export the BRIR of the settings shown: one still being generated is waited for.
+fn export_ir() {
+    if EXPORTING.replace(true) {
+        return;
+    }
+    spawn(async {
+        settled().await;
+        export_wav().await;
+        EXPORTING.set(false);
+    });
 }
 
 async fn export_wav() {
@@ -630,7 +673,13 @@ pub fn init() {
         }
     }
     id("ashSyncCatalogBtn").on("click", |_| data::sync());
-    id("ashSpaceCategorySelect").on("change", |_| data::fill_spaces());
+    id("ashSpaceCategorySelect").on("change", |_| {
+        let before = value_of("ashSpaceSelect");
+        data::fill_spaces();
+        if !before.is_empty() && before != value_of("ashSpaceSelect") && data::own_room().is_none() && !undo::restoring() {
+            persist::announce(&id("ashSpaceSelect"));
+        }
+    });
     id("ashSpaceSelect").on("change", move |_| if restoring() { data::sync_crossover() } else {
         data::forget_own_room();
         spawn(data::load_room());
@@ -640,7 +689,8 @@ pub fn init() {
         if wanted() {
             spawn(data::load_room());
         }
-        toast("Unloaded the room file. Generate uses the room chosen in the Room panel.", "info");
+        changed();
+        toast("Unloaded the room file. The BRIR uses the room chosen in the Room panel again.", "info");
     });
     id("ashListenerTypeSelect").on("change", |_| data::fill_datasets());
     id("ashDatasetSelect").on("change", |_| data::fill_listeners());
@@ -656,6 +706,7 @@ pub fn init() {
         id("ashLfAutoCheck").set("checked", false);
         text_of("ashLfXoverVal", &format!("{} Hz", value_of("ashLfXoverSlider")));
     });
+    id("ashLfAutoCheck").on("change", |_| data::sync_crossover());
     id("ashSpeakerAngleSelect").on("change", |_| {
         if let Ok(angle) = value_of("ashSpeakerAngleSelect").parse::<i32>() {
             id("ashFlAzimSelect").set("value", angle.to_string());
@@ -688,36 +739,26 @@ pub fn init() {
     upload("ashUserRoomTargetInput", "User room-target .npy", own_target);
     upload("ashUserSubInput", "User LF-extension .npy", own_sub);
 
-    let button = id("ashSynthesizeBtn");
-    for kind in ["pointerdown", "focus"] {
-        button.on_passive(kind, |_| prewarm());
-    }
-    button.on("click", |_| {
-        let early = EARLY.with_borrow(Option::is_some);
-        if ASKED.get() || (busy() && !early) {
-            return;
+    // Sliders and number fields announce a change when they are let go.
+    doc().on("change", |e| {
+        let el = e.get("target");
+        let name = el.str("id");
+        let shapes = (name.starts_with("ash") || name.starts_with("adv")) && el.str("type") != "file" && !NOT_IN_BRIR.contains(&name.as_str());
+        // The sample rate in the Files panel must not replace a loaded file.
+        let foreign = name == "ashSampleRateSelect" && !state().bool("brirProvenance");
+        if shapes && !foreign && !undo::restoring() {
+            changed();
         }
-        ASKED.set(true);
-        spawn(async {
-            generate_shown(Request::default()).await;
-            ASKED.set(false);
-        });
     });
-    for kind in ["input", "change"] {
-        doc().on(kind, |e| {
-            let el = e.get("target");
-            let name = el.str("id");
-            if (name.starts_with("ash") || name.starts_with("adv")) && el.str("type") != "file" && name != "advCorsProxy" {
-                schedule_early(80);
-            }
-        });
+    // "Export IR" in the Room panel and "BRIR WAV" in the Files panel.
+    for name in ["ashSynthesizeBtn", "ashExport4chBtn"] {
+        id(name).on("click", |_| export_ir());
     }
-    id("ashExport4chBtn").on("click", |_| spawn(export_wav()));
 
     expose_async("synthesizeAsh4chBrir", |[opts, ..]| async move {
         let dirs = opts.get("captureDirs");
         let request = Request {
-            early: opts.bool("early"),
+            auto: None,
             background: opts.bool("background"),
             capture: (dirs.len() > 0).then(|| (dirs, opts.get("capturePairGainsDb"))),
             progress: None,
@@ -735,5 +776,4 @@ pub fn init() {
         Ok(capture_pairs(dirs, gains, rate.num(), report).await?.into())
     });
     win().set("ashDatasetsWanted", NULL);
-    win().set("ashEarly", NULL);
 }

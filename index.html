@@ -21,9 +21,9 @@
   <meta name="twitter:image:alt" content="MyBRIR logo and name above the left and right speaker responses drawn over their target. High-performance Rust DSP engine." />
   <link rel="icon" type="image/png" sizes="512x512" href="media/favicon.png" />
   <link rel="apple-touch-icon" href="media/favicon.png" />
-  <link rel="modulepreload" data-app href="vendor/ui-core/ui-core.js?v=20261228-9" />
-  <link rel="preload" as="fetch" crossorigin href="vendor/ui-core/ui-core_bg.wasm?v=20261228-9" />
-  <link rel="stylesheet" href="css/tailwind.css?v=20261228-9" />
+  <link rel="modulepreload" data-app href="vendor/ui-core/ui-core.js?v=20261229-2" />
+  <link rel="preload" as="fetch" crossorigin href="vendor/ui-core/ui-core_bg.wasm?v=20261229-2" />
+  <link rel="stylesheet" href="css/tailwind.css?v=20261229-2" />
   
   
   <style>
@@ -1080,12 +1080,11 @@
     .props .lg-subcard, .props .lg-subcard > .space-y-3 { height: auto; }
     .props .lg-subcard + .lg-subcard { margin-top: 18px; }
 
-    /* Generate, then the previous and next room of the same type */
+    /* Export, then the previous and next room of the same type */
     .gen-row { display: grid; grid-template-columns: 4fr 1fr 1fr; gap: 6px; }
     .room-step { display: flex; align-items: center; justify-content: center; }
     .room-step::before { content: ""; width: 8px; height: 8px; border: solid currentColor; border-width: 2px 2px 0 0; transform: translateX(-2px) rotate(45deg); }
     #roomPrevBtn::before { transform: translateX(2px) rotate(-135deg); }
-    #ashSynthesizeBtn:disabled ~ .room-step { opacity: 0.5; pointer-events: none; }
 
     /* Track list (Files drawer) */
     #trackList li { display: flex; align-items: center; border-bottom: 1px solid var(--line); font-size: 12px; color: var(--text-secondary); }
@@ -1250,7 +1249,7 @@
         .strip { grid-area: 4 / 1; }
         .graph-stage > .bar, #canvasHelpPill, #emptyCanvasHint { display: none; }
         &:has(> #sideDrawer:not([hidden])) #graphLegend { display: none; }
-        /* Room home: the preview scrolls with the settings, Generate stays in reach */
+        /* Room home: the preview scrolls with the settings, Export stays in reach */
         > #sideDrawer:has([data-drawer-panel="room"]:not([hidden]) [data-room-panel="home"]:not([hidden])) {
           overflow: auto; overscroll-behavior: contain;
           .drawer-head { position: sticky; top: 0; z-index: 2; background: var(--bg-dark); }
@@ -2193,11 +2192,11 @@
           </div>
         </div>
         <div class="gen-row">
-          <button id="ashSynthesizeBtn" type="button" class="lg-btn lg-btn-emerald px-4 py-2.5 text-xs font-semibold flex items-center justify-center">
-            Generate IR
+          <button id="ashSynthesizeBtn" type="button" title="Save the BRIR of these settings as a 4-channel WAV (sample rate and format: Files → Save)" class="lg-btn lg-btn-emerald px-4 py-2.5 text-xs font-semibold flex items-center justify-center">
+            Export IR
           </button>
-          <button id="roomPrevBtn" type="button" class="lg-btn lg-btn-emerald room-step" aria-label="Generate the previous room of this type" title="Generate the previous room of this type"></button>
-          <button id="roomNextBtn" type="button" class="lg-btn lg-btn-emerald room-step" aria-label="Generate the next room of this type" title="Generate the next room of this type"></button>
+          <button id="roomPrevBtn" type="button" class="lg-btn lg-btn-emerald room-step" aria-label="Previous room of this type" title="Previous room of this type"></button>
+          <button id="roomNextBtn" type="button" class="lg-btn lg-btn-emerald room-step" aria-label="Next room of this type" title="Next room of this type"></button>
         </div>
       </div>
       <div data-drawer-panel="setup" class="drawer-foot" hidden>
@@ -3334,8 +3333,8 @@
   <script type="module">
     // The whole application is native/ui-core. The WASM's address has the version too,
     // so the service worker never pairs new glue with old WASM.
-    import init from "./vendor/ui-core/ui-core.js?v=20261228-9";
-    init({ module_or_path: "vendor/ui-core/ui-core_bg.wasm?v=20261228-9" });
+    import init from "./vendor/ui-core/ui-core.js?v=20261229-2";
+    init({ module_or_path: "vendor/ui-core/ui-core_bg.wasm?v=20261229-2" });
   </script>
   <script>
     // Disk app-shell cache (sw.js): repeat loads serve versioned scripts /

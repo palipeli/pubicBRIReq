@@ -1,7 +1,7 @@
 //! `window.__peqBridge`: the shared state for the islands (peq, graph, live, preset
 //! library, player, recorder).
 
-use super::{ash_synth, cores, engine::audio_el, export, state::sample_rate};
+use super::{cores, engine::audio_el, export, state::sample_rate};
 use crate::js::*;
 
 pub fn init() {
@@ -16,7 +16,6 @@ pub fn init() {
     give("getLiveState", || win().get("liveRoutingState"));
     give("getAudioEngine", engine);
     give("getAudioEl", audio_el);
-    give("isAshGenerating", || ash_synth::busy().into());
     give("getAssetVersion", || cores::version().into());
     give("getEqDragState", || win().get("eqDragState"));
     give("getHoveredEqHandle", || win().get("hoveredEqHandle"));
