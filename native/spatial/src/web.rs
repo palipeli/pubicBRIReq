@@ -15,7 +15,8 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::{spawn_local, JsFuture};
 use web_sys::{DedicatedWorkerGlobalScope, File, FileReaderSync, MessageEvent, MessagePort};
 
-use crate::fold::{Fold, SPEAKERS};
+use crate::fold::Fold;
+use crate::layouts;
 use crate::media::{self, Media, Source};
 use crate::player::{Decoder, Frame, Player, BLOCK, FRAMES};
 use crate::tape::Tape;
@@ -108,16 +109,9 @@ struct OpenJoc {
     memory: WebAssembly::Memory,
 }
 
-/// Slots (`fold::SPEAKERS` order) of the decoder's channels, by its layout code.
+/// Universe slots of the decoder's channels, by its layout code.
 fn slots(layout: u32) -> Option<Vec<usize>> {
-    Some(match layout {
-        0 => vec![0, 1, 2, 3, 4, 5],
-        1 => vec![0, 1, 2, 3, 6, 7, 4, 5],
-        2 => vec![0, 1, 2, 3, 4, 5, 8, 9, 10, 11],
-        3 => vec![0, 1, 2, 3, 6, 7, 4, 5, 8, 9, 10, 11],
-        6 => vec![0, 1],
-        _ => return None,
-    })
+    layouts::by_code(layout).map(|l| l.channels.iter().map(|&u| u as usize).collect())
 }
 
 impl OpenJoc {
@@ -296,6 +290,8 @@ struct Worker {
     port: Option<MessagePort>,
     player: Option<Player<OpenJoc>>,
     rate: u32,
+    /// OpenJOC layout code of the open track.
+    layout: u32,
     free: Vec<Float32Array>,
     /// What each block with the audio thread shows, by seek.
     sent: VecDeque<(u32, [Frame; FRAMES])>,
@@ -319,20 +315,34 @@ fn deliver(port: &MessagePort, piece: [&[f32]; 2]) {
 
 thread_local!(static WORKER: RefCell<Worker> = RefCell::default());
 
-fn gains(message: &JsValue) -> [f32; SPEAKERS] {
+fn gains(message: &JsValue) -> Vec<f32> {
     let values = Array::from(&get(message, "gains"));
-    std::array::from_fn(|i| values.get(i as u32).as_f64().unwrap_or(0.0) as f32)
+    (0..values.length()).map(|i| values.get(i).as_f64().unwrap_or(0.0) as f32).collect()
 }
 
-fn fold(message: &JsValue, rate: u32) -> Result<Fold, JsValue> {
+fn fold(message: &JsValue, rate: u32, code: u32) -> Result<Fold, JsValue> {
     let irs = Float32Array::from(get(message, "irs"));
     if number(message, "irRate") as u32 != rate {
         return Err("The speaker set has another sample rate than the track.".into());
     }
+    let layout = layouts::by_code(code).ok_or("Unknown speaker layout.")?;
+    let count = layout.channels.len();
     let samples = irs.length() as usize;
-    Ok(Fold::read(BLOCK, f64::from(rate), samples, samples / (2 * SPEAKERS), |at, pair| {
-        irs.subarray(at as u32, (at + pair.len()) as u32).copy_to(pair);
-    })?)
+    if samples % (2 * count) != 0 {
+        return Err("The speaker set has the wrong number of channels.".into());
+    }
+    Ok(Fold::read(
+        BLOCK,
+        f64::from(rate),
+        samples,
+        samples / (2 * count),
+        count,
+        layout.fold_centre(),
+        &layout.fold_lfes(),
+        |at, pair| {
+            irs.subarray(at as u32, (at + pair.len()) as u32).copy_to(pair);
+        },
+    )?)
 }
 
 impl Worker {
@@ -466,13 +476,20 @@ impl Worker {
         let units = media.units.len();
         let decoder = OpenJoc::new(exports, disk, media.units, &get(message, "config").unchecked_into())?;
         self.rate = media.rate;
+        self.layout = Array::from(&get(message, "config")).get(1).as_f64().unwrap_or(-1.0) as u32;
         let output_rate = number(message, "rate") as u32;
         if self.tape.as_ref().is_some_and(|(_, rate, _)| *rate != output_rate) {
             // A file has one sample rate.
             self.end_tape();
         }
-        let mut player =
-            Player::new(decoder, units, media.rate, output_rate, fold(message, media.rate)?, gains(message));
+        let mut player = Player::new(
+            decoder,
+            units,
+            media.rate,
+            output_rate,
+            fold(message, media.rate, self.layout)?,
+            gains(message),
+        );
         player.seek(number(message, "at"))?;
         self.flush();
         self.player = Some(player);
@@ -497,11 +514,11 @@ impl Worker {
         match get(message, "cmd").as_string().as_deref() {
             Some("gains") => {
                 if let Some(p) = &mut self.player {
-                    p.set_gains(gains(message));
+                    p.set_gains(&gains(message));
                 }
             }
             Some("irs") if self.player.is_some() => {
-                let fold = fold(message, self.rate)?;
+                let fold = fold(message, self.rate, self.layout)?;
                 if let Some(p) = &mut self.player {
                     p.set_fold(fold);
                 }

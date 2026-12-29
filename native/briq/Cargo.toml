@@ -13,10 +13,9 @@ default = ["ffi"]
 # The flat extern "C" surface and the allocator of the standalone binary. Off when
 # another crate (ui-core) links this one as a library.
 ffi = []
-wasm_simd = ["rustfft/wasm_simd"]
+wasm_simd = []
 
 [dependencies]
-rustfft.workspace = true
 wide.workspace = true
 serde_json.workspace = true
 

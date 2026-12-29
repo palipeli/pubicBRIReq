@@ -81,7 +81,7 @@ def main():
                 blinks = lambda: page.evaluate("""async () => {
                     const dot = document.querySelector('#uiTabBtn-live .live-dot'), seen = new Set();
                     for (let i = 0; i < 30; i++) { seen.add(dot.style.opacity); await new Promise(r => setTimeout(r, 40)); }
-                    return seen.has('0') && seen.has('1');
+                    return seen.has('0') && [...seen].some((v) => v > 0.99);
                 }""")
                 check(f"{path}: dot blinks for processing", dot() == "processing" and blinks(), dot())
                 page.click("#recToggleBtn")

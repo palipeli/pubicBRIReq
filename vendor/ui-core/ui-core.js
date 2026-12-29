@@ -1977,6 +1977,14 @@ function __wbg_get_imports() {
             var v0 = getCachedStringFromWasm0(arg1, arg2);
             arg0.removeEventListener(v0, arg3);
         }, arguments); },
+        __wbg_removeProperty_6f4bb7cb64ab039a: function() { return handleError(function (arg0, arg1, arg2, arg3) {
+            var v0 = getCachedStringFromWasm0(arg2, arg3);
+            const ret = arg1.removeProperty(v0);
+            const ptr2 = passStringToWasm0(ret, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len2 = WASM_VECTOR_LEN;
+            getDataViewMemory0().setInt32((arg0 >>> 0) + 4 * 1, len2, true);
+            getDataViewMemory0().setInt32((arg0 >>> 0) + 4 * 0, ptr2, true);
+        }, arguments); },
         __wbg_remove_0f9eede5c701ab25: function() { return handleError(function (arg0, arg1, arg2) {
             var v0 = getCachedStringFromWasm0(arg1, arg2);
             arg0.remove(v0);
@@ -2018,6 +2026,9 @@ function __wbg_get_imports() {
         }, arguments); },
         __wbg_room_pair_5ce4ad497b5b8fe1: function() { return handleError(function (arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12, arg13) {
             arg0.room_pair(arg1 >>> 0, arg2 >>> 0, arg3 >>> 0, arg4 >>> 0, arg5 >>> 0, arg6 >>> 0, arg7, arg8 >>> 0, arg9 >>> 0, arg10, arg11 >>> 0, arg12 >>> 0, arg13 >>> 0);
+        }, arguments); },
+        __wbg_rotate_17269d3f51cbd301: function() { return handleError(function (arg0, arg1) {
+            arg0.rotate(arg1);
         }, arguments); },
         __wbg_roundRect_89802841d73deddd: function() { return handleError(function (arg0, arg1, arg2, arg3, arg4, arg5) {
             arg0.roundRect(arg1, arg2, arg3, arg4, arg5);
@@ -2194,6 +2205,10 @@ function __wbg_get_imports() {
         },
         __wbg_set_lastMeterTs_f093ab679d4df323: function(arg0, arg1) {
             arg0.lastMeterTs = arg1;
+        },
+        __wbg_set_lineCap_0bd7979a34c423bf: function(arg0, arg1, arg2) {
+            var v0 = getCachedStringFromWasm0(arg1, arg2);
+            arg0.lineCap = v0;
         },
         __wbg_set_lineWidth_70f6b7a2138d3d4b: function(arg0, arg1) {
             arg0.lineWidth = arg1;

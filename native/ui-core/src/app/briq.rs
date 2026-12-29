@@ -585,6 +585,15 @@ pub async fn build(ctx: &J, preset: Option<J>, source: Option<Source>, options: 
     Ok(Branch { input: node.js.clone(), node, output, nodes, summary, ir, raw, ctx: ctx.clone(), js })
 }
 
+/// The output limiter: the same as a DynamicsCompressorNode with these settings.
+pub async fn limiter(ctx: &J) -> R<Rc<Node>> {
+    let parameters = json!({ "threshold": -0.5, "ratio": 20, "attack": 0.001, "release": 0.06 });
+    let node = Node::new(ctx, vec![json!({ "id": "limiter", "type": "Limiter", "parameters": parameters })], &NULL).await?;
+    // One channel is for both sides.
+    node.js.set("channelInterpretation", "speakers");
+    Ok(node)
+}
+
 /// Render a decoded track through the chain, aligned to the track.
 pub async fn render_offline(track: &J, preset: Option<J>, source: Option<Source>) -> R {
     let s = state();
@@ -629,6 +638,7 @@ pub fn init() {
         });
         Ok(render_offline(&track, preset.opt(), source).await?.into())
     });
+    expose_async("briqLimiter", |[ctx, ..]| async move { Ok(limiter(&ctx).await?.js.clone().into()) });
     expose_async("buildBriqIr", |[rate, source, ..]| async move {
         Ok(impulse_response(rate.num(), Source::read(&source).as_ref()).await?.into())
     });

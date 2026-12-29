@@ -23,6 +23,11 @@ thread_local! {
     /// One callback for all ticks, not a new one for each.
     static TICK_CALL: Closure<dyn FnMut()> = Closure::wrap(Box::new(tick) as Box<dyn FnMut()>);
     static TICKING: Cell<bool> = const { Cell::new(false) };
+    /// The core's limiter, once it has taken over.
+    static LIMITER: RefCell<Option<Rc<briq::Node>>> = const { RefCell::new(None) };
+    static LIMITER_COMING: Cell<bool> = const { Cell::new(false) };
+    /// Counts the changes of the output's wiring.
+    static WIRED: Cell<u32> = const { Cell::new(0) };
     static METER: Cell<Meter> = const { Cell::new(Meter { was_playing: false, spectrum: false, last: 0.0, audible: 0.0, text: 0.0 }) };
 }
 
@@ -113,15 +118,85 @@ pub fn sync_meter_tap() {
     e.set("meterTapConnected", want);
 }
 
+fn browser_limiter(ctx: &J) -> J {
+    let limiter = ctx.call("createDynamicsCompressor", &[]);
+    for (name, value) in [("threshold", -0.5), ("knee", 0.0), ("ratio", 20.0), ("attack", 0.001), ("release", 0.06)] {
+        limiter.get(name).set("value", value);
+    }
+    limiter
+}
+
+fn call_own_limiter() {
+    if engine().bool("limiterEnabled") && LIMITER.with_borrow(Option::is_none) && !LIMITER_COMING.replace(true) {
+        spawn(own_limiter());
+    }
+}
+
+/// The browser's limiter acts at once, but costs as much as half the effects. The core's
+/// own gives the same sound: it runs along unheard until its look-ahead and its gain are
+/// those of the other, and then takes its place.
+async fn own_limiter() {
+    const ALONG_MS: u32 = 1000;
+    let Some(ctx) = ctx() else { return LIMITER_COMING.set(false) };
+    let turn = WIRED.get();
+    let node = match briq::limiter(&ctx).await {
+        Ok(node) => node,
+        Err(e) => {
+            LIMITER_COMING.set(false);
+            return super::toast::show(&format!("The browser's limiter stays on: {}", message(&e)), "warn", Some("limiterToast"));
+        }
+    };
+    let again = |node: Rc<briq::Node>| {
+        node.close();
+        LIMITER_COMING.set(false);
+        call_own_limiter();
+    };
+    if turn != WIRED.get() {
+        return again(node);
+    }
+    let unheard = ctx.call("createGain", &[]);
+    unheard.get("gain").set("value", 0.0);
+    engine().get("outputGainNode").call("connect", args![&node.js]);
+    node.js.call("connect", args![&unheard]);
+    unheard.call("connect", args![ctx.get("destination")]);
+    after(ALONG_MS, move || {
+        unheard.call("disconnect", &[]);
+        if turn != WIRED.get() {
+            return again(node);
+        }
+        node.js.call("disconnect", &[]);
+        let e = engine();
+        e.get("limiterNode").call("disconnect", &[]);
+        e.set("limiterNode", &node.js);
+        LIMITER.set(Some(node));
+        LIMITER_COMING.set(false);
+        wire_output();
+    });
+}
+
+fn close_limiter() {
+    if let Some(own) = LIMITER.take() {
+        own.close();
+    }
+    engine().set("limiterNode", NULL);
+}
+
 pub fn wire_output() {
     let e = engine();
     let Some(ctx) = ctx() else { return };
-    let (gain, limiter) = (e.get("outputGainNode"), e.get("limiterNode"));
+    let gain = e.get("outputGainNode");
     gain.call("disconnect", &[]);
-    limiter.call("disconnect", &[]);
+    e.get("limiterNode").call("disconnect", &[]);
     e.set("fftTapConnected", false);
+    WIRED.set(WIRED.get() + 1);
     if e.bool("limiterEnabled") {
-        gain.call("connect", args![&limiter]);
+        if !e.get("limiterNode").truthy() {
+            e.set("limiterNode", browser_limiter(&ctx));
+        }
+        gain.call("connect", args![e.get("limiterNode")]);
+        call_own_limiter();
+    } else {
+        close_limiter();
     }
     let out = final_output(&e);
     out.call("connect", args![ctx.get("destination")]);
@@ -195,11 +270,6 @@ pub fn ensure() -> R {
     let binaural = gain("binauralBus", 1.0);
     let (dry, dsp) = (gain("dryBypassGain", 1.0 - on), gain("dspMasterGain", on));
     let out = gain("outputGainNode", if e.bool("muted") { 0.0 } else { db_gain(e.f64("outputGainDb")) });
-    let limiter = ctx.call("createDynamicsCompressor", &[]);
-    for (name, value) in [("threshold", -0.5), ("knee", 0.0), ("ratio", 20.0), ("attack", 0.001), ("release", 0.06)] {
-        limiter.get(name).set("value", value);
-    }
-    e.set("limiterNode", limiter);
     e.set("meterSplitter", ctx.call("createChannelSplitter", args![2]));
     for (name, size) in [("analyserL", 1024), ("analyserR", 1024), ("fftAnalyser", 8192)] {
         let a = ctx.call("createAnalyser", &[]);
@@ -232,6 +302,8 @@ pub async fn recreate() -> R {
     for branch in [MAIN.take(), BINAURAL.take()].into_iter().flatten() {
         branch.dispose();
     }
+    close_limiter();
+    WIRED.set(WIRED.get() + 1);
     if let Some(old) = ctx().filter(|c| c.str("state") != "closed") {
         // A stuck renderer must not hold this up.
         let close = Box::pin(async move { old.ask("close", &[]).await });
@@ -431,6 +503,7 @@ fn tick() {
             id("liveClipLed").set("className", format!("{CLIPPED} cursor-pointer"));
         }
     }
+    meters::turn_icon(hidden);
     live::meter_tick(at, repaint);
     if playing {
         live::detect_wedge(at);

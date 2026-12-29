@@ -25,6 +25,7 @@ const OP_MUTE: u32 = 8;
 const OP_POLARITY: u32 = 9;
 const OP_DELAY: u32 = 10;
 const OP_TIME_ALIGN: u32 = 11;
+const OP_LIMITER: u32 = 14;
 
 const PEQ_TYPE_INDEX: [&str; 8] = ["pk", "lp", "hp", "ls", "hs", "bp", "no", "ap"];
 
@@ -222,6 +223,12 @@ pub fn compile_program(
             Some("Mute") => push_op!(OP_MUTE, ch, Vec::new()),
             Some("PolarityInversion") => push_op!(OP_POLARITY, ch, Vec::new()),
             Some("TimeAlignment") => push_op!(OP_TIME_ALIGN, ch, vec![clamp(num(p.get("delay"), 0.0), 0.0, 500.0)]),
+            Some("Limiter") => push_op!(OP_LIMITER, ch, vec![
+                clamp(num(p.get("threshold"), -0.5), -100.0, 0.0),
+                clamp(num(p.get("ratio"), 20.0), 1.0, 20.0),
+                clamp(num(p.get("attack"), 0.001), 0.0, 1.0),
+                clamp(num(p.get("release"), 0.06), 0.0, 1.0),
+            ]),
             Some("IRReverb") => {
                 let cm = p.get("channelMode").and_then(Value::as_str).unwrap_or("automatic");
                 if cm == "matrix" {

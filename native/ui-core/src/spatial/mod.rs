@@ -21,8 +21,8 @@ use model::{Library, RoomSet, Settings, Tags, SPEAKERS};
 use scene::{Dot, Scene, View};
 
 const LIBRARY_KEY: &str = "spatialLibraryV1";
-const ROOM_KEY: &str = "spatialBrirV1";
-const HRIR_KEY: &str = "spatialHrirV1";
+const ROOM_KEY: &str = "spatialBrirV2";
+const HRIR_KEY: &str = "spatialHrirV2";
 /// Streams are 48 kHz in practice; the worker refuses a set at another rate.
 const RATE: f64 = 48000.0;
 /// A paused player gives its memory back after this long.
@@ -136,6 +136,53 @@ fn object(fields: &[(&str, JsValue)]) -> JsValue {
 
 fn numbers(values: &[f64]) -> JsValue {
     values.iter().map(|v| JsValue::from_f64(*v)).collect::<Array>().into()
+}
+
+/// Pairs of a set generated for `src`, reordered for `dst` by universe slot
+/// (an LFE takes the centre pair). `None` when `src` lacks a slot `dst`
+/// needs. Sets stay in JS arrays: up to 27 MB that this module's memory, which
+/// never shrinks, would keep for good.
+fn remap_set(data: &Float32Array, src: &'static briq_surround::layouts::Layout, dst: &'static briq_surround::layouts::Layout) -> Option<Float32Array> {
+    let taps = data.length() / (src.channels.len() * 2) as u32;
+    if taps == 0 || data.length() != src.channels.len() as u32 * 2 * taps {
+        return None;
+    }
+    if src.code == dst.code {
+        return Some(data.clone());
+    }
+    let out = Float32Array::new_with_length(dst.channels.len() as u32 * 2 * taps);
+    for (to, &u) in dst.channels.iter().enumerate() {
+        let slot = u as usize;
+        let want = if briq_surround::layouts::is_lfe(slot) {
+            briq_surround::layouts::CENTRE
+        } else {
+            slot
+        };
+        let at = src.channels.iter().position(|&s| s as usize == want)? as u32;
+        out.set(&data.subarray(at * 2 * taps, (at + 1) * 2 * taps), to as u32 * 2 * taps);
+    }
+    Some(out)
+}
+
+/// Names of the layout's speakers without sound in `set`.
+fn silent_in(set: &Float32Array, channels: &[u8]) -> Vec<&'static str> {
+    let pair = set.length() / channels.len().max(1) as u32;
+    let mut part = vec![0.0f32; 4096];
+    model::silent_speakers(channels, |channel| {
+        let (mut at, end) = (channel as u32 * pair, (channel as u32 + 1) * pair);
+        while at < end {
+            let n = (end - at).min(part.len() as u32);
+            let part = &mut part[..n as usize];
+            set.subarray(at, at + n).copy_to(part);
+            let energy: f64 = part.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+            // Enough to know that it sounds.
+            if energy > 1e-20 {
+                return energy;
+            }
+            at += n;
+        }
+        0.0
+    })
 }
 
 impl Spatial {
@@ -325,6 +372,11 @@ impl Spatial {
 
     fn render_settings(&self) {
         let s = self.settings.borrow();
+        let fed = model::layout(&s.layout).1;
+        // A speaker the chosen layout does not feed is not shown or picked.
+        if !fed.contains(&(self.selected.get() as u8)) {
+            self.selected.set(fed.first().copied().unwrap_or(0) as usize);
+        }
         for (id, value) in [
             ("spatialLayoutSelect", s.layout.clone()),
             ("spatialPreampInput", s.preamp_db.to_string()),
@@ -347,13 +399,16 @@ impl Spatial {
         self.set_class("spatialClearSoloBtn", "hidden", !s.any_solo());
         self.set_text("spatialSelSpk", SPEAKERS[self.selected.get()]);
         self.pressed("spatialObjectsBtn", s.show_objects);
-        let fed = model::layout(&s.layout).1;
         for (slot, name) in SPEAKERS.iter().enumerate() {
             let channel = s.channel(slot);
-            let dim = if !fed.contains(&slot) { "0.25" } else if s.audible(slot) { "1" } else { "0.5" };
-            // Its name in the room and its row in Details
+            let shown = fed.contains(&(slot as u8));
+            let dim = if s.audible(slot) { "1" } else { "0.5" };
+            // Its name in the room and its row in Details; speakers the
+            // chosen layout does not feed are not displayed at all.
             for el in ["Spk", "Lvl"].into_iter().filter_map(|kind| self.el(&format!("spatial{kind}-{name}"))) {
-                let _ = el.unchecked_ref::<HtmlElement>().style().set_property("opacity", dim);
+                let style = el.unchecked_ref::<HtmlElement>().style();
+                let _ = style.set_property("display", if shown { "" } else { "none" });
+                let _ = style.set_property("opacity", dim);
                 let _ = el.class_list().toggle_with_force("selected", slot == self.selected.get());
                 for (kind, on, class) in [("solo", channel.solo, "lg-btn-sky"), ("mute", channel.muted, "lg-btn-rose")] {
                     if let Ok(Some(button)) = el.query_selector(&format!("[data-spatial=\"{kind}\"]")) {
@@ -364,7 +419,11 @@ impl Spatial {
             }
         }
         if let Some(scene) = self.scene.borrow_mut().as_mut() {
-            scene.set_speakers(std::array::from_fn(|i| fed.contains(&i)), std::array::from_fn(|i| s.audible(i)), self.selected.get());
+            scene.set_speakers(
+                std::array::from_fn(|i| fed.contains(&(i as u8))),
+                std::array::from_fn(|i| s.audible(i)),
+                self.selected.get(),
+            );
             scene.draw();
         }
         drop(s);
@@ -433,28 +492,51 @@ impl Spatial {
 // Speaker sets -----------------------------------------------------------
 
 impl Spatial {
-    /// Impulse responses for the fold, left and right ear of every speaker.
+    /// Impulse responses for the fold, left and right ear of every channel
+    /// of the current layout, in decoder order.
     async fn speaker_set(&self) -> Result<JsValue, JsValue> {
-        if let Some(meta) = self.room_set() {
+        let layout_name = self.settings.borrow().layout.clone();
+        let layout = briq_surround::layouts::by_name(&layout_name)
+            .or_else(|| briq_surround::layouts::by_name("7.1.4"))
+            .ok_or("Unknown speaker layout.")?;
+        let count = layout.channels.len();
+        // A room set generated for this layout, or for a layout whose pairs
+        // cover this one's slots, plays without generating again. Sets saved
+        // before layouts had their own sets (`layout` empty) are not reused.
+        if let Some(meta) = self.room_set().filter(|m| !m.layout.is_empty()) {
             let saved = self.wait("persistIdbGet", &["kv".into(), ROOM_KEY.into()]).await?;
-            if dom::str_prop(&saved, "key") == meta.key {
-                return self.resampled(&Float32Array::new(&reflect_get(&saved, "data")), number(&saved, "fs")).await;
+            if dom::str_prop(&saved, "key") != meta.key {
+                return Err(format!("The room set for {} is no longer in the browser's storage. Generate it again.", meta.space_id).into());
             }
-            return Err(format!("The room set for {} is no longer in the browser's storage. Generate it again.", meta.space_id).into());
+            let fs = number(&saved, "fs");
+            let data = Float32Array::new(&reflect_get(&saved, "data"));
+            let src = briq_surround::layouts::by_name(&meta.layout);
+            let pairs = src.and_then(|src| remap_set(&data, src, layout));
+            if let Some(pairs) = pairs {
+                let silent = silent_in(&pairs, layout.channels);
+                if !silent.is_empty() {
+                    return Err(format!(
+                        "The saved room set has no sound for {}. Generate the room set again.",
+                        silent.join(", ")
+                    )
+                    .into());
+                }
+                return self.resampled(&pairs, fs, count).await;
+            }
         }
-        // The twelve pairs are kept, so that a known listener needs none of the
+        // The layout's pairs are kept, so that a known listener needs none of the
         // room and listener data. An uploaded file may change under its name.
         let value = |id: &str| self.el(id).map(|e| dom::str_prop(&e, "value")).unwrap_or_default();
         let kind = value("ashListenerTypeSelect");
         let uploaded = kind == "user_sofa";
-        let key = format!("{kind}|{}|{}", value("ashListenerSelect"), value("ashDirCorrectionSelect"));
+        let key = format!("{kind}|{}|{}|{}", value("ashListenerSelect"), value("ashDirCorrectionSelect"), layout.name);
         let known = self.pairs.borrow().as_ref().filter(|p| !uploaded && p.0 == key).map(|p| p.1.clone());
         let pairs = match known {
             Some(pairs) => pairs,
             None => {
                 let saved = self.wait("persistIdbGet", &["kv".into(), HRIR_KEY.into()]).await.unwrap_or(JsValue::NULL);
                 let found = !uploaded && dom::str_prop(&saved, "key") == key;
-                let pairs = if found { Float32Array::new(&reflect_get(&saved, "data")).to_vec() } else { self.read_pairs().await? };
+                let pairs = if found { Float32Array::new(&reflect_get(&saved, "data")).to_vec() } else { self.read_pairs(layout).await? };
                 if !found && !uploaded {
                     let data = Float32Array::from(&pairs[..]).buffer();
                     let record = object(&[("key", key.as_str().into()), ("data", data.into())]);
@@ -464,31 +546,46 @@ impl Spatial {
                 pairs
             }
         };
-        self.resampled(&Float32Array::from(&pairs[..]), 44100.0).await
+        self.resampled(&Float32Array::from(&pairs[..]), 44100.0, count).await
     }
 
-    /// The listener's HRIRs in the twelve directions, from the grid that
-    /// Virtual Surround uses too.
-    async fn read_pairs(&self) -> Result<Vec<f32>, JsValue> {
+    /// The listener's HRIRs at the layout's directions, expanded to decoder
+    /// order: an LFE shares the centre's pair.
+    async fn read_pairs(&self, layout: &'static briq_surround::layouts::Layout) -> Result<Vec<f32>, JsValue> {
         self.status("Preparing the listener's HRIRs…");
-        let pairs = crate::app::surround::hrirs(&model::DIRECTIONS).await?.to_vec();
-        Ok(pairs)
+        let full = layout.full_range();
+        let dirs: Vec<(f64, f64)> = full.iter().map(|&u| model::DIRECTIONS[u]).collect();
+        let pairs = crate::app::surround::hrirs(&dirs).await?.to_vec();
+        let taps = pairs.len() / (full.len() * 2);
+        let centre_at = full.iter().position(|&u| u == briq_surround::layouts::CENTRE).unwrap_or(0);
+        let mut out = Vec::with_capacity(layout.channels.len() * 2 * taps);
+        for &u in layout.channels {
+            let slot = u as usize;
+            let src = if briq_surround::layouts::is_lfe(slot) {
+                centre_at
+            } else {
+                full.iter().position(|&x| x == slot).unwrap_or(0)
+            };
+            out.extend_from_slice(&pairs[src * 2 * taps..][..2 * taps]);
+        }
+        Ok(out)
     }
 
-    async fn resampled(&self, set: &Float32Array, from: f64) -> Result<JsValue, JsValue> {
+    async fn resampled(&self, set: &Float32Array, from: f64, count: usize) -> Result<JsValue, JsValue> {
         if from == RATE {
             return Ok(set.clone().into());
         }
         self.wait("initAshMainCore", &[]).await?;
-        let taps = set.length() / 24;
-        let out: Vec<Float32Array> = (0..24)
+        let paths = 2 * count;
+        let taps = set.length() / paths as u32;
+        let out: Vec<Float32Array> = (0..paths as u32)
             .map(|i| self.call("resampleExactMainWasm", &[set.subarray(i * taps, (i + 1) * taps).into(), from.into(), RATE.into()]))
             .filter_map(|r| r.dyn_into().ok())
             .collect();
-        let Some(first) = out.first().filter(|_| out.len() == 24) else {
+        let Some(first) = out.first().filter(|_| out.len() == paths) else {
             return Err("The speaker set could not be resampled.".into());
         };
-        let all = Float32Array::new_with_length(first.length() * 24);
+        let all = Float32Array::new_with_length(first.length() * paths as u32);
         out.iter().enumerate().for_each(|(i, r)| all.set(r, i as u32 * first.length()));
         Ok(all.into())
     }
@@ -551,24 +648,33 @@ impl Spatial {
 
     async fn synthesize(self: &Rc<Self>) -> Result<RoomSet, JsValue> {
         let space_id = self.room();
-        let ids: Vec<usize> = (0..12).filter(|s| *s != model::LFE).collect();
+        let layout_name = self.settings.borrow().layout.clone();
+        let layout = briq_surround::layouts::by_name(&layout_name)
+            .or_else(|| briq_surround::layouts::by_name("7.1.4"))
+            .ok_or("Unknown speaker layout.")?;
+        let ids = layout.full_range();
         let directions: Array = ids
             .iter()
-            .map(|s| model::DIRECTIONS[*s])
-            .map(|(az, el)| object(&[("azimDeg", (-az).rem_euclid(360.0).into()), ("elevDeg", el.into())]))
+            .map(|s| model::synth_direction(*s))
+            .map(|(az, el)| object(&[("azimDeg", az.into()), ("elevDeg", el.into())]))
             .collect();
         let a = self.clone();
         // Storing the set is the last step.
         let on_progress = Closure::<dyn FnMut(JsValue, JsValue)>::new(move |share: JsValue, label: JsValue| {
             a.progress(share.as_f64().unwrap_or(0.0) * 0.92, &label.as_string().unwrap_or_default());
         });
-        let args = [directions.into(), numbers(&[0.0; 11]), RATE.into(), on_progress.as_ref().clone()];
+        let args = [directions.into(), numbers(&vec![0.0; ids.len()]), RATE.into(), on_progress.as_ref().clone()];
         let capture = self.wait("captureSpeakerPairs", &args).await?;
         let pairs = Array::from(&reflect_get(&capture, "pairs"));
         let mut paths = Vec::new();
-        for slot in 0..12 {
-            // The subwoofer shares the centre's response.
-            let from = ids.iter().position(|s| *s == if slot == model::LFE { 2 } else { slot }).unwrap_or(0);
+        for &u in layout.channels {
+            // A subwoofer shares the centre's response.
+            let slot = if briq_surround::layouts::is_lfe(u as usize) {
+                briq_surround::layouts::CENTRE
+            } else {
+                u as usize
+            };
+            let from = ids.iter().position(|s| *s == slot).unwrap_or(0);
             let pair = Array::from(&pairs.get(from as u32));
             paths.extend([Float32Array::new(&pair.get(0)), Float32Array::new(&pair.get(1))]);
         }
@@ -576,15 +682,26 @@ impl Spatial {
         if taps < 16 {
             return Err("the synthesis returned no responses".into());
         }
-        let all = Float32Array::new_with_length(24 * taps);
+        let all = Float32Array::new_with_length(paths.len() as u32 * taps);
         paths.iter().enumerate().for_each(|(i, p)| all.set(&p.subarray(0, taps), i as u32 * taps));
+        // A direction outside the post grid exports as silence; never store
+        // a set the fold would have to refuse.
+        let silent = silent_in(&all, layout.channels);
+        if !silent.is_empty() {
+            return Err(format!(
+                "The synthesis returned no sound for {}. Set Spatial Resolution to High in the Room panel's Advanced settings and generate again.",
+                silent.join(", ")
+            )
+            .into());
+        }
         let listener = reflect_get(&self.bridge("getAshState", &[]), "loadedListenerSofa");
         let meta = RoomSet {
-            key: format!("{space_id}|{:.0}", js_sys::Date::now()),
+            key: format!("{space_id}|{}|{:.0}", layout.name, js_sys::Date::now()),
             fs: number(&capture, "fs"),
             taps: f64::from(taps),
             listener_name: dom::str_prop(&listener, "name"),
             space_id,
+            layout: layout.name.to_string(),
         };
         let record = object(&[("key", meta.key.as_str().into()), ("fs", meta.fs.into()), ("taps", meta.taps.into()), ("data", all.buffer().into())]);
         self.wait("persistIdbPut", &["kv".into(), ROOM_KEY.into(), record]).await?;
@@ -1574,7 +1691,11 @@ impl Spatial {
         if !scene.shown() {
             return;
         }
+        let fed = self.settings.borrow().fed_slots();
         for (slot, name) in SPEAKERS.iter().enumerate() {
+            if !fed.contains(&slot) {
+                continue;
+            }
             let Some(el) = self.el(&format!("spatialSpk-{name}")) else { continue };
             let p = scene.view.label(slot);
             let style = el.unchecked_ref::<HtmlElement>().style();
@@ -1634,7 +1755,13 @@ impl Spatial {
             a.clear_scene();
         });
         let all = |id: &str, set: fn(&mut model::Channel)| {
-            self.click(id, move |a| a.edit(|s| (0..12).for_each(|i| s.edit_channel(i, set))));
+            self.click(id, move |a| {
+                a.edit(|s| {
+                    for slot in s.fed_slots() {
+                        s.edit_channel(slot, set);
+                    }
+                })
+            });
         };
         all("spatialMuteAllBtn", |c| c.muted = true);
         all("spatialUnmuteAllBtn", |c| c.muted = false);
@@ -1728,6 +1855,9 @@ impl Spatial {
 
     /// Highlight a speaker in the room and among the levels; `open` shows the levels.
     fn select_speaker(&self, slot: usize, open: bool) {
+        if !self.settings.borrow().fed_slots().contains(&slot) {
+            return;
+        }
         self.selected.set(slot);
         self.render_settings();
         if let (true, Ok(Some(button))) = (open, self.doc.query_selector("[data-drawer=\"spatial-details\"][aria-expanded=\"false\"]")) {
@@ -1797,7 +1927,7 @@ impl Spatial {
             // A click
             let corner = s.get_bounding_client_rect();
             let (x, y) = (at_x - corner.left() - f64::from(s.client_left()), at_y - corner.top() - f64::from(s.client_top()));
-            let hit = a.scene.borrow().as_ref().and_then(|scene| scene::speaker_at(&scene.view, x, y));
+            let hit = a.scene.borrow().as_ref().and_then(|scene| scene.hit(x, y));
             if let Some(slot) = hit {
                 a.select_speaker(slot, true);
             }

@@ -287,12 +287,28 @@ async fn hrir_grid() -> R<Float32Array> {
 }
 
 /// HRIR pairs at 44.1 kHz for directions (signed azimuth, elevation), back to back.
+/// An elevation above the grid's top row (the overhead speaker of 22.2)
+/// takes the azimuth average of that row: overhead there is no azimuth.
 pub async fn hrirs(directions: &[(f64, f64)]) -> R<Float32Array> {
     let grid = hrir_grid().await?;
     let out = Float32Array::new_with_length((directions.len() * 2 * HRIR_TAPS) as u32);
     let pair = 2 * HRIR_TAPS as u32;
     for (i, &(azimuth, elevation)) in directions.iter().enumerate() {
         let row = round((elevation.clamp(-60.0, 60.0) + 60.0) / 5.0) as u32;
+        if elevation > 60.0 {
+            let mut acc = vec![0.0f32; 2 * HRIR_TAPS];
+            for column in 0..72 {
+                let at = (row * 72 + column) * pair;
+                for (sample, &v) in acc.iter_mut().zip(&grid.subarray(at, at + pair).to_vec()) {
+                    *sample += v;
+                }
+            }
+            for sample in &mut acc {
+                *sample /= 72.0;
+            }
+            out.set(&Float32Array::from(&acc[..]), i as u32 * pair);
+            continue;
+        }
         let column = round(grid_azimuth(azimuth) / 5.0) as u32 % 72;
         let at = (row * 72 + column) * pair;
         out.set(&grid.subarray(at, at + pair), i as u32 * pair);

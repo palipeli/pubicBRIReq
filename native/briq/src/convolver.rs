@@ -12,23 +12,10 @@
 //!
 //! All storage is allocated at load time; `process_frame` never allocates.
 
-use rustfft::num_complex::Complex;
-use rustfft::{Fft, FftPlanner};
-use std::sync::Arc;
+use std::rc::Rc;
 use wide::f32x4;
 
-use crate::multiply;
-
-kernel!(relaxed_sum, relaxed, target_feature(enable = "relaxed-simd"));
-
-fn multiply_sum(acc: &mut [Complex<f32>], x: &[Complex<f32>], h: &[Complex<f32>], terms: &[(usize, usize)]) {
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    if crate::relaxed_enabled() {
-        // SAFETY: the host checked for relaxed SIMD.
-        return unsafe { relaxed_sum(acc, x, h, terms) };
-    }
-    multiply::multiply_sum(acc, x, h, terms)
-}
+use crate::fft::{self, Twiddles, V};
 
 pub const DIRECT_HEAD: usize = 128;
 pub const MAX_BLOCK: usize = 4096;
@@ -71,64 +58,51 @@ pub struct Path {
 /// One block size of the ladder. Both channels go through one complex FFT, left
 /// as the real and right as the imaginary part. With Z its spectrum and
 /// R[k] = conj(Z[-k]), the inputs are (Z + R) / 2 and (Z - R) / 2i, so all four
-/// paths together are A Z + B R, whose inverse transform is left + i right.
+/// paths together are A Z + B R, whose inverse transform is left + i right. Since
+/// B R at k is the conjugate of C Z at -k, with C[-k] = conj(B[k]), Z alone is kept:
+/// the products A Z and C Z are summed side by side, and mirrored once at the end.
 struct Stage {
     block: usize,
     offset: usize,
     partitions: usize,
     /// FFT size, twice the block.
     n: usize,
-    fwd: Arc<dyn Fft<f32>>,
-    inv: Arc<dyn Fft<f32>>,
-    /// [partitions][A, B][n], scaled for the inverse transform
-    ir_spec: Vec<Complex<f32>>,
-    /// [depth][Z, R][n] ring of input spectra
-    in_spec: Vec<Complex<f32>>,
+    twiddles: Rc<Twiddles>,
+    /// [partitions][n / 4 pairs of A and C], scaled for the inverse transform
+    ir_spec: Vec<[V; 4]>,
+    /// [depth][Z] ring of input spectra
+    in_spec: Vec<V>,
     depth: usize,
-    /// [n]
-    acc: Vec<Complex<f32>>,
-    /// Offsets into `in_spec` and `ir_spec`, see `multiply_sum`
+    /// Sums of A Z and of C Z
+    acc: [Vec<V>; 2],
+    /// Offsets into `in_spec` and `ir_spec`, see `fft::products`
     terms: Vec<(usize, usize)>,
-    scratch: Vec<Complex<f32>>,
     counter: usize,
     block_index: u64,
 }
 
-const ZERO: Complex<f32> = Complex::new(0.0, 0.0);
-
-/// `out[k] = conj(z[-k])`
-fn mirror(z: &[Complex<f32>], out: &mut [Complex<f32>]) {
-    out[0] = z[0].conj();
-    for (o, v) in out[1..].iter_mut().zip(z[1..].iter().rev()) {
-        *o = v.conj();
-    }
-}
-
 impl Stage {
-    fn new(block: usize, offset: usize, partitions: usize, planner: &mut FftPlanner<f32>) -> Stage {
+    fn new(block: usize, offset: usize, partitions: usize, twiddles: Rc<Twiddles>) -> Stage {
         let n = 2 * block;
-        let (fwd, inv) = (planner.plan_fft_forward(n), planner.plan_fft_inverse(n));
         let depth = partitions + 1;
         Stage {
             block,
             offset,
             partitions,
             n,
-            ir_spec: vec![ZERO; partitions * 2 * n],
-            in_spec: vec![ZERO; depth * 2 * n],
+            twiddles,
+            ir_spec: vec![[fft::zero(); 4]; partitions * n / 4],
+            in_spec: vec![fft::zero(); depth * fft::vectors(n)],
             depth,
-            acc: vec![ZERO; n],
-            terms: Vec::with_capacity(2 * partitions),
-            scratch: vec![ZERO; fwd.get_inplace_scratch_len().max(inv.get_inplace_scratch_len())],
-            fwd,
-            inv,
+            acc: [vec![fft::zero(); fft::vectors(n)], vec![fft::zero(); fft::vectors(n)]],
+            terms: Vec::with_capacity(partitions),
             counter: 0,
             block_index: 0,
         }
     }
 
     fn reset(&mut self) {
-        self.in_spec.fill(ZERO);
+        self.in_spec.fill(fft::zero());
         self.counter = 0;
         self.block_index = 0;
     }
@@ -136,20 +110,25 @@ impl Stage {
     /// Adds one path's taps (at most a block) to a partition.
     fn add_ir(&mut self, partition: usize, path: &Path, taps: &[f32]) {
         let scale = 0.5 / self.n as f32;
-        let mut h = vec![ZERO; self.n];
-        for (h, &tap) in h.iter_mut().zip(taps) {
-            h.re = tap * scale;
+        let mut padded = vec![0.0; self.n];
+        for (h, &tap) in padded.iter_mut().zip(taps) {
+            *h = tap * scale;
         }
-        self.fwd.process_with_scratch(&mut h, &mut self.scratch);
-        // The right output is the imaginary part; the right input is
-        // (Z - R) / 2i.
-        let out = if path.output == 0 { Complex::new(1.0, 0.0) } else { Complex::new(0.0, 1.0) };
-        let (a, b) = if path.input == 0 { (out, out) } else { (out * Complex::new(0.0, -1.0), out * Complex::new(0.0, 1.0)) };
-        let (sa, sb) = self.ir_spec[partition * 2 * self.n..][..2 * self.n].split_at_mut(self.n);
-        for ((sa, sb), h) in sa.iter_mut().zip(sb).zip(&h) {
-            *sa += a * h;
-            *sb += b * h;
-        }
+        let mut h = vec![fft::zero(); fft::vectors(self.n)];
+        fft::load(&mut h, 0, &padded, &vec![0.0; self.n]);
+        fft::forward(&mut h, &self.twiddles);
+        // The right output is the imaginary part; the right input is (Z - R) / 2i. The
+        // spectrum of real taps is its own conjugate mirrored, so C is H times the
+        // conjugate of B's factor.
+        let (a, c) = match (path.input, path.output) {
+            (0, 0) => ((1.0, 0.0), (1.0, 0.0)),
+            (0, _) => ((0.0, 1.0), (0.0, -1.0)),
+            (_, 0) => ((0.0, -1.0), (0.0, -1.0)),
+            _ => ((1.0, 0.0), (-1.0, 0.0)),
+        };
+        let out = &mut self.ir_spec[partition * self.n / 4..][..self.n / 4];
+        fft::add_scaled(out, 0, a, &h);
+        fft::add_scaled(out, 1, c, &h);
     }
 
     /// Silence fast path: every retained input spectrum is known zero (the
@@ -160,7 +139,8 @@ impl Stage {
     /// so slot rotation and ring-write positions stay aligned.
     fn skip_run(&mut self) {
         let slot = (self.block_index as usize) % self.depth;
-        self.in_spec[slot * 2 * self.n..][..2 * self.n].fill(ZERO);
+        let size = fft::vectors(self.n);
+        self.in_spec[slot * size..][..size].fill(fft::zero());
         self.block_index += 1;
     }
 
@@ -168,39 +148,32 @@ impl Stage {
     /// `hist` holds the last RING_IN input samples per input channel (ring, mask RING_IN-1),
     /// `end` is the number of samples received so far, `out` is the output ring.
     fn run(&mut self, hist: &[Vec<f32>; 2], end: u64, out: &mut [Vec<f32>; 2], latency: usize) {
-        let (b, n) = (self.block, self.n);
+        let (b, n, size) = (self.block, self.n, fft::vectors(self.n));
         let slot = (self.block_index as usize) % self.depth;
-        let (z, r) = self.in_spec[slot * 2 * n..][..2 * n].split_at_mut(n);
+        let z = &mut self.in_spec[slot * size..][..size];
         // The last n input samples.
         let from = (end.wrapping_sub(n as u64) as usize) & (RING_IN - 1);
-        let (first, wrapped) = z.split_at_mut(n.min(RING_IN - from));
-        for (z, at) in [(first, from), (wrapped, 0)] {
-            let len = z.len();
-            for ((z, &re), &im) in z.iter_mut().zip(&hist[0][at..at + len]).zip(&hist[1][at..at + len]) {
-                *z = Complex::new(re, im);
-            }
+        let first = n.min(RING_IN - from);
+        for (to, at, len) in [(0, from, first), (first, 0, n - first)] {
+            fft::load(z, to / 4, &hist[0][at..at + len], &hist[1][at..at + len]);
         }
-        self.fwd.process_with_scratch(z, &mut self.scratch);
-        mirror(z, r);
+        fft::forward(z, &self.twiddles);
 
         self.terms.clear();
         for p in 0..self.partitions {
             let slot = ((self.block_index + self.depth as u64 - p as u64) % self.depth as u64) as usize;
-            self.terms.push((slot * 2 * n, p * 2 * n));
-            self.terms.push((slot * 2 * n + n, p * 2 * n + n));
+            self.terms.push((slot * size, p * n / 4));
         }
-        multiply_sum(&mut self.acc, &self.in_spec, &self.ir_spec, &self.terms);
-        self.inv.process_with_scratch(&mut self.acc, &mut self.scratch);
+        let [a, c] = &mut self.acc;
+        fft::products(a, c, &self.in_spec, &self.ir_spec, &self.terms);
+        fft::add_mirrored(a, c);
+        fft::inverse(a, &self.twiddles);
 
         let start = ((self.block_index as usize) * b + self.offset + latency) & (RING_OUT - 1);
-        let (first, wrapped) = self.acc[b..].split_at(b.min(RING_OUT - start));
+        let first = b.min(RING_OUT - start);
         let [left, right] = out;
-        for (y, at) in [(first, start), (wrapped, 0)] {
-            let len = y.len();
-            for ((y, l), r) in y.iter().zip(&mut left[at..at + len]).zip(&mut right[at..at + len]) {
-                *l += y.re;
-                *r += y.im;
-            }
+        for (from, at, len) in [(0, start, first), (first, 0, b - first)] {
+            fft::unload(a, (b + from) / 4, &mut left[at..at + len], &mut right[at..at + len]);
         }
         self.block_index += 1;
     }
@@ -236,11 +209,10 @@ impl Convolver {
         timing: Timing,
         paths: Vec<Path>,
     ) -> Convolver {
-        let mut planner = FftPlanner::<f32>::new();
-        let stages = build_ladder(ir_frames, timing.slack())
-            .into_iter()
-            .map(|(b, o, p)| Stage::new(b, o, p, &mut planner))
-            .collect();
+        let ladder = build_ladder(ir_frames, timing.slack());
+        let largest = ladder.iter().map(|&(block, ..)| 2 * block).max().unwrap_or(16);
+        let twiddles = Rc::new(Twiddles::new(largest));
+        let stages = ladder.into_iter().map(|(b, o, p)| Stage::new(b, o, p, twiddles.clone())).collect();
         Convolver {
             ir_channels,
             ir_frames,

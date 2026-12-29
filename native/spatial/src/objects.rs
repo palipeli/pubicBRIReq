@@ -3,17 +3,11 @@
 
 use std::collections::BTreeMap;
 
-use crate::fold::{LFE, SPEAKERS};
+use crate::layouts::{is_lfe, UNIVERSE};
 
 /// Values per position record of the OpenJOC bridge: object, start sample,
 /// ramp samples, x, y, z, active, linear gain.
 pub const STRIDE: usize = 8;
-
-/// Azimuth and elevation in degrees, in slot order; right is positive.
-pub const DIRECTIONS: [(f32, f32); SPEAKERS] = [
-    (-45.0, 0.0), (45.0, 0.0), (0.0, 0.0), (0.0, 0.0), (-90.0, 0.0), (90.0, 0.0),
-    (-135.0, 0.0), (135.0, 0.0), (-45.0, 35.0), (45.0, 35.0), (-135.0, 35.0), (135.0, 35.0),
-];
 
 #[derive(Clone, Copy)]
 struct Update {
@@ -42,7 +36,9 @@ pub struct Dot {
 
 pub struct Objects {
     tracks: BTreeMap<u32, Track>,
-    towards: [[f32; 3]; SPEAKERS],
+    /// Per decoder channel: its direction and whether it is an LFE.
+    towards: Vec<[f32; 3]>,
+    lfe: Vec<bool>,
     rate: f64,
     /// Session sample of the decoder and the stream sample it belongs to.
     origin: Option<f64>,
@@ -50,12 +46,17 @@ pub struct Objects {
 }
 
 impl Objects {
-    pub fn new(rate: f64) -> Self {
-        let towards = DIRECTIONS.map(|(az, el)| {
-            let (az, el) = (az.to_radians(), el.to_radians());
-            [az.sin() * el.cos(), az.cos() * el.cos(), el.sin()]
-        });
-        Self { tracks: BTreeMap::new(), towards, rate, origin: None, base: 0.0 }
+    /// `slots` are the universe slots of the decoder's channels, in order.
+    pub fn new(rate: f64, slots: &[usize]) -> Self {
+        let towards = slots
+            .iter()
+            .map(|&u| {
+                let (az, el) = (UNIVERSE[u].az.to_radians(), UNIVERSE[u].el.to_radians());
+                [(az.sin() * el.cos()) as f32, (az.cos() * el.cos()) as f32, el.sin() as f32]
+            })
+            .collect();
+        let lfe = slots.iter().map(|&u| is_lfe(u)).collect();
+        Self { tracks: BTreeMap::new(), towards, lfe, rate, origin: None, base: 0.0 }
     }
 
     /// Decoding restarts at stream sample `base`.
@@ -82,7 +83,7 @@ impl Objects {
     /// The objects sounding at stream sample `now`. `peaks` are the speakers'
     /// levels there: an object is drawn by the energy in its direction, relative
     /// to its own recent level.
-    pub fn at(&mut self, now: f64, peaks: &[f32; SPEAKERS], dots: &mut Vec<Dot>) {
+    pub fn at(&mut self, now: f64, peaks: &[f32], dots: &mut Vec<Dot>) {
         dots.clear();
         for (&object, track) in &mut self.tracks {
             let Some(index) = track.updates.iter().rposition(|u| u.start <= now) else { continue };
@@ -102,7 +103,7 @@ impl Objects {
             let mix = |a: f32, b: f32| a + (b - a) * t;
             let at: [f32; 3] = std::array::from_fn(|i| mix(from.at[i], to.at[i]));
             let gain = 10f32.powf(mix(from.gain_db, to.gain_db) / 40.0).min(2.5);
-            let level = level(&self.towards, at, peaks) * gain;
+            let level = level(&self.towards, &self.lfe, at, peaks) * gain;
             let (last, size, usual) = track.last.unwrap_or((now, 0.0, level));
             let dt = ((now - last) / self.rate).clamp(0.0, 1.0) as f32;
             let usual = if usual > 0.0 { usual + (level - usual) * (1.0 - (-dt / 1.5).exp()) } else { level };
@@ -115,15 +116,15 @@ impl Objects {
 }
 
 /// Level of the speakers around a direction.
-fn level(towards: &[[f32; 3]; SPEAKERS], at: [f32; 3], peaks: &[f32; SPEAKERS]) -> f32 {
+fn level(towards: &[[f32; 3]], lfe: &[bool], at: [f32; 3], peaks: &[f32]) -> f32 {
     let length = at.iter().map(|v| v * v).sum::<f32>().sqrt();
     if length == 0.0 {
         return 0.0;
     }
     let (mut sum, mut weights) = (0.0, 0.0);
-    for (speaker, (to, peak)) in towards.iter().zip(peaks).enumerate() {
+    for (speaker, (&to, &peak)) in towards.iter().zip(peaks).enumerate() {
         let dot = to.iter().zip(at).map(|(a, b)| a * b).sum::<f32>() / length;
-        if speaker != LFE && dot > 0.0 {
+        if !lfe[speaker] && dot > 0.0 {
             let w = dot.powi(8);
             sum += w * peak * peak;
             weights += w;
@@ -140,13 +141,18 @@ mod tests {
         [object, start, ramp, x, 0.0, 0.0, active, gain]
     }
 
+    fn objects() -> Objects {
+        let slots: Vec<usize> = crate::layouts::by_name("7.1.4").unwrap().channels.iter().map(|&u| u as usize).collect();
+        Objects::new(48000.0, &slots)
+    }
+
     #[test]
     fn follows_ramps_from_the_stream_position() {
-        let mut o = Objects::new(48000.0);
+        let mut o = objects();
         // Decoding restarted at 96000; the decoder's own clock says 5000.
         o.reset(96000.0);
         o.push(&[record(3.0, 5000.0, 0.0, 0.0, 1.0, 1.0), record(3.0, 6000.0, 1000.0, 1.0, 1.0, 1.0)].concat());
-        let (peaks, mut dots) = ([0.5; SPEAKERS], Vec::new());
+        let (peaks, mut dots) = (vec![0.5; 12], Vec::new());
         o.at(95999.0, &peaks, &mut dots);
         assert!(dots.is_empty());
         for (now, x) in [(96000.0, -1.0), (97500.0, 0.0), (99000.0, 1.0)] {
@@ -159,13 +165,13 @@ mod tests {
 
     #[test]
     fn inactive_and_quiet_objects() {
-        let mut o = Objects::new(48000.0);
+        let mut o = objects();
         o.push(&[record(0.0, 0.0, 0.0, 0.0, 0.0, 1.0), record(1.0, 0.0, 0.0, 0.5, 1.0, 1.0)].concat());
         let mut dots = Vec::new();
-        o.at(10.0, &[0.0; SPEAKERS], &mut dots);
+        o.at(10.0, &[0.0; 12], &mut dots);
         assert_eq!(dots, [Dot { object: 1, at: [0.0, 1.0, 0.0], size: 0.0 }]);
         // The centre speaker alone moves an object in front.
-        let mut peaks = [0.0; SPEAKERS];
+        let mut peaks = [0.0; 12];
         peaks[2] = 0.7;
         o.at(2000.0, &peaks, &mut dots);
         assert!(dots[0].size > 0.6);
@@ -173,11 +179,11 @@ mod tests {
 
     #[test]
     fn old_updates_are_dropped() {
-        let mut o = Objects::new(48000.0);
+        let mut o = objects();
         for i in 0..500 {
             o.push(&record(0.0, f64::from(i) * 1536.0, 0.0, 0.5, 1.0, 1.0));
         }
-        o.at(499.0 * 1536.0, &[0.1; SPEAKERS], &mut Vec::new());
+        o.at(499.0 * 1536.0, &[0.1; 12], &mut Vec::new());
         assert_eq!(o.tracks[&0].updates.len(), 2);
     }
 }

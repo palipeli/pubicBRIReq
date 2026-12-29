@@ -12,6 +12,7 @@ compare builds by Minstr/s and Mcycles/s); memory its physical footprint (macOS)
   surround graph view, live input through Virtual Surround with a room set
   spatial  Spatial tab playing --track through a room set (no live input)
   spatialhidden  the same with the graph in view
+  both     Spatial tab playing --track while live input runs
   hidden   another tab in front. Playwright keeps attached pages "visible", so
            it is detached meanwhile and the page's own record is checked.
 
@@ -117,8 +118,8 @@ SPATIAL = """async () => {
   if (state.upmix71.enabled) await setUpmix71Enabled(false);
   const taps = 26424, f = new Float32Array(24 * taps);
   for (let p = 0; p < 24; p++) for (let i = 0; i < taps; i++) f[p * taps + i] = (Math.random() - 0.5) * Math.exp(-i / 5000);
-  await persistIdbPut('kv', 'spatialBrirV1', { key: 'test', fs: 48000, taps, data: f.buffer });
-  state.spatial = { brirSetMeta: { key: 'test', fs: 48000, taps, spaceId: ashSpaceSelect.value, listenerName: 'test' }, repeat: 'one' };
+  await persistIdbPut('kv', 'spatialBrirV2', { key: 'test', fs: 48000, taps, data: f.buffer });
+  state.spatial = { brirSetMeta: { key: 'test', fs: 48000, taps, spaceId: ashSpaceSelect.value, listenerName: 'test', layout: '7.1.4' }, repeat: 'one' };
   syncSpatialPanel();
 }"""
 
@@ -207,15 +208,15 @@ def main():
                 if name == "surround":
                     page.evaluate(SURROUND)
                     page.wait_for_function("upmix71StageBackend() === 'WASM'", timeout=20000)
-                if name == "spatial":
-                    page.evaluate(SPATIAL)
+                if name in ("spatial", "both"):
+                    page.evaluate(SPATIAL if name == "spatial" else SPATIAL.replace("stopLiveInput();", ""))
                     page.evaluate("document.getElementById('uiTabBtn-spatial').click()")
                     pick_file(page, "#spatialFileInput", args.track)
                     page.wait_for_function("spatialNowChips.children.length > 2")
                     page.evaluate("spatialPlayPauseBtn.click()")
                     page.wait_for_function("window.__spatialPlaying && /·/.test(spatialObjectsBtn.textContent)", timeout=20000)
                 page.evaluate("(t) => document.getElementById('uiTabBtn-' + t)?.click()",
-                              name if name in ("live", "spatial") else "analyze")
+                              "spatial" if name == "both" else name if name in ("live", "spatial") else "analyze")
                 page.evaluate("(on) => { state.visibleCurves.liveFft = on; renderCanvas(); }", name != "nofft")
                 other = None
                 if name == "hidden":

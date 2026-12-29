@@ -167,7 +167,7 @@ Press play — the template track loads by itself. First visit needs internet (A
 
 Everything on one graph: compensated headphone response, DSP preset / Equalizer APO overlay, and 4ch true-stereo BRIR paths — played back live through the DSP chain.
 
-- **One screen:** the rail switches **Graph / Live / Spatial / MUSHRA** and opens the **Files**, **Room**, **EQ** and **Surround** drawers; the player bar (transport, meters, A/B, limiter) stays at the bottom. The layout follows tempora's `ui-redesign`; the theme follows the system.
+- **One screen:** the rail switches **Graph / Live / Spatial / MUSHRA**; beside the graph, the side panel switches **Files / Room** and the bottom panel **EQ / Surround**; the player bar (transport, meters, A/B, limiter) stays at the bottom. The layout follows tempora's `ui-redesign`; the theme follows the system.
 - **Speaker targets** — Olive et al. (default), Olive trained/untrained, Floyd Toole, Harman, Toole Fig. 13(a), Raw flat, −1 dB/oct tilt — drawn dashed with a shaded **±2.5 dB bounds band**
 - **Draw your EQ** right on the canvas (drag · Shift-drag = shelf · right-click node = filter type or delete · double-click or Delete = remove · wheel = Q · right-drag = pan), or let **Auto EQ** steer broad tonal balance into the bounds while preserving narrow detail
 - **15-band PEQ workbench** + Effects (Volume, Tilt, Crossfeed, Stereo Blend, Balance), Summing for BRIR channels
@@ -310,6 +310,7 @@ semantics from EffeTune; speaker targets after Olive, Toole/Floyd and Harman.
 Performance optimization contributions by **tempora**.
 Object-audio decoding by [OpenJOC](https://github.com/chyinan/OpenJOC) (Apache-2.0), with changes in `native/openjoc/openjoc.patch`.
 briq-surround peak-estimator WASM port by **Shubham Mahajan** ([@imshubhamsocial](https://github.com/imshubhamsocial)).
+Limiter after the compressor of Chromium's Blink (BSD, notice in `native/briq/src/limiter.rs`).
 UI/theming adapted from [palipeli/pubicStaticBlog](https://github.com/palipeli/pubicStaticBlog).
 Link-preview image: `media/social-card.png`.
 

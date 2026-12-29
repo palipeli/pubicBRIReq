@@ -3,7 +3,8 @@
 use std::collections::VecDeque;
 use std::ops::Range;
 
-use crate::fold::{Fold, SPEAKERS};
+use crate::fold::Fold;
+use crate::layouts::SLOTS;
 use crate::media::UNIT;
 use crate::objects::{Dot, Objects};
 use crate::resample::Resampler;
@@ -37,12 +38,19 @@ pub trait Decoder {
     fn slots(&self) -> &[usize];
 }
 
-/// What the player shows at one moment.
-#[derive(Clone, Debug, Default)]
+/// What the player shows at one moment. `speakers` are per universe slot,
+/// zero for slots the layout does not feed.
+#[derive(Clone, Debug)]
 pub struct Frame {
     pub seconds: f64,
-    pub speakers: [f32; SPEAKERS],
+    pub speakers: [f32; SLOTS],
     pub dots: Vec<Dot>,
+}
+
+impl Default for Frame {
+    fn default() -> Self {
+        Self { seconds: 0.0, speakers: [0.0; SLOTS], dots: Vec::new() }
+    }
 }
 
 pub struct Player<D> {
@@ -52,7 +60,9 @@ pub struct Player<D> {
     fold: Fold,
     /// The next speaker set, faded in over one block.
     next: Option<Fold>,
-    gains: [f32; SPEAKERS],
+    /// Decoder channels, in fold order.
+    channels: usize,
+    gains: Vec<f32>,
     resampler: Option<Resampler>,
     pub objects: Objects,
     unit: usize,
@@ -87,24 +97,27 @@ fn peak(samples: &[f32]) -> f32 {
 }
 
 impl<D: Decoder> Player<D> {
-    pub fn new(decoder: D, units: usize, rate: u32, output_rate: u32, fold: Fold, gains: [f32; SPEAKERS]) -> Self {
+    pub fn new(decoder: D, units: usize, rate: u32, output_rate: u32, fold: Fold, gains: Vec<f32>) -> Self {
+        let channels = decoder.slots().len();
+        let objects = Objects::new(f64::from(rate), decoder.slots());
         Self {
             decoder,
             units,
             rate,
             fold,
             next: None,
+            channels,
             gains,
             resampler: (rate != output_rate).then(|| Resampler::new(rate, output_rate)),
-            objects: Objects::new(f64::from(rate)),
+            objects,
             unit: 0,
             flushed: false,
             skip: 0,
             tail: 0,
             at: 0,
-            stock: vec![0.0; SPEAKERS * STOCK],
+            stock: vec![0.0; channels * STOCK],
             ready: 0..0,
-            input: vec![0.0; SPEAKERS * BLOCK],
+            input: vec![0.0; channels * BLOCK],
             out: Default::default(),
             output_rate,
             start: 0.0,
@@ -116,13 +129,15 @@ impl<D: Decoder> Player<D> {
         }
     }
 
-    pub fn set_gains(&mut self, gains: [f32; SPEAKERS]) {
-        self.gains = gains;
-        self.fold.set_gains(gains);
+    pub fn set_gains(&mut self, gains: &[f32]) {
+        if gains.len() == self.channels {
+            self.gains.copy_from_slice(gains);
+            self.fold.set_gains(gains);
+        }
     }
 
     pub fn set_fold(&mut self, mut fold: Fold) {
-        fold.set_gains(self.gains);
+        fold.set_gains(&self.gains);
         fold.reset();
         self.next = Some(fold);
     }
@@ -135,7 +150,7 @@ impl<D: Decoder> Player<D> {
         if let Some(next) = self.next.take() {
             self.fold = next;
         }
-        self.fold.set_gains(self.gains);
+        self.fold.set_gains(&self.gains);
         self.fold.reset();
         if let Some(r) = &mut self.resampler {
             r.reset();
@@ -174,9 +189,9 @@ impl<D: Decoder> Player<D> {
         if self.ready.end + n > STOCK {
             return Err("The decoder returned more sound than expected.".into());
         }
-        // Speakers without a channel stay silent.
-        for (channel, &slot) in slots.iter().enumerate() {
-            let stock = &mut self.stock[slot * STOCK + self.ready.end..][..n];
+        // The stock is per decoder channel, in fold order.
+        for channel in 0..slots.len() {
+            let stock = &mut self.stock[channel * STOCK + self.ready.end..][..n];
             let pcm = self.pcm[skip * slots.len()..].chunks_exact(slots.len());
             stock.iter_mut().zip(pcm).for_each(|(s, frame)| *s = frame[channel]);
         }
@@ -254,9 +269,17 @@ impl<D: Decoder> Player<D> {
             }
             for step in 0..FRAMES {
                 let at = self.at + (step * STEP) as u64;
-                let speakers = std::array::from_fn(|s| peak(&self.input[s * BLOCK + step * STEP..][..STEP]));
+                // No layout has more than 24 channels.
+                let mut peaks = [0.0f32; 24];
+                for c in 0..self.channels {
+                    peaks[c] = peak(&self.input[c * BLOCK + step * STEP..][..STEP]);
+                }
+                let mut speakers = [0.0f32; SLOTS];
+                for (c, &u) in self.decoder.slots().iter().enumerate() {
+                    speakers[u] = peaks[c];
+                }
                 let mut frame = Frame { seconds: at as f64 / f64::from(self.rate), speakers, dots: Vec::new() };
-                self.objects.at(at as f64 + (STEP / 2) as f64, &speakers, &mut frame.dots);
+                self.objects.at(at as f64 + (STEP / 2) as f64, &peaks[..self.channels], &mut frame.dots);
                 self.moments.push_back(frame);
             }
             self.at += BLOCK as u64;
@@ -330,11 +353,18 @@ mod tests {
     }
 
     fn player(units: usize, output_rate: u32, taps: usize) -> Player<Ramp> {
-        // Every speaker straight to the left ear.
-        let mut irs = vec![0.0; SPEAKERS * 2 * taps];
-        (0..SPEAKERS).for_each(|s| irs[s * 2 * taps] = 1.0);
+        // Every channel straight to the left ear.
+        let mut irs = vec![0.0; 2 * 2 * taps];
+        (0..2).for_each(|s| irs[s * 2 * taps] = 1.0);
         let decoder = Ramp { slots: vec![0, 1], next: None, expected: None, units };
-        Player::new(decoder, units, 48000, output_rate, Fold::new(BLOCK, 48000.0, &irs, taps).unwrap(), [1.0; SPEAKERS])
+        Player::new(
+            decoder,
+            units,
+            48000,
+            output_rate,
+            Fold::new(BLOCK, 48000.0, &irs, taps, 2, usize::MAX, &[]).unwrap(),
+            vec![1.0; 2],
+        )
     }
 
     fn play(p: &mut Player<Ramp>) -> (Vec<f32>, Vec<Frame>) {
@@ -384,9 +414,9 @@ mod tests {
                 assert!((-1e-4..STEP as f64 / 48000.0).contains(&late), "block {block}: {late}");
             }
             if block == 5 {
-                let mut irs = vec![0.0; SPEAKERS * 2 * 5000];
-                (0..SPEAKERS).for_each(|s| irs[s * 2 * 5000] = 1.0);
-                p.set_fold(Fold::new(BLOCK, 48000.0, &irs, 5000).unwrap());
+                let mut irs = vec![0.0; 2 * 2 * 5000];
+                (0..2).for_each(|s| irs[s * 2 * 5000] = 1.0);
+                p.set_fold(Fold::new(BLOCK, 48000.0, &irs, 5000, 2, usize::MAX, &[]).unwrap());
             }
             for i in (0..BLOCK).skip(if block == 0 { 200 } else { 0 }) {
                 let want = (9600.0 + (block * BLOCK + i) as f32 * 48000.0 / 44100.0) * SCALE;

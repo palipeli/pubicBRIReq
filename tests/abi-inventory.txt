@@ -398,7 +398,7 @@ global __abort_handler
 global __instance_terminated
 func __wasm_bindgen_func_elem_111
 func __wasm_bindgen_func_elem_113
-func __wasm_bindgen_func_elem_768
+func __wasm_bindgen_func_elem_776
 func __wbindgen_add_to_stack_pointer
 func __wbindgen_export
 func __wbindgen_export2

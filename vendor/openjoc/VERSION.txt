@@ -2,4 +2,4 @@ openjoc.wasm: OpenJOC E-AC-3 JOC decoder, WASM bridge (speaker renderer)
 source: https://github.com/chyinan/OpenJOC 7047e3830ec5ba65055dbecccbec295c6dd850ad + native/openjoc/openjoc.patch
 license: Apache-2.0 (LICENSE-upstream.txt);
 rustc: rustc 1.100.1 (20ddd0171 2026-11-25)
-built: 2026-12-27T04:54:00Z
+built: 2026-12-28T12:48:18Z

@@ -16,8 +16,8 @@ SET = """async () => {
   for (let p = 0; p < 24; p++) for (let i = 0; i < taps; i++)
     data[p * taps + i] = i === 20 + p ? 1 : 0.02 * Math.exp(-i / 600) * Math.sin(i * (p + 1));
   const id = ashSpaceSelect.value;
-  await persistIdbPut("kv", "spatialBrirV1", { key: "test", fs: 48000, taps, data: data.buffer });
-  state.spatial = { ...(state.spatial || {}), brirSetMeta: { key: "test", fs: 48000, taps, spaceId: id, listenerName: "test" } };
+  await persistIdbPut("kv", "spatialBrirV2", { key: "test", fs: 48000, taps, data: data.buffer });
+  state.spatial = { ...(state.spatial || {}), brirSetMeta: { key: "test", fs: 48000, taps, spaceId: id, listenerName: "test", layout: "7.1.4" } };
   syncSpatialPanel();
 }"""
 
@@ -51,7 +51,16 @@ def main():
             page.wait_for_timeout(1500)
             page.evaluate(SET)
 
-            workers = lambda: [w for w in page.workers if "spatial" in w.url]
+            def workers():
+                # All workers share one script URL; the name is in the worker.
+                out = []
+                for w in page.workers:
+                    try:
+                        if w.evaluate("self.name") == "spatial":
+                            out.append(w)
+                    except Exception:
+                        pass
+                return out
             text = lambda i: page.text_content("#" + i)
             seconds = lambda: (lambda t: int(t[0]) * 60 + int(t[1]))(text("spatialTimeLabel").split(":"))
             playing = lambda: page.evaluate("!!window.__spatialPlaying")
@@ -104,10 +113,10 @@ def main():
             page.keyboard.press("ArrowDown")
             check("keyboard volume", text("spatialVolumeVal") == "-2.0 dB")
 
-            turn = lambda: page.evaluate("spatialRing.style.transform")
+            turn = lambda: page.evaluate("spatialRingTurning.width ? spatialRingTurning.toDataURL() : spatialRing.style.transform")
             before = turn()
             page.wait_for_timeout(500)
-            check("menu icon turns while playing", "rotate" in before and turn() != before, f"{before} {turn()}")
+            check("menu icon turns while playing", before.startswith("data:") and turn() != before, before[:40])
             page.keyboard.press("Space")
             page.wait_for_timeout(400)
             at, before = seconds(), turn()

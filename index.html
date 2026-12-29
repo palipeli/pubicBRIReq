@@ -21,9 +21,9 @@
   <meta name="twitter:image:alt" content="MyBRIR logo and name above the left and right speaker responses drawn over their target. High-performance Rust DSP engine." />
   <link rel="icon" type="image/png" sizes="512x512" href="media/favicon.png" />
   <link rel="apple-touch-icon" href="media/favicon.png" />
-  <link rel="modulepreload" data-app href="vendor/ui-core/ui-core.js?v=20261228-4" />
-  <link rel="preload" as="fetch" crossorigin href="vendor/ui-core/ui-core_bg.wasm?v=20261228-4" />
-  <link rel="stylesheet" href="css/tailwind.css?v=20261228-4" />
+  <link rel="modulepreload" data-app href="vendor/ui-core/ui-core.js?v=20261228-9" />
+  <link rel="preload" as="fetch" crossorigin href="vendor/ui-core/ui-core_bg.wasm?v=20261228-9" />
+  <link rel="stylesheet" href="css/tailwind.css?v=20261228-9" />
   
   
   <style>
@@ -818,7 +818,7 @@
     /* A blind test must not show which chain is playing */
     #app[data-tab="mushra"] .not-blind { display: none; }
 
-    /* Rail: the workspace tabs and drawer buttons */
+    /* Rail: the workspace tabs; on narrow screens the drawer tabs too */
     #rail {
       grid-area: 1 / 1 / 3 / 2;
       display: flex;
@@ -832,32 +832,32 @@
     .rail-top { display: flex; flex-direction: column; align-items: center; gap: 6px; }
     .rail-logo { position: relative; flex-shrink: 0; border-radius: 10px; }
     .rail-logo img { display: block; width: 40px; height: 40px; border-radius: 10px; border: 1px solid var(--line); }
-    #rail nav { display: flex; flex-direction: column; gap: 4px; }
-    #rail #uiTabBar { gap: 5px; }
-    #uiTabBar { margin-top: auto; }
-    #rail nav button[hidden] { display: none; }
     .rail-icon { width: 22px; height: 22px; flex-shrink: 0; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
-    #rail button:not([data-drawer="surround"]) > .rail-icon { width: 20px; height: 20px; stroke-width: 2.2; }
-    /* The ring turns while Spatial plays (ui-core meters.rs); on its own layer, so a step repaints nothing */
+    .rail-group button:not([data-drawer="surround"]) > .rail-icon { width: 20px; height: 20px; stroke-width: 2.2; }
+    /* The ring turns while Spatial plays, as a picture on a layer of its own, so a step repaints nothing (ui-core meters.rs) */
     .spatial-icon { display: grid; }
     .spatial-icon > svg { grid-area: 1 / 1; width: 100%; height: 100%; overflow: visible; }
-    #spatialRing { will-change: transform; }
+    #spatialRingTurning { display: none; grid-area: 1 / 1; width: 100%; height: 100%; will-change: transform; }
     /* Visually hidden; still the button's name and the drawer title */
     .rail-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
     .rail-group { display: flex; flex-direction: column; flex-shrink: 0; gap: 5px; padding: 5px; background: var(--trough-bg); border: 1px solid var(--line); border-radius: 12px; }
-    .rail-group:not(:has(> button:not([hidden]))) { display: none; }
+    .rail-group[hidden] { display: none; }
+    .drawer-slot { display: flex; gap: 4px; }
+    .drawer-slot > .rail-group { flex-direction: row; }
+    .drawer-slot:not(:has(> :not([hidden]))) { display: none; }
     /* One thumb per group that slides to the open item, as in the EQ | Pan control */
-    .rail-group { position: relative; align-self: center; }
+    .rail-group { --at: 0; position: relative; align-self: center; }
     .rail-group::before {
       content: ''; position: absolute; top: 5px; left: 5px; width: 32px; height: 32px; border-radius: 8px; pointer-events: none;
+      transform: translateY(calc(var(--at) * 37px));
       /* a solid colour under a fixed sheen, so the colour can fade while the thumb slides */
       background: linear-gradient(180deg, rgba(255, 255, 255, 0.10), rgba(0, 0, 0, 0.14)) rgba(var(--tint), 0.45);
       border: 1px solid rgba(var(--tint), 0.85);
       box-shadow: 0 6px 20px -5px rgba(var(--tint), 0.55), inset 0 1.25px 0 rgba(255, 255, 255, 0.55);
       display: none; opacity: 0; transition: display 0.2s allow-discrete, opacity 0.2s ease, transform 0s 0.2s, background-color 0s 0.2s, border-color 0s 0.2s, box-shadow 0s 0.2s;
     }
-    .rail-group:has(> [data-drawer="files"]) { --tint: 14, 165, 233; }
-    .rail-group:has(> [data-drawer="room"][aria-expanded="true"]) { --tint: 168, 85, 247; }
+    .rail-group:has(> :is([data-drawer="files"], [data-drawer="playlist"])) { --tint: 14, 165, 233; }
+    .rail-group:has(> :is([data-drawer="room"], [data-drawer="renderer"])[aria-expanded="true"]) { --tint: 168, 85, 247; }
     .rail-group:has(> [data-drawer="peq"]) { --tint: 16, 185, 129; }
     .rail-group:has(> [data-drawer="surround"][aria-expanded="true"]) { --tint: 245, 158, 11; }
     #uiTabBar { --tint: 236, 72, 153; }
@@ -865,20 +865,20 @@
     #uiTabBar:has(> #uiTabBtn-mushra[aria-selected="true"]) { --tint: 99, 102, 241; }
     .rail-group:has(> :is([aria-expanded="true"], [aria-selected="true"]))::before { display: block; opacity: 1; transition: display 0.2s allow-discrete, transform 0.38s var(--lg-pill-spring), opacity 0.2s ease, background-color 0.38s ease, border-color 0.38s ease, box-shadow 0.38s ease; }
     @starting-style { .rail-group:has(> :is([aria-expanded="true"], [aria-selected="true"]))::before { opacity: 0; } }
-    .rail-group:has(> button:nth-child(2):is([aria-expanded="true"], [aria-selected="true"]))::before { transform: translateY(37px); }
-    .rail-group:has(> button:nth-child(3):is([aria-expanded="true"], [aria-selected="true"]))::before { transform: translateY(74px); }
-    .rail-group:has(> button:nth-child(4):is([aria-expanded="true"], [aria-selected="true"]))::before { transform: translateY(111px); }
-    #rail .rail-group button:is([aria-expanded="true"], [aria-selected="true"]) { color: var(--text-primary); background: transparent; border-color: transparent; }
+    .rail-group:has(> button:nth-child(2):is([aria-expanded="true"], [aria-selected="true"])) { --at: 1; }
+    .rail-group:has(> button:nth-child(3):is([aria-expanded="true"], [aria-selected="true"])) { --at: 2; }
+    .rail-group:has(> button:nth-child(4):is([aria-expanded="true"], [aria-selected="true"])) { --at: 3; }
+    .drawer-slot > .rail-group::before { transform: translateX(calc(var(--at) * 37px)); }
     @media (prefers-reduced-motion: reduce) { .rail-group::before { transition-duration: 0.01ms !important; transition-delay: 0s !important; } }
     .live-dot { position: absolute; top: 50%; left: 50%; width: 6px; height: 6px; margin: -3px 0 0 -3px; border-radius: 50%; background: currentColor; will-change: opacity; }
     [data-signal="processing"] > .live-dot { background: #34c759; }
     [data-signal="recording"] > .live-dot { background: #ff3b30; }
     [data-signal="wedge"] > .live-dot { background: #ffcc00; }
     [data-theme="light"] [data-signal="wedge"] > .live-dot { background: #e6a700; }
-    /* Name and description beside the icon; the rail must not clip them */
+    /* Name and description beside the icon, or below it in a drawer's head; the rail must not clip them */
     @media (min-width: 1024px) {
       #rail { position: relative; z-index: 40; overflow: visible; }
-      #rail nav button::after {
+      .rail-group button::after {
         content: attr(data-name) "\A" attr(data-desc);
         position: absolute; left: calc(100% + 12px); top: 50%; transform: translateY(-50%);
         width: max-content; max-width: 230px; white-space: pre-wrap; text-align: left;
@@ -887,9 +887,11 @@
         color: var(--text-primary); font: 11px/1.45 var(--font-blog); letter-spacing: 0;
         pointer-events: none; opacity: 0; visibility: hidden; transition: opacity 0.12s ease, visibility 0.12s;
       }
-      #rail nav button:hover::after, #rail nav button:focus-visible::after { opacity: 1; visibility: visible; transition-delay: 0.15s; }
+      .drawer-slot button::after { left: 0; top: calc(100% + 10px); transform: none; }
+      #bottomDrawer .drawer-slot button::after { left: 50%; transform: translateX(-50%); }
+      .rail-group button:hover::after, .rail-group button:focus-visible::after { opacity: 1; visibility: visible; transition-delay: 0.15s; }
     }
-    #rail nav button {
+    .rail-group button {
       position: relative;
       justify-content: center;
       width: 32px;
@@ -908,33 +910,55 @@
       gap: 8px;
       transition: transform 0.2s ease, background-color 0.2s ease, color 0.2s ease;
     }
-    #rail nav button:hover:not([aria-selected="true"]):not([aria-expanded="true"]) {
+    .rail-group button:hover:not([aria-selected="true"]):not([aria-expanded="true"]) {
       background: rgba(255, 255, 255, 0.08);
       color: #ffffff;
       transform: translateY(-1px);
     }
-    [data-theme="light"] #rail nav button:hover:not([aria-selected="true"]):not([aria-expanded="true"]) {
+    [data-theme="light"] .rail-group button:hover:not([aria-selected="true"]):not([aria-expanded="true"]) {
       background: rgba(0, 0, 0, 0.06);
       color: var(--text-primary);
     }
-    #rail nav button[aria-selected="true"], #rail nav button[aria-expanded="true"] {
-      background: rgba(255, 69, 252, 0.22);
-      border-color: rgba(255, 69, 252, 0.35);
-      color: var(--accent-pink);
-    }
-    #rail nav button:focus-visible { outline: 2px solid rgba(125, 211, 252, 0.9); outline-offset: 2px; }
+    .rail-group button:is([aria-expanded="true"], [aria-selected="true"]) { color: var(--text-primary); }
+    .rail-group button:focus-visible { outline: 2px solid rgba(125, 211, 252, 0.9); outline-offset: 2px; }
 
     /* Drawers: one on the side, one below the stage */
     .drawer { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
     #sideDrawer { grid-area: 1 / 2 / 3 / 3; width: 420px; border-right: 1px solid var(--line); }
     #bottomDrawer { grid-area: 2 / 3; height: 44vh; height: 44dvh; border-top: 1px solid var(--line); }
-    .drawer-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 20px 8px; }
+    /* Side: tabs | centred title | Close. Bottom: title | centred tabs | Close. */
+    .drawer-head { position: relative; z-index: 5; display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: center; gap: 12px; padding: 12px 20px 8px; }
+    .drawer-head > .drawer-slot { grid-area: 1 / 1; justify-self: start; }
+    .drawer-head > h2 { grid-area: 1 / 2; }
+    #bottomDrawer .drawer-head > .drawer-slot { grid-area: 1 / 2; }
+    #bottomDrawer .drawer-head > h2 { grid-area: 1 / 1; }
+    [data-drawer-close] { grid-area: 1 / 3; justify-self: end; }
+    /* The top row is 60px high everywhere: logo, drawer tabs and toolbar share its centre. One line runs
+       below the side drawer's head (or the page's own title, without a side drawer), which stay while the
+       content scrolls; the rail's own line starts there. */
+    @media (min-width: 1024px) {
+      #rail { padding-top: 8px; gap: 19px; }
+      .rail-logo img { width: 44px; height: 44px; border-radius: 12px; }
+      #sideDrawer > .drawer-head { flex-shrink: 0; height: 61px; padding-block: 0; border-bottom: 1px solid var(--line); }
+      #sideDrawer > .drawer-body { padding-top: 10px; }
+      /* 19px from the logo to the page tabs below it and to the drawer tabs beside it */
+      #sideDrawer > :is(.drawer-head, .drawer-body, .drawer-foot) { padding-inline: 10px; }
+      .workspace > .bar:first-child, .graph-stage > .bar { min-height: 60px; }
+      .graph-stage > .bar { padding-block: 8px; }
+      #app[data-tab="live"] #liveWorkspacePanel > .bar, #app:has(> #sideDrawer[hidden]) #mushraStudioSection > .bar { min-height: 61px; border-bottom: 1px solid var(--line); }
+      #mushraStudioSection > .bar + div { flex: 1; min-height: 0; overflow: auto; padding-top: 10px; }
+      #rail { border-image: linear-gradient(transparent 60px, var(--line) 60px) 0 1; }
+    }
+    /* These drawers stay open where there is room for them (stays_open in layout.rs) */
+    @media (min-width: 1024px) { #app[data-tab="analyze"] [data-drawer-close], #app[data-tab="spatial"] > #sideDrawer [data-drawer-close] { display: none; } }
     .drawer-head h2, .ws-title { font-family: var(--font-blog); font-weight: 700; font-size: 1.5rem; line-height: 1; color: var(--text-primary); }
     .drawer-body { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 0 20px 16px; }
     .drawer-foot { display: flex; flex-direction: column; gap: 8px; padding: 12px 20px; border-top: 1px solid var(--line); }
     .drawer-foot:not(:has(> :not(.hidden))) { display: none; }
     #sideDrawer .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     #bottomDrawer .drawer-body { container-type: inline-size; }
+    /* EQ cards out of sight are not laid out or painted: 1,300 elements less in a 15-band preset with five of them */
+    #effeTuneWorkbenchContainer .lg-subcard.overflow-hidden { content-visibility: auto; contain-intrinsic-size: auto 672px; }
     @container (max-width: 1000px) {
       #upmix71Panel > .upmix-cols { grid-template-columns: minmax(0, 1fr); }
       #upmix71Panel > .upmix-cols > * { grid-column: auto; }
@@ -1111,12 +1135,26 @@
     /* EQ or Surround open: one line, to leave the short graph free */
     #app:has(#bottomDrawer:not([hidden])) #graphLegend { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
     #graphLegend > * { flex-shrink: 0; }
-    #app:has(#bottomDrawer:not([hidden])) #canvasHelpPill { display: none; }
+    @media (max-height: 999px), (max-width: 1279px) { #app:has(#bottomDrawer:not([hidden])) #canvasHelpPill { display: none; } }
     #bottomDrawer .drawer-head, #bottomDrawer .drawer-body { padding-left: 12px; padding-right: 12px; }
+
+    /* EQ | Pan in the middle, above EQ | Surround; below 1440px the row has no room for that */
+    @media (min-width: 1440px) {
+      .graph-stage > .bar { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); }
+      .graph-stage > .bar > :last-child { justify-self: end; }
+      #undoBtn, #redoBtn { padding-inline: 8px; }
+    }
+    /* The size of the drawer tabs (.rail-group) */
+    #toolModeSeg { height: 44px; padding: 5px; gap: 5px; border-radius: 12px; }
+    #toolModeSeg > .lg-seg-thumb { top: 5px; bottom: 5px; }
+    #toolModeSeg > .lg-seg-btn { display: grid; place-items: center; width: 32px; height: 32px; padding: 0; }
+    #toolModeSeg .rail-icon { width: 20px; height: 20px; stroke-width: 2.2; }
 
     /* MUSHRA and Live workspaces */
     #mushraStudioSection { display: flex; flex-direction: column; }
-    #liveWorkspacePanel { padding: 2px 20px 16px; }
+    #liveWorkspacePanel { display: flex; flex-direction: column; }
+    #liveWorkspacePanel > .bar { border-bottom: 1px solid var(--line); }
+    #liveRoutingPanel { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 0 12px 16px; }
     #liveRoutingPanel > .lg-panel { padding-top: 14px; padding-bottom: 14px; }
 
     /* Spatial player: the speaker space takes what the rows around it leave */
@@ -1153,7 +1191,7 @@
     .spatial-details { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr) minmax(0, 3fr); gap: 12px; height: 100%; }
     .spatial-details > .lg-subcard { display: flex; flex-direction: column; gap: 10px; min-width: 0; min-height: 0; overflow-y: auto; }
     .spatial-levels { flex: 1; display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 8px; min-height: 156px; }
-    #spatialLevelRows { display: grid; grid-template-rows: repeat(12, minmax(0, 1fr)); }
+    #spatialLevelRows { display: grid; grid-auto-rows: minmax(0, 1fr); }
     #spatialLevelRows > div { display: grid; grid-template-columns: 34px 20px 20px; gap: 3px; align-items: center; min-height: 0; }
     #spatialLevelRows > .selected { background: linear-gradient(90deg, color-mix(in srgb, var(--accent-pink) 28%, transparent), transparent); border-radius: 5px; }
     #spatialLevelRows button { height: min(100% - 1px, 20px); padding: 0; font: 9px/1 var(--font-blog); border-radius: 5px; }
@@ -1192,14 +1230,10 @@
         padding: 6px 8px; border-right: 0; border-bottom: 1px solid var(--line);
         overflow-x: auto; overflow-y: hidden; scrollbar-width: none;
       }
-      #rail nav { flex-direction: row; }
-      #rail nav button { flex-shrink: 0; }
+      .rail-group button { flex-shrink: 0; }
       .rail-group { flex-direction: row; }
-      .rail-group::before { right: auto; width: 32px; }
-      .rail-group:has(> button:nth-child(2):is([aria-expanded="true"], [aria-selected="true"]))::before { transform: translateX(37px); }
-      .rail-group:has(> button:nth-child(3):is([aria-expanded="true"], [aria-selected="true"]))::before { transform: translateX(74px); }
-      .rail-group:has(> button:nth-child(4):is([aria-expanded="true"], [aria-selected="true"]))::before { transform: translateX(111px); }
-      #uiTabBar { margin: 0 0 0 auto; }
+      .rail-group::before { transform: translateX(calc(var(--at) * 37px)); }
+      #railDrawers { margin-left: auto; }
       .workspace { grid-area: 2 / 1; }
       .strip { grid-area: 3 / 1; }
       #sideDrawer, #bottomDrawer { grid-area: 2 / 1; z-index: 30; width: auto; height: auto; border: 0; }
@@ -1302,26 +1336,31 @@
       <div class="rail-top">
         <div class="rail-logo"><img src="media/favicon.png" alt="MyBRIR" width="40" height="40"></div>
       </div>
-      <nav aria-label="Drawers">
-        <div class="rail-group">
-          <button type="button" data-drawer="files" data-dock-target="side" data-tabs="analyze" aria-expanded="true" aria-controls="sideDrawer" data-name="Files" data-desc="Load and save headphone curves, presets and IRs" aria-description="Load and save headphone curves, presets and IRs"><svg class="rail-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2z"/></svg><span class="rail-label">Files</span></button>
-          <button type="button" data-drawer="room" data-dock-target="side" data-tabs="analyze" aria-expanded="false" aria-controls="sideDrawer" data-name="Room" data-desc="Pick a room and listener, place speakers, generate a BRIR" aria-description="Pick a room and listener, place speakers, generate a BRIR"><svg class="rail-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 8h13v13H3zM3 8l5-5h13v13l-5 5M16 8l5-5"/><path style="stroke-width:1.5" stroke-dasharray="1.2 3" d="M8 3v13h13M8 16l-5 5"/></svg><span class="rail-label">Room</span></button>
-        </div>
-        <div class="rail-group">
-          <button type="button" data-drawer="peq" data-dock-target="bottom" data-tabs="analyze" aria-expanded="false" aria-controls="bottomDrawer" data-name="EQ" data-desc="Edit the preset's PEQ bands and the APO overlay" aria-description="Edit the preset's PEQ bands and the APO overlay"><svg class="rail-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3v18M12 3v18M18 3v18M4 8h4M10 15h4M16 10h4"/></svg><span class="rail-label">EQ</span></button>
-          <button type="button" data-drawer="surround" data-dock-target="bottom" data-tabs="analyze" aria-expanded="false" aria-controls="bottomDrawer" data-name="Surround" data-desc="Virtual 7.1: upmix to a speaker ring on headphones" aria-description="Virtual 7.1: upmix to a speaker ring on headphones"><svg class="rail-icon" style="width:25px;height:25px" viewBox="0 -1 24 24" aria-hidden="true"><g fill="currentColor" stroke="none"><path transform="rotate(0 12 12.5)" d="M10.3 .5h3.4v2l1.9 2.7H8.4l1.9-2.7z"/><path transform="rotate(-65 12 12.5)" d="M10.3 .5h3.4v2l1.9 2.7H8.4l1.9-2.7z"/><path transform="rotate(65 12 12.5)" d="M10.3 .5h3.4v2l1.9 2.7H8.4l1.9-2.7z"/><path transform="rotate(-130 12 12.5)" d="M10.3 .5h3.4v2l1.9 2.7H8.4l1.9-2.7z"/><path transform="rotate(130 12 12.5)" d="M10.3 .5h3.4v2l1.9 2.7H8.4l1.9-2.7z"/><circle cx="12" cy="11" r="2.1"/><path d="M8.2 17c0-2.3 1.7-3.3 3.8-3.3s3.8 1 3.8 3.3z"/></g></svg><span class="rail-label">Surround</span></button>
-        </div>
-      </nav>
       <nav id="uiTabBar" class="rail-group" role="tablist" aria-label="Workspace" aria-orientation="vertical">
         <button type="button" role="tab" id="uiTabBtn-analyze" data-ui-tab-btn="analyze" aria-selected="true" aria-controls="analyzeGrid" data-name="Graph" data-desc="Frequency response; draw and edit EQ" aria-description="Frequency response; draw and edit EQ"><svg class="rail-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4v16h16M7 15l4-5 3 3 5-6"/></svg><span class="rail-label">Graph</span></button>
         <button type="button" role="tab" id="uiTabBtn-live" data-ui-tab-btn="live" aria-selected="false" tabindex="-1" aria-controls="liveWorkspacePanel" data-name="Live" data-desc="Run system audio through the chain in real time" aria-description="Run system audio through the chain in real time"><svg class="rail-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6.6 5a9.9 9.9 0 000 14M17.4 5a9.9 9.9 0 010 14"/></svg><span class="live-dot" aria-hidden="true"></span><span class="rail-label">Live</span></button>
-        <button type="button" role="tab" id="uiTabBtn-spatial" data-ui-tab-btn="spatial" aria-selected="false" tabindex="-1" aria-controls="spatialSection" data-name="Spatial" data-desc="Play object audio on virtual speakers around you" aria-description="Play object audio on virtual speakers around you"><span class="rail-icon spatial-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><g fill="currentColor" stroke="none"><circle cx="12" cy="10" r="2.1"/><path d="M7.9 16.6c0-2.6 1.8-3.7 4.1-3.7s4.1 1.1 4.1 3.7z"/></g></svg><svg id="spatialRing" viewBox="0 0 24 24"><path d="M20.7 9.7A9 9 0 1 1 14.3 3.3"/><circle cx="18.4" cy="5.6" r="2.3" fill="currentColor" stroke="none"/></svg></span><span class="rail-label">Spatial</span></button>
+        <button type="button" role="tab" id="uiTabBtn-spatial" data-ui-tab-btn="spatial" aria-selected="false" tabindex="-1" aria-controls="spatialSection" data-name="Spatial" data-desc="Play object audio on virtual speakers around you" aria-description="Play object audio on virtual speakers around you"><span class="rail-icon spatial-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><g fill="currentColor" stroke="none"><circle cx="12" cy="10" r="2.1"/><path d="M7.9 16.6c0-2.6 1.8-3.7 4.1-3.7s4.1 1.1 4.1 3.7z"/></g></svg><svg id="spatialRing" viewBox="0 0 24 24"><path d="M20.7 9.7A9 9 0 1 1 14.3 3.3"/><circle cx="18.4" cy="5.6" r="2.3" fill="currentColor" stroke="none"/></svg><canvas id="spatialRingTurning" width="0" height="0"></canvas></span><span class="rail-label">Spatial</span></button>
         <button type="button" role="tab" id="uiTabBtn-mushra" data-ui-tab-btn="mushra" aria-selected="false" tabindex="-1" aria-controls="mushraStudioSection" data-name="MUSHRA" data-desc="Blind listening test of EQ and room variations" aria-description="Blind listening test of EQ and room variations"><svg class="rail-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 15v-3a8 8 0 0116 0v3M4 15h3v5H5a1 1 0 01-1-1zM20 15h-3v5h2a1 1 0 001-1z"/></svg><span class="rail-label">MUSHRA</span></button>
       </nav>
+      <!-- Narrow screens: layout.rs moves the drawer tabs here -->
+      <nav id="railDrawers" class="drawer-slot" aria-label="Panels"></nav>
     </header>
 
     <aside id="sideDrawer" class="drawer" data-dock="side">
-      <div class="drawer-head"><h2>Files</h2><button type="button" class="lg-btn px-2.5 py-1 text-[11px] font-semibold" data-drawer-close>Close</button></div>
+      <div class="drawer-head">
+        <div class="drawer-slot">
+          <div class="rail-group" data-drawer-tabs="analyze" data-home="side">
+            <button type="button" data-drawer="files" data-dock-target="side" data-tabs="analyze" aria-expanded="true" aria-controls="sideDrawer" data-name="Files" data-desc="Load and save headphone curves, presets and IRs" aria-description="Load and save headphone curves, presets and IRs"><svg class="rail-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2z"/></svg><span class="rail-label">Files</span></button>
+            <button type="button" data-drawer="room" data-dock-target="side" data-tabs="analyze" aria-expanded="false" aria-controls="sideDrawer" data-name="Room" data-desc="Pick a room and listener, place speakers, generate a BRIR" aria-description="Pick a room and listener, place speakers, generate a BRIR"><svg class="rail-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 8h13v13H3zM3 8l5-5h13v13l-5 5M16 8l5-5"/><path style="stroke-width:1.5" stroke-dasharray="1.2 3" d="M8 3v13h13M8 16l-5 5"/></svg><span class="rail-label">Room</span></button>
+          </div>
+          <div class="rail-group" data-drawer-tabs="spatial" data-home="side" hidden>
+            <button type="button" data-drawer="playlist" data-dock-target="side" data-tabs="spatial" aria-expanded="false" aria-controls="sideDrawer" data-name="Player" data-desc="Tracks, playlists and what is playing" aria-description="Tracks, playlists and what is playing"><svg class="rail-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h7M4 18h7"/><path fill="currentColor" d="M15 11.5v7l5.5-3.5z"/></svg><span class="rail-label">Player</span></button>
+            <button type="button" data-drawer="renderer" data-dock-target="side" data-tabs="spatial" aria-expanded="false" aria-controls="sideDrawer" data-name="Renderer" data-desc="Room, speaker layout and decoder settings" aria-description="Room, speaker layout and decoder settings"><svg class="rail-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="5.5" y="3" width="13" height="18" rx="2"/><circle cx="12" cy="14.5" r="3"/><path d="M12 7.5h.01"/></svg><span class="rail-label">Renderer</span></button>
+          </div>
+        </div>
+        <h2>Files</h2>
+        <button type="button" class="lg-btn px-2.5 py-1 text-[11px] font-semibold" data-drawer-close>Close</button>
+      </div>
       <div class="drawer-body">
 
         <div id="spatialDrop" data-drawer-panel="playlist" hidden>
@@ -1374,7 +1413,7 @@
             <summary><span class="fold-dot bg-sky-400"></span>Decoder</summary>
             <div class="fold-body"><div class="grid gap-2.5">
             <label class="text-[11px] text-slate-300">Layout
-              <select id="spatialLayoutSelect" class="lg-input w-full mt-1 px-2 py-1.5 text-xs"><option value="7.1.4">7.1.4</option><option value="5.1.4">5.1.4</option><option value="7.1">7.1</option><option value="5.1">5.1</option><option value="2.0">2.0</option></select></label>
+              <select id="spatialLayoutSelect" class="lg-input w-full mt-1 px-2 py-1.5 text-xs"><option value="7.1.4">7.1.4</option><option value="9.1.6">9.1.6</option><option value="9.1.4">9.1.4</option><option value="22.2">22.2</option><option value="7.1.6">7.1.6</option><option value="5.1.4">5.1.4</option><option value="9.1.2">9.1.2</option><option value="7.1.2">7.1.2</option><option value="5.1.2">5.1.2</option><option value="9.1">9.1</option><option value="7.1">7.1</option><option value="5.1">5.1</option><option value="2.0">2.0</option></select></label>
             <label class="text-[11px] text-slate-300">Preamp dB
               <input id="spatialPreampInput" type="number" value="0" min="-60" max="20" step="0.5" class="lg-input w-full mt-1 px-2 py-1.5 text-xs font-mono" /></label>
             <label class="text-[11px] text-slate-300">Dialogue level
@@ -2391,22 +2430,22 @@
                   <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="m15 15 6-6m0 0-6-6m6 6H9a6 6 0 0 0 0 12h3" /></svg>
                 </button>
             </div>
+          </div>
+          <div id="toolModeSeg" class="lg-trough lg-segmented inline-flex items-center gap-1 p-1">
+            <div class="lg-seg-thumb" data-tint="purple"></div>
+            <button id="toolModeEqBtn" class="lg-seg-btn px-2.5 py-1 text-xs font-semibold text-white" title="Drag to draw EQ · wheel on a node adjusts Q">
+              <svg class="rail-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 19C3 10.5 7 6 12 6s9 4.5 9 13"/><circle cx="12" cy="6" r="3" fill="currentColor" stroke="none"/></svg><span class="rail-label">EQ</span>
+            </button>
+            <button id="toolModePanBtn" class="lg-seg-btn px-2.5 py-1 text-xs font-medium text-slate-300 hover:text-white" title="Drag to pan">
+              <svg class="rail-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 11V6a2 2 0 0 0-4 0M14 10V4a2 2 0 0 0-4 0v2M10 10.5V6a2 2 0 0 0-4 0v8"/><path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15"/></svg><span class="rail-label">Pan</span>
+            </button>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
             <div class="flex items-center gap-1">
               <button id="zoomInBtn" class="lg-btn px-2.5 py-1 text-xs font-mono text-slate-100" title="Zoom in">+</button>
               <button id="zoomOutBtn" class="lg-btn px-2.5 py-1 text-xs font-mono text-slate-100" title="Zoom out">−</button>
               <button id="resetViewBtn" class="lg-btn px-3 py-1 text-xs font-medium text-sky-200" title="Reset view (or double-click empty graph)">Reset</button>
             </div>
-            <div id="toolModeSeg" class="lg-trough lg-segmented inline-flex items-center gap-1 p-1">
-              <div class="lg-seg-thumb" data-tint="purple"></div>
-              <button id="toolModeEqBtn" class="lg-seg-btn px-2.5 py-1 text-xs font-semibold text-white" title="Drag to draw EQ · wheel on a node adjusts Q">
-                EQ
-              </button>
-              <button id="toolModePanBtn" class="lg-seg-btn px-2.5 py-1 text-xs font-medium text-slate-300 hover:text-white" title="Drag to pan">
-                Pan
-              </button>
-            </div>
-          </div>
-          <div class="flex items-center gap-2">
             <button id="graphAutoEqBtn" class="lg-btn lg-btn-emerald px-3 py-1.5 text-xs font-semibold flex items-center gap-1.5" title="Match the target broadly; keep narrow (Q&gt;3) &amp; ≥4 kHz detail">
               <span>Auto EQ</span>
             </button>
@@ -2535,14 +2574,19 @@
 
     <!-- Live workspace: realtime input/output -->
     <section id="liveWorkspacePanel" data-ui-tab-panel="live" class="workspace" hidden>
+      <div class="bar">
+        <div class="flex flex-wrap items-center gap-2.5">
+          <h2 class="ws-title">Live</h2>
+          <span id="liveRoutingStatusDot" class="w-2.5 h-2.5 rounded-full bg-slate-500 shrink-0"></span>
+          <span id="liveRoutingStatusText" class="text-[11px] font-mono text-slate-300/80">Live input idle</span>
+          <span id="liveInputDb" class="text-[11px] font-mono tabular-nums text-slate-300/80">in -∞ dBFS</span>
+        </div>
+      </div>
       <div id="liveRoutingPanel">
         <div class="lg-panel p-4 sm:p-5 space-y-3">
           <div class="flex flex-wrap items-center gap-2.5">
             <span class="w-2 h-2 rounded-full bg-rose-400 shadow-[0_0_10px_rgba(251,113,133,0.9)] shrink-0"></span>
             <h3 class="text-sm font-semibold text-white">Input</h3>
-            <span id="liveRoutingStatusDot" class="w-2.5 h-2.5 rounded-full bg-slate-500 shrink-0"></span>
-            <span id="liveRoutingStatusText" class="text-[11px] font-mono text-slate-300/80">Live input idle</span>
-            <span id="liveInputDb" class="text-[11px] font-mono tabular-nums text-slate-300/80">in -∞ dBFS</span>
           </div>
           <div class="lg-subcard p-3 space-y-2.5">
           <div class="flex flex-wrap items-center gap-2">
@@ -2683,11 +2727,6 @@
           <h2 class="ws-title">Spatial</h2>
           <span id="spatialStatusLine" class="text-[11px] font-mono text-slate-400" aria-live="polite"></span>
         </div>
-        <div class="flex flex-wrap items-center gap-2">
-          <button type="button" class="lg-btn px-3 py-1.5 text-xs font-semibold" data-drawer="playlist" data-dock-target="side" data-tabs="spatial" aria-expanded="false" aria-controls="sideDrawer">Player</button>
-          <button type="button" class="lg-btn px-3 py-1.5 text-xs font-semibold" data-drawer="renderer" data-dock-target="side" data-tabs="spatial" aria-expanded="false" aria-controls="sideDrawer">Renderer</button>
-          <button type="button" class="lg-btn px-3 py-1.5 text-xs font-semibold" data-drawer="spatial-details" data-dock-target="bottom" data-tabs="spatial" aria-expanded="false" aria-controls="bottomDrawer">Details</button>
-        </div>
       </div>
       <div id="spatialSpeakerStage" tabindex="0" role="group" aria-label="Speaker space; arrow keys turn it" title="Drag to turn, click a speaker for its level">
         <canvas id="spatialRoomCanvas"></canvas>
@@ -2704,6 +2743,7 @@
           <button id="spatialClearSoloBtn" type="button" class="lg-btn lg-btn-rose hidden px-2.5 py-1 text-[11px]">Clear solo</button>
         </div>
         <div class="flex items-center gap-2">
+          <button type="button" class="lg-btn px-2.5 py-1 text-[11px]" data-drawer="spatial-details" data-dock-target="bottom" data-tabs="spatial" aria-expanded="false" aria-controls="bottomDrawer">Details</button>
           <button id="spatialObjectsBtn" type="button" class="lg-btn px-2.5 py-1 text-[11px]" aria-pressed="true" title="Show the decoded sound objects">Objects</button>
           <button id="spatialResetViewBtn" type="button" class="lg-btn px-2.5 py-1 text-[11px]">Reset view</button>
         </div>
@@ -2751,8 +2791,17 @@
       </div>
     </section>
 
-    <aside id="bottomDrawer" class="drawer" data-dock="bottom" hidden>
-      <div class="drawer-head"><h2></h2><button type="button" class="lg-btn px-2.5 py-1 text-[11px] font-semibold" data-drawer-close>Close</button></div>
+    <aside id="bottomDrawer" class="drawer" data-dock="bottom">
+      <div class="drawer-head">
+        <h2>EQ</h2>
+        <div class="drawer-slot">
+          <div class="rail-group" data-drawer-tabs="analyze" data-home="bottom">
+            <button type="button" data-drawer="peq" data-dock-target="bottom" data-tabs="analyze" aria-expanded="true" aria-controls="bottomDrawer" data-name="EQ" data-desc="Edit the preset's PEQ bands and the APO overlay" aria-description="Edit the preset's PEQ bands and the APO overlay"><svg class="rail-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3v18M12 3v18M18 3v18M4 8h4M10 15h4M16 10h4"/></svg><span class="rail-label">EQ</span></button>
+            <button type="button" data-drawer="surround" data-dock-target="bottom" data-tabs="analyze" aria-expanded="false" aria-controls="bottomDrawer" data-name="Surround" data-desc="Virtual 7.1: upmix to a speaker ring on headphones" aria-description="Virtual 7.1: upmix to a speaker ring on headphones"><svg class="rail-icon" style="width:25px;height:25px" viewBox="0 -1 24 24" aria-hidden="true"><g fill="currentColor" stroke="none"><path transform="rotate(0 12 12.5)" d="M10.3 .5h3.4v2l1.9 2.7H8.4l1.9-2.7z"/><path transform="rotate(-65 12 12.5)" d="M10.3 .5h3.4v2l1.9 2.7H8.4l1.9-2.7z"/><path transform="rotate(65 12 12.5)" d="M10.3 .5h3.4v2l1.9 2.7H8.4l1.9-2.7z"/><path transform="rotate(-130 12 12.5)" d="M10.3 .5h3.4v2l1.9 2.7H8.4l1.9-2.7z"/><path transform="rotate(130 12 12.5)" d="M10.3 .5h3.4v2l1.9 2.7H8.4l1.9-2.7z"/><circle cx="12" cy="11" r="2.1"/><path d="M8.2 17c0-2.3 1.7-3.3 3.8-3.3s3.8 1 3.8 3.3z"/></g></svg><span class="rail-label">Surround</span></button>
+          </div>
+        </div>
+        <button type="button" class="lg-btn px-2.5 py-1 text-[11px] font-semibold" data-drawer-close>Close</button>
+      </div>
       <div class="drawer-body">
         <div data-drawer-panel="surround" hidden>
           <div id="upmix71Panel">
@@ -2986,7 +3035,7 @@
             </div>
           </div>
         </div>
-        <div data-drawer-panel="peq" hidden>
+        <div data-drawer-panel="peq">
           <div id="peqWorkbenchSection" class="space-y-4">
             <div class="flex flex-wrap items-center gap-2">
               <div id="workbenchTabSeg" class="lg-trough lg-segmented inline-flex p-1 gap-1">
@@ -3285,8 +3334,8 @@
   <script type="module">
     // The whole application is native/ui-core. The WASM's address has the version too,
     // so the service worker never pairs new glue with old WASM.
-    import init from "./vendor/ui-core/ui-core.js?v=20261228-4";
-    init({ module_or_path: "vendor/ui-core/ui-core_bg.wasm?v=20261228-4" });
+    import init from "./vendor/ui-core/ui-core.js?v=20261228-9";
+    init({ module_or_path: "vendor/ui-core/ui-core_bg.wasm?v=20261228-9" });
   </script>
   <script>
     // Disk app-shell cache (sw.js): repeat loads serve versioned scripts /
