@@ -21,9 +21,9 @@
   <meta name="twitter:image:alt" content="MyBRIR logo and name above the left and right speaker responses drawn over their target. High-performance Rust DSP engine." />
   <link rel="icon" type="image/png" sizes="512x512" href="media/favicon.png" />
   <link rel="apple-touch-icon" href="media/favicon.png" />
-  <link rel="modulepreload" data-app href="vendor/ui-core/ui-core.js?v=20261229-5" />
-  <link rel="preload" as="fetch" crossorigin href="vendor/ui-core/ui-core_bg.wasm?v=20261229-5" />
-  <link rel="stylesheet" href="css/tailwind.css?v=20261229-5" />
+  <link rel="modulepreload" data-app href="vendor/ui-core/ui-core.js?v=20261229-6" />
+  <link rel="preload" as="fetch" crossorigin href="vendor/ui-core/ui-core_bg.wasm?v=20261229-6" />
+  <link rel="stylesheet" href="css/tailwind.css?v=20261229-6" />
   
   
   <style>
@@ -1337,7 +1337,7 @@
   <div id="app" data-tab="analyze">
     <header id="rail">
       <div class="rail-top">
-        <div class="rail-logo" data-name="MyBRIR 2.7.1" data-desc="Build 8570458, 2026-12-29"><img src="media/favicon.png" alt="MyBRIR" width="40" height="40"></div>
+        <div class="rail-logo" data-name="MyBRIR 2.7.2" data-desc="Build 8570458, 2026-12-29"><img src="media/favicon.png" alt="MyBRIR" width="40" height="40"></div>
       </div>
       <nav id="uiTabBar" class="rail-group" role="tablist" aria-label="Workspace" aria-orientation="vertical">
         <button type="button" role="tab" id="uiTabBtn-analyze" data-ui-tab-btn="analyze" aria-selected="true" aria-controls="analyzeGrid" data-name="Graph" data-desc="Frequency response; draw and edit EQ" aria-description="Frequency response; draw and edit EQ"><svg class="rail-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4v16h16M7 15l4-5 3 3 5-6"/></svg><span class="rail-label">Graph</span></button>
@@ -3337,8 +3337,8 @@
   <script type="module">
     // The whole application is native/ui-core. The WASM's address has the version too,
     // so the service worker never pairs new glue with old WASM.
-    import init from "./vendor/ui-core/ui-core.js?v=20261229-5";
-    init({ module_or_path: "vendor/ui-core/ui-core_bg.wasm?v=20261229-5" });
+    import init from "./vendor/ui-core/ui-core.js?v=20261229-6";
+    init({ module_or_path: "vendor/ui-core/ui-core_bg.wasm?v=20261229-6" });
   </script>
   <script>
     // Disk app-shell cache (sw.js): repeat loads serve versioned scripts /
