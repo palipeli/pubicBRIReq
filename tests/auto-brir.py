@@ -92,6 +92,14 @@ def main():
             one("listener", lambda: put("ashListenerSelect", page.evaluate("[...ashListenerSelect.options].find((o) => !o.selected).value")),
                 lambda: page.evaluate("pickListener.textContent.trim() !== ''"))
             one("three rooms in a row: only the last", lambda: [put("ashSpaceSelect", r) for r in ("AS-006", "AS-036", "AS-043")], lambda: space() == "AS-043")
+            drag = """async () => { const o = [...ashFlAzimSelect.options].map((x) => x.value).slice(3, 9);
+              for (const v of o) { ashFlAzimSelect.value = v; ashFlAzimSelect.dispatchEvent(new Event('change', { bubbles: true })); await new Promise((r) => setTimeout(r, 60)); } }"""
+            one("a dragged speaker: once, at the end", lambda: page.evaluate(drag),
+                lambda: page.evaluate("state.brirProvenance.fl.azDeg === +ashFlAzimSelect.value"))
+            # Changed again while the first one is being generated.
+            page.evaluate("async (set) => { set = eval('(' + set + ')'); set(['ashDirectGainSlider', '5']); await new Promise((r) => setTimeout(r, 15)); set(['ashDirectGainSlider', '6']); }", SET)
+            page.wait_for_timeout(2500)
+            check("the last of two quick changes stays", page.evaluate("state.brirProvenance.directGainDb") == 6)
             one("next room, pressed twice", lambda: page.evaluate("roomNextBtn.click(); roomNextBtn.click()"),
                 lambda: space() == page.evaluate("ashSpaceSelect.value") != "AS-043")
             none("export format", lambda: put("ashExportBitDepthSelect", "32f"))

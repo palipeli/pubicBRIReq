@@ -396,18 +396,18 @@ async fn generate_shown(request: Request) -> J {
 /// room list; its handler announces the room if that changed.
 const NOT_IN_BRIR: [&str; 3] = ["advCorsProxy", "ashSpaceCategorySelect", "ashExportBitDepthSelect"];
 
-/// A setting of the BRIR changed: generate it once no other change follows.
-fn changed() {
+/// A setting of the BRIR changed: generate it, after `delay` ms without another change.
+fn changed(delay: u32) {
     REVISION.set(REVISION.get() + 1);
     DUE.set(true);
-    schedule_auto(150);
+    schedule_auto(delay);
 }
 
 fn schedule_auto(delay: u32) {
     AUTO_TIMER.set(Some(Timeout::new(delay, || {
         // A speaker set or a blind test has the settings and the engine.
         if busy() || AUTO.get() || undo::paused() {
-            return schedule_auto(50);
+            return schedule_auto(10);
         }
         DUE.set(false);
         AUTO.set(true);
@@ -596,7 +596,7 @@ async fn own_listener(file: J) -> R<String> {
     data::use_own_listener(&sofa, &name);
     persist::keep_upload("userSofa", &file);
     surround::listener_changed();
-    changed();
+    changed(0);
     Ok(format!("Loaded local listener SOFA: {name}"))
 }
 
@@ -604,7 +604,7 @@ async fn own_room(file: J) -> R<String> {
     let name = file.str("name");
     data::use_own_room(&file, &name).await?;
     persist::keep_upload("customRoom", &file);
-    changed();
+    changed(0);
     Ok(format!("Loaded custom room IR: {name}"))
 }
 
@@ -614,7 +614,7 @@ async fn own_target(file: J) -> R<String> {
     persist::use_room_target(&npy, &name);
     persist::keep_upload("userRoomTarget", &file);
     id("ashRoomTargetSelect").set("value", "user");
-    changed();
+    changed(0);
     Ok(format!("Loaded user room target FIR: {name} ({} taps)", ash().get("userRoomTargetFir").len()))
 }
 
@@ -624,7 +624,7 @@ async fn own_sub(file: J) -> R<String> {
     persist::use_sub(&npy, &name);
     persist::keep_upload("userSub", &file);
     id("ashLfExtSelect").set("value", "user");
-    changed();
+    changed(0);
     Ok(format!("Loaded user LF-extension BRIR: {name} ({} smp/ch)", ash().get("userSubChs").idx(0).len()))
 }
 
@@ -689,7 +689,7 @@ pub fn init() {
         if wanted() {
             spawn(data::load_room());
         }
-        changed();
+        changed(0);
         toast("Unloaded the room file. The BRIR uses the room chosen in the Room panel again.", "info");
     });
     id("ashListenerTypeSelect").on("change", |_| data::fill_datasets());
@@ -746,8 +746,10 @@ pub fn init() {
         let shapes = (name.starts_with("ash") || name.starts_with("adv")) && el.str("type") != "file" && !NOT_IN_BRIR.contains(&name.as_str());
         // The sample rate in the Files panel must not replace a loaded file.
         let foreign = name == "ashSampleRateSelect" && !state().bool("brirProvenance");
+        // A speaker dragged on the map and a number being stepped change many times.
+        let dragged = name.ends_with("AzimSelect") && !e.bool("isTrusted");
         if shapes && !foreign && !undo::restoring() {
-            changed();
+            changed(if dragged || el.str("type") == "number" { 150 } else { 0 });
         }
     });
     // "Export IR" in the Room panel and "BRIR WAV" in the Files panel.
