@@ -27,9 +27,9 @@
     content="MyBRIR logo and name above the left and right speaker responses drawn over their target. High-performance Rust DSP engine." />
   <link rel="icon" type="image/png" sizes="512x512" href="media/favicon.png" />
   <link rel="apple-touch-icon" href="media/favicon.png" />
-  <link rel="modulepreload" data-app href="vendor/ui-core/ui-core.js?v=20261229-7" />
-  <link rel="preload" as="fetch" crossorigin href="vendor/ui-core/ui-core_bg.wasm?v=20261229-7" />
-  <link rel="stylesheet" href="css/tailwind.css?v=20261229-7" />
+  <link rel="modulepreload" data-app href="vendor/ui-core/ui-core.js?v=20261230-3" />
+  <link rel="preload" as="fetch" crossorigin href="vendor/ui-core/ui-core_bg.wasm?v=20261230-3" />
+  <link rel="stylesheet" href="css/tailwind.css?v=20261230-3" />
 
 
   <style>
@@ -160,6 +160,13 @@
       overflow: hidden;
       background: var(--bg-dark);
       color-scheme: light dark;
+    }
+
+    html.theme-switching,
+    html.theme-switching *,
+    html.theme-switching *::before,
+    html.theme-switching *::after {
+      transition: none !important;
     }
 
     body::before {
@@ -4649,7 +4656,8 @@
 
           <!-- Floating Precision Crosshair HUD -->
           <div id="hoverTooltip"
-            class="hidden pointer-events-none absolute top-3 left-16 z-20 lg-subcard px-4 py-3 bg-slate-950/75 text-xs font-mono tabular-nums space-y-1 min-w-[275px]">
+            class="hidden pointer-events-none absolute top-3 left-16 z-20 lg-subcard px-4 py-3 bg-slate-950/75 text-xs font-mono tabular-nums space-y-1 min-w-[275px]"
+            style="contain: layout style paint;">
             <div class="flex items-center justify-between border-b border-white/10 pb-1.5 mb-1">
               <span class="text-slate-300/75">Frequency</span>
               <span id="ttFreq" class="text-white font-bold">1,000 Hz</span>
@@ -4788,7 +4796,7 @@
           <h2 class="ws-title">Live</h2>
           <span id="liveRoutingStatusDot" class="w-2.5 h-2.5 rounded-full bg-slate-500 shrink-0"></span>
           <span id="liveRoutingStatusText" class="text-[11px] font-mono text-slate-300/80">Live input idle</span>
-          <span id="liveInputDb" class="text-[11px] font-mono tabular-nums text-slate-300/80">in -∞ dBFS</span>
+          <span id="liveInputDb" class="text-[11px] font-mono tabular-nums text-slate-300/80" style="contain: layout style; display: inline-block; min-width: 7.5rem;">in -∞ dBFS</span>
         </div>
       </div>
       <div id="liveRoutingPanel">
@@ -4914,24 +4922,24 @@
             <span class="w-2 h-2 rounded-full bg-indigo-400 shadow-[0_0_10px_rgba(129,140,248,0.9)] shrink-0"></span>
             <h3 class="text-sm font-semibold text-white">Details</h3>
           </div>
-          <div class="lg-subcard p-3 grid grid-cols-1 sm:grid-cols-2 gap-x-6 text-[11px]">
-            <div class="flex justify-between gap-3 py-1.5 border-b border-white/10"><span
+          <div class="lg-subcard p-3 grid grid-cols-1 sm:grid-cols-2 gap-x-6 text-[11px]" style="contain: layout style;">
+            <div class="flex justify-between gap-3 py-1.5 border-b border-white/10" style="contain: layout style;"><span
                 class="text-slate-400">Context</span><span id="liveDetailCtx"
                 class="font-mono text-slate-100 text-right">—</span></div>
-            <div class="flex justify-between gap-3 py-1.5 border-b border-white/10"><span class="text-slate-400">Input
+            <div class="flex justify-between gap-3 py-1.5 border-b border-white/10" style="contain: layout style;"><span class="text-slate-400">Input
                 track</span><span id="liveDetailInput" class="font-mono text-slate-100 text-right">—</span></div>
-            <div class="flex justify-between gap-3 py-1.5 border-b border-white/10"><span class="text-slate-400">Output
+            <div class="flex justify-between gap-3 py-1.5 border-b border-white/10" style="contain: layout style;"><span class="text-slate-400">Output
                 sink</span><span id="liveDetailOutput" class="font-mono text-slate-100 text-right">—</span></div>
-            <div class="flex justify-between gap-3 py-1.5 border-b border-white/10"><span class="text-slate-400">DSP
+            <div class="flex justify-between gap-3 py-1.5 border-b border-white/10" style="contain: layout style;"><span class="text-slate-400">DSP
                 graph</span><span id="liveDetailGraph" class="font-mono text-slate-100 text-right">—</span></div>
-            <div class="flex justify-between gap-3 py-1.5 border-b border-white/10"><span class="text-slate-400">DSP
+            <div class="flex justify-between gap-3 py-1.5 border-b border-white/10" style="contain: layout style;"><span class="text-slate-400">DSP
                 engine</span><span id="liveDetailEngine" class="font-mono text-slate-100 text-right">—</span></div>
-            <div class="flex justify-between gap-3 py-1.5 border-b border-white/10"><span class="text-slate-400">JS
+            <div class="flex justify-between gap-3 py-1.5 border-b border-white/10" style="contain: layout style;"><span class="text-slate-400">JS
                 heap</span><span id="liveDetailHeap" class="font-mono text-slate-100 text-right">—</span></div>
-            <div class="flex justify-between gap-3 py-1.5 border-b border-white/10"><span
+            <div class="flex justify-between gap-3 py-1.5 border-b border-white/10" style="contain: layout style;"><span
                 class="text-slate-400">Battery</span><span id="liveDetailBattery"
                 class="font-mono text-slate-100 text-right">—</span></div>
-            <div class="flex justify-between gap-3 py-1.5 border-b border-white/10"><span class="text-slate-400">Meter
+            <div class="flex justify-between gap-3 py-1.5 border-b border-white/10" style="contain: layout style;"><span class="text-slate-400">Meter
                 loop</span><span id="liveDetailFps" class="font-mono text-slate-100 text-right">—</span></div>
           </div>
           <div class="lg-subcard p-3 flex flex-wrap items-center gap-x-4 gap-y-2">
@@ -5521,13 +5529,11 @@
         </button>
         <div class="flex-1 flex items-center gap-2 min-w-[140px]">
           <span id="audioCurrentTime"
-            class="text-xs font-mono tabular-nums text-sky-200 w-11 text-right shrink-0">00:00</span>
+            class="text-xs font-mono tabular-nums text-sky-200 w-11 text-right shrink-0" style="contain: layout style;">00:00</span>
           <div class="relative flex-1 h-5 flex items-center">
             <div
               class="w-full h-2 rounded-full bg-white/10 border border-white/10 overflow-hidden pointer-events-none shadow-inner">
-              <div id="audioScrubFill"
-                class="h-full bg-gradient-to-r from-cyan-300 via-sky-400 to-indigo-400 rounded-full shadow-[0_0_12px_rgba(56,189,248,0.6)]"
-                style="width: 0%;"></div>
+              <canvas id="audioScrubFill" width="256" height="2" class="block w-full h-full"></canvas>
             </div>
             <input id="audioScrubber" type="range" min="0" max="1000" step="1" value="0" disabled
               class="lg-range scrub absolute inset-0 w-full" title="Seek playback position" />
@@ -5577,13 +5583,11 @@
         </button>
         <div class="flex-1 flex items-center gap-2 min-w-[140px]">
           <span id="spatialTimeLabel"
-            class="text-xs font-mono tabular-nums text-sky-200 w-11 text-right shrink-0">0:00</span>
+            class="text-xs font-mono tabular-nums text-sky-200 w-11 text-right shrink-0" style="contain: layout style;">0:00</span>
           <div class="relative flex-1 h-5 flex items-center">
             <div
               class="w-full h-2 rounded-full bg-white/10 border border-white/10 overflow-hidden pointer-events-none shadow-inner">
-              <div id="spatialSeekFill"
-                class="h-full bg-gradient-to-r from-cyan-300 via-sky-400 to-indigo-400 rounded-full" style="width: 0%;">
-              </div>
+              <canvas id="spatialSeekFill" width="256" height="2" class="block w-full h-full"></canvas>
             </div>
             <input id="spatialSeekRange" type="range" min="0" max="0" step="1" value="0" disabled aria-label="Seek"
               class="lg-range scrub absolute inset-0 w-full" />
@@ -5770,13 +5774,11 @@
       </div>
       <div class="flex items-center gap-2.5 min-w-0 flex-1">
         <span id="mushraCurrentTime"
-          class="text-xs font-mono tabular-nums text-sky-200 w-11 text-right shrink-0">00:00</span>
+          class="text-xs font-mono tabular-nums text-sky-200 w-11 text-right shrink-0" style="contain: layout style;">00:00</span>
         <div class="relative flex-1 h-5 flex items-center min-w-[120px]">
           <div
             class="w-full h-2 rounded-full bg-white/10 border border-white/10 overflow-hidden pointer-events-none shadow-inner">
-            <div id="mushraScrubFill"
-              class="h-full bg-gradient-to-r from-cyan-300 via-sky-400 to-indigo-400 rounded-full shadow-[0_0_12px_rgba(56,189,248,0.6)]"
-              style="width: 0%;"></div>
+            <canvas id="mushraScrubFill" width="256" height="2" class="block w-full h-full"></canvas>
           </div>
           <input id="mushraScrubber" type="range" min="0" max="1000" step="1" value="0" disabled
             class="lg-range scrub absolute inset-0 w-full" title="Seek playback position during MUSHRA test" />
@@ -5795,8 +5797,8 @@
   <script type="module">
     // The whole application is native/ui-core. The WASM's address has the version too,
     // so the service worker never pairs new glue with old WASM.
-    import init from "./vendor/ui-core/ui-core.js?v=20261229-7";
-    init({ module_or_path: "vendor/ui-core/ui-core_bg.wasm?v=20261229-7" });
+    import init from "./vendor/ui-core/ui-core.js?v=20261230-3";
+    init({ module_or_path: "vendor/ui-core/ui-core_bg.wasm?v=20261230-3" });
   </script>
   <script>
     // Disk app-shell cache (sw.js): repeat loads serve versioned scripts /

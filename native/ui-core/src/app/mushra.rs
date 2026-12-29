@@ -140,6 +140,16 @@ pub fn active() -> bool {
     with(|s| s.active)
 }
 
+pub fn auditioning() -> bool {
+    with(|s| s.active && s.audition.is_some())
+}
+
+fn clear_decoded_tracks() {
+    for t in engine().get("tracks").iter() {
+        t.set("decodedBuffer", NULL);
+    }
+}
+
 pub struct Audition {
     pub preset: J,
     pub source: Option<Source>,
@@ -218,20 +228,17 @@ async fn match_all(report: Report<'_>) -> bool {
             let total = jobs.len();
             let all = async {
                 let track = decoded(&track).await?;
-                // Independent of each other; as many at once as fit into 256 MB.
-                let bytes = track.f64("length") * track.f64("numberOfChannels") * 4.0;
-                let batch = ((256.0 * 1024.0 * 1024.0 / bytes.max(1.0)) as usize).clamp(1, 4);
-                let mut levels = Vec::new();
-                for part in jobs.chunks(batch) {
-                    status(&format!("Matching loudness (ITU-R BS.1770): {}/{total} ({})...", levels.len() + 1, part[0].0));
-                    report(levels.len(), total, part[0].0);
-                    let runs = part.iter().map(|(_, preset, brir)| measure(track.clone(), preset.clone(), brir.clone()));
-                    levels.extend(futures_util::future::try_join_all(runs).await?);
+                let mut levels = Vec::with_capacity(total);
+                for (i, (label, preset, brir)) in jobs.iter().enumerate() {
+                    status(&format!("Matching loudness (ITU-R BS.1770): {}/{total} ({label})...", i + 1));
+                    report(i, total, label);
+                    levels.push(measure(track.clone(), preset.clone(), brir.clone()).await?);
                     if !current() {
                         return Ok(None);
                     }
                 }
                 report(total, total, KEYS[total.saturating_sub(2)]);
+                cores::collect_soon();
                 R::Ok(Some(levels))
             };
             match all.await {
@@ -1139,11 +1146,14 @@ fn set_mode(mode: Mode) {
             s.audition = None;
             s.revealed = false;
             s.stimuli.clear();
+            s.made.clear();
         }
         s.mode = mode;
         ended
     });
     if ended {
+        clear_decoded_tracks();
+        cores::collect_soon();
         show_test(false);
         status("Standby — Generate to Begin");
         engine::schedule();
@@ -1256,6 +1266,8 @@ pub fn init() {
     id("mushraRevealBtn").on("click", |_| if active() { reveal() });
     id("mushraExitAuditionBtn").on("click", |_| {
         with(|s| s.audition = None);
+        clear_decoded_tracks();
+        cores::collect_soon();
         status("Audition Exited — Main Analyzer Preset Active");
         show_deck();
         engine::schedule();

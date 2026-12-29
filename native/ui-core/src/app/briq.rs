@@ -18,6 +18,7 @@ const LATENCIES: [i64; 5] = [0, 128, 256, 512, 1024];
 
 thread_local! {
     static BYTES: RefCell<Option<J>> = const { RefCell::new(None) };
+    static MODULE: RefCell<Option<J>> = const { RefCell::new(None) };
     static DROP: Cell<Option<gloo_timers::callback::Timeout>> = const { Cell::new(None) };
     // The latest prepared impulse responses, newest last: that of the loaded BRIR and
     // while a blind test runs the ones it switches between.
@@ -45,8 +46,26 @@ async fn wasm() -> R {
         None => cores::fetch_bytes("vendor/briq/briq-simd.wasm").await?,
     };
     BYTES.set(Some(bytes.clone()));
-    DROP.set(Some(gloo_timers::callback::Timeout::new(5_000, || BYTES.set(None))));
+    DROP.set(Some(gloo_timers::callback::Timeout::new(5_000, || {
+        BYTES.set(None);
+        MODULE.set(None);
+    })));
     Ok(bytes)
+}
+
+/// Compiled core module for offline rendering; shares the 5 s cache lifetime with `BYTES`.
+async fn wasm_module() -> R {
+    if let Some(module) = MODULE.with_borrow(Clone::clone) {
+        DROP.set(Some(gloo_timers::callback::Timeout::new(5_000, || {
+            BYTES.set(None);
+            MODULE.set(None);
+        })));
+        return Ok(module);
+    }
+    let bytes = wasm().await?;
+    let module = win().get("WebAssembly").ask("compile", args![bytes]).await?;
+    MODULE.set(Some(module.clone()));
+    Ok(module)
 }
 
 /// Load the worklet processors into the context, once.
@@ -404,7 +423,7 @@ impl Node {
         // them and adds no latency. Offline renders keep the preset's.
         let quantum = if ctx.is_a("AudioContext") { ctx.f64_or("renderQuantumSize", 128.0) } else { 0.0 };
         js.get("port").try_call("postMessage", args![obj! {
-            "type" => "init", "relaxedSimd" => cores::has_relaxed_simd(), "hostBlock" => quantum, "wasmBytes" => bytes,
+            "type" => "init", "relaxedSimd" => cores::has_relaxed_simd(), "hostBlock" => quantum, "offlineFrames" => 0.0, "wasmBytes" => bytes,
             "program" => js_sys::Uint8Array::from(compiled.bytes.as_slice()),
             "ir" => flat.as_ref().map_or(NULL, |f| f.clone().into()),
         }, flat.iter().map(|f| J::from(f.buffer())).collect::<J>()])?;
@@ -606,36 +625,97 @@ pub async fn limiter(ctx: &J) -> R<Rc<Node>> {
     Ok(node)
 }
 
-/// Render a decoded track through the chain, aligned to the track.
+/// Render a decoded track through the chain directly in a temporary briq WASM instance,
+/// aligned to the track. Avoids `OfflineAudioContext` + `AudioWorkletNode`, whose
+/// `AudioWorkletMessagingProxy` Blink permanently anchors in C++ Persistent roots.
 pub async fn render_offline(track: &J, preset: Option<J>, source: Option<Source>) -> R {
     let s = state();
     let (rate, len) = (track.f64("sampleRate"), track.f64("length"));
     let has_brir = source.is_some() || s.bool("brirLoaded");
     let Some(chain) = chain(&preset.unwrap_or_else(|| s.get("preset")), has_brir) else { return fail("unsupported preset stage") };
     let ir = if chain.has_ir { impulse_response(rate, source.as_ref()).await? } else { NULL };
-    let frames = len + 8192.0; // room for the latency
-    let class = win().get("OfflineAudioContext");
-    let ctx = match class.construct(args![obj! { "numberOfChannels" => 2, "length" => frames, "sampleRate" => rate, "renderSizeHint" => 2048 }]) {
-        Ok(ctx) => ctx,
-        Err(_) => class.construct(args![2, frames, rate])?,
-    };
-    let node = Node::new(&ctx, chain.stages, &ir).await?;
-    let input = ctx.try_call("createBufferSource", &[])?;
-    input.set("buffer", track);
-    input.call("connect", args![&node.js]);
-    node.js.call("connect", args![ctx.get("destination")]);
-    input.call("start", args![0]);
-    let rendered = ctx.ask("startRendering", &[]).await;
-    node.close();
-    let rendered = match rendered {
-        Ok(r) => r,
-        Err(e) => return fail(&format!("offline render failed ({})", message(&e))),
-    };
-    let out = ctx.try_call("createBuffer", args![2, len, rate])?;
-    for c in 0..2 {
-        let part = rendered.call("getChannelData", args![c]).call("subarray", args![node.latency, node.latency + len]);
-        out.call("getChannelData", args![c]).call("set", args![part]);
+    let channels = ir.get("channels");
+    let sizes = (rate, channels.len() as i32, ir.f64_or("frames", 0.0) as i32);
+    let Some(compiled) = compile(&chain.stages, sizes) else { return fail("program compile failed") };
+
+    let module = wasm_module().await?;
+    let ex = win().get("WebAssembly").get("Instance").construct(args![&module, J::object()])?.get("exports");
+    if ex.call("abi_version", &[]).num() != 1.0 {
+        return fail("briq ABI version mismatch (want 1)");
     }
+    if ex.get("set_relaxed_simd").is_fn() {
+        ex.call("set_relaxed_simd", args![cores::has_relaxed_simd() as u32]);
+    }
+    ex.call("set_host_block", args![0u32]);
+    if channels.len() > 0 && sizes.1 > 0 && sizes.2 > 0 {
+        let ir_samples = (sizes.1 * sizes.2) as u32;
+        let ptr = ex.call("ir_reserve", args![ir_samples]).num() as u32;
+        if ptr == 0 {
+            return fail("briq IR staging allocation failed");
+        }
+        let dst = Float32Array::new_with_byte_offset_and_length(&ex.at("memory.buffer").0, ptr, ir_samples);
+        for (i, c) in channels.iter().enumerate() {
+            dst.set(&c.0, i as u32 * sizes.2 as u32);
+        }
+    }
+    let prog_ptr = ex.call("program_ptr", &[]).num() as u32;
+    js_sys::Uint8Array::new(&ex.at("memory.buffer").0).set(&js_sys::Uint8Array::from(compiled.bytes.as_slice()), prog_ptr);
+    let status = ex.call("load_program", args![compiled.bytes.len() as u32]).num();
+    if status != 0.0 {
+        return fail(&format!("briq load_program failed ({status})"));
+    }
+
+    let latency = ex.call("latency_samples", &[]).num().max(0.0) as usize;
+    let stride = (ex.call("max_frames", &[]).num() as usize).max(128);
+    let in_ptr = ex.call("staging_in_ptr", &[]).num() as u32;
+    let in_words = (in_ptr >> 2) as usize;
+
+    let len_u = len as usize;
+    let out = win().get("AudioBuffer").construct(args![obj! { "numberOfChannels" => 2u32, "length" => len_u as u32, "sampleRate" => rate }])?;
+    let Some(src_l) = track.call("getChannelData", args![0]).to::<Float32Array>() else { return fail("source buffer missing channel 0") };
+    let r_idx = if track.f64("numberOfChannels") > 1.0 { 1 } else { 0 };
+    let Some(src_r) = track.call("getChannelData", args![r_idx]).to::<Float32Array>() else { return fail("source buffer missing channel 1") };
+    let Some(out_l) = out.call("getChannelData", args![0]).to::<Float32Array>() else { return fail("output buffer missing channel 0") };
+    let Some(out_r) = out.call("getChannelData", args![1]).to::<Float32Array>() else { return fail("output buffer missing channel 1") };
+
+    let total = len_u + latency;
+    let mut mem_buf = ex.at("memory.buffer");
+    let mut mem = Float32Array::new(&mem_buf.0);
+    let (mut off, mut blk) = (0usize, 0usize);
+    while off < total {
+        let n = stride.min(total - off);
+        let cur_buf = ex.at("memory.buffer");
+        if cur_buf != mem_buf {
+            mem_buf = cur_buf;
+            mem = Float32Array::new(&mem_buf.0);
+        }
+        let avail = len_u.saturating_sub(off).min(n);
+        for (c, src) in [(0usize, &src_l), (1usize, &src_r)] {
+            let dst_base = (in_words + c * stride) as u32;
+            if avail > 0 {
+                mem.set(&src.subarray(off as u32, (off + avail) as u32), dst_base);
+            }
+            if avail < n {
+                mem.fill(0.0, dst_base + avail as u32, dst_base + n as u32);
+            }
+        }
+        ex.call("process", args![in_ptr, in_ptr, n as u32]);
+        let start = off.max(latency);
+        let end = (off + n).min(latency + len_u);
+        if end > start {
+            let src_off = start - off;
+            let dst_off = (start - latency) as u32;
+            let count = end - start;
+            out_l.set(&mem.subarray((in_words + src_off) as u32, (in_words + src_off + count) as u32), dst_off);
+            out_r.set(&mem.subarray((in_words + stride + src_off) as u32, (in_words + stride + src_off + count) as u32), dst_off);
+        }
+        off += n;
+        blk += 1;
+        if blk % 64 == 0 {
+            sleep(0).await;
+        }
+    }
+    ex.call("load_program", args![0u32]);
     Ok(out)
 }
 

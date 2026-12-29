@@ -161,6 +161,7 @@ thread_local! {
     static SIZE_CACHE: RefCell<Option<(JsValue, f64, f64)>> = const { RefCell::new(None) };
     static OBSERVER: RefCell<Option<(JsValue, JsValue)>> = const { RefCell::new(None) };
     static OBSERVER_RAF: RefCell<bool> = const { RefCell::new(false) };
+    static OBSERVER_RAF_CB: RefCell<Option<Closure<dyn FnMut()>>> = const { RefCell::new(None) };
     static WM_TEXT_W: RefCell<Option<(f64, f64)>> = const { RefCell::new(None) };
     static WM_Y: RefCell<Option<(f64, bool, f64)>> = const { RefCell::new(None) };
     static LOG_GRID: RefCell<Option<(JsValue, Vec<f64>)>> = const { RefCell::new(None) };
@@ -417,14 +418,18 @@ fn observe_size(window: &Window, wrapper: &Element) {
                 }
             });
             if !pending {
-                let w3 = w.clone();
-                let raf_cb = Closure::wrap(Box::new(move || {
-                    OBSERVER_RAF.with(|r| *r.borrow_mut() = false);
-                    render(&w3);
-                }) as Box<dyn FnMut()>);
-                let f: JsValue = raf_cb.as_ref().unchecked_ref::<js_sys::Function>().clone().into();
-                let _ = dom::call_method(&dom::window_js(&w), "requestAnimationFrame", &[f]);
-                raf_cb.forget();
+                let raf_fn: JsValue = OBSERVER_RAF_CB.with(|slot| {
+                    let mut slot = slot.borrow_mut();
+                    let cb = slot.get_or_insert_with(|| {
+                        let w3 = w.clone();
+                        Closure::wrap(Box::new(move || {
+                            OBSERVER_RAF.with(|r| *r.borrow_mut() = false);
+                            render(&w3);
+                        }) as Box<dyn FnMut()>)
+                    });
+                    cb.as_ref().unchecked_ref::<js_sys::Function>().clone().into()
+                });
+                let _ = dom::call_method(&dom::window_js(&w), "requestAnimationFrame", &[raf_fn]);
             }
         }
     }) as Box<dyn FnMut(JsValue)>);

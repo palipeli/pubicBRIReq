@@ -26,6 +26,8 @@ thread_local! {
     /// The core's limiter, once it has taken over.
     static LIMITER: RefCell<Option<Rc<briq::Node>>> = const { RefCell::new(None) };
     static LIMITER_COMING: Cell<bool> = const { Cell::new(false) };
+    static LIMITER_TIMER: Cell<Option<Timeout>> = const { Cell::new(None) };
+    static LIMITER_PENDING: RefCell<Option<(Rc<briq::Node>, J)>> = const { RefCell::new(None) };
     /// Counts the changes of the output's wiring.
     static WIRED: Cell<u32> = const { Cell::new(0) };
     static METER: Cell<Meter> = const { Cell::new(Meter { was_playing: false, spectrum: false, last: 0.0, audible: 0.0, text: 0.0 }) };
@@ -159,10 +161,18 @@ async fn own_limiter() {
     engine().get("outputGainNode").call("connect", args![&node.js]);
     node.js.call("connect", args![&unheard]);
     unheard.call("connect", args![ctx.get("destination")]);
-    after(ALONG_MS, move || {
+    LIMITER_PENDING.set(Some((node, unheard)));
+    LIMITER_TIMER.set(Some(Timeout::new(ALONG_MS, move || {
+        let Some((node, unheard)) = LIMITER_PENDING.take() else {
+            LIMITER_COMING.set(false);
+            return;
+        };
         unheard.call("disconnect", &[]);
         if turn != WIRED.get() {
-            return again(node);
+            node.close();
+            LIMITER_COMING.set(false);
+            call_own_limiter();
+            return;
         }
         node.js.call("disconnect", &[]);
         let e = engine();
@@ -171,10 +181,16 @@ async fn own_limiter() {
         LIMITER.set(Some(node));
         LIMITER_COMING.set(false);
         wire_output();
-    });
+    })));
 }
 
 fn close_limiter() {
+    LIMITER_TIMER.set(None);
+    if let Some((pending, unheard)) = LIMITER_PENDING.take() {
+        unheard.call("disconnect", &[]);
+        pending.close();
+    }
+    LIMITER_COMING.set(false);
     if let Some(own) = LIMITER.take() {
         own.close();
     }
@@ -275,7 +291,7 @@ pub fn ensure() -> R {
     let (dry, dsp) = (gain("dryBypassGain", 1.0 - on), gain("dspMasterGain", on));
     let out = gain("outputGainNode", 1.0);
     e.set("meterSplitter", ctx.call("createChannelSplitter", args![2]));
-    for (name, size) in [("analyserL", 1024), ("analyserR", 1024), ("fftAnalyser", 8192)] {
+    for (name, size) in [("analyserL", 512), ("analyserR", 512), ("fftAnalyser", 8192)] {
         let a = ctx.call("createAnalyser", &[]);
         a.set("fftSize", size);
         e.set(name, a);
@@ -343,6 +359,7 @@ pub async fn recreate() -> R {
         branch.dispose();
     }
     close_limiter();
+    spectrum::reset();
     WIRED.set(WIRED.get() + 1);
     if let Some(old) = ctx().filter(|c| c.str("state") != "closed") {
         // A stuck renderer must not hold this up.

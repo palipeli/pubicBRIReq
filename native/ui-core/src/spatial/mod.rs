@@ -223,7 +223,7 @@ impl Spatial {
     fn set_text(&self, id: &str, value: &str) {
         if let Some(el) = self.el(id) {
             if el.text_content().as_deref() != Some(value) {
-                el.set_text_content(Some(value));
+                dom::set_text_in_place(&el, value);
             }
         }
     }
@@ -974,7 +974,9 @@ impl Spatial {
 
     fn drop_run(&self) {
         if let Some(run) = self.run.take() {
-            call_method(&reflect_get(&run.node, "port"), "postMessage", &[object(&[("end", true.into())])]);
+            let port = reflect_get(&run.node, "port");
+            call_method(&port, "postMessage", &[object(&[("end", true.into())])]);
+            reflect_set(&port, "onmessage", &JsValue::NULL);
             call_method(&run.node, "disconnect", &[]);
             call_method(&run.gain, "disconnect", &[]);
         }
@@ -985,6 +987,8 @@ impl Spatial {
             return;
         }
         if let Some(worker) = self.worker.take() {
+            reflect_set(&worker, "onmessage", &JsValue::NULL);
+            reflect_set(&worker, "onerror", &JsValue::NULL);
             call_method(&worker, "terminate", &[]);
         }
     }
@@ -1241,17 +1245,20 @@ impl Spatial {
         self.set_text("spatialTimeLabel", &model::time(at));
         self.set_text("spatialDurationLabel", &length.map_or("--:--".into(), model::time));
         if let (Some(range), false) = (self.el("spatialSeekRange"), self.seeking.get()) {
-            reflect_set(&range, "max", &length.unwrap_or(0.0).floor().into());
-            reflect_set(&range, "value", &at.floor().into());
-            self.fill_seek(at.floor(), length);
+            let max_s = length.unwrap_or(0.0).floor();
+            let cur_s = at.floor();
+            let interactive = range.matches(":hover, :focus-visible").unwrap_or(false);
+            if cur_s == 0.0 || interactive {
+                reflect_set(&range, "max", &max_s.into());
+                reflect_set(&range, "value", &cur_s.into());
+            }
+            self.fill_seek(cur_s, length);
         }
     }
 
     fn fill_seek(&self, at: f64, length: Option<f64>) {
-        if let Some(fill) = self.el("spatialSeekFill") {
-            let share = length.filter(|l| *l >= 1.0).map_or(0.0, |l| (at / l.floor()).min(1.0) * 100.0);
-            let _ = fill.unchecked_ref::<HtmlElement>().style().set_property("width", &format!("{share:.2}%"));
-        }
+        let share = length.filter(|l| *l >= 1.0).map_or(0.0, |l| (at / l.floor()).min(1.0));
+        crate::app::controls::paint_scrub("spatialSeekFill", share);
     }
 
     fn render_transport(&self) {
@@ -1809,6 +1816,16 @@ impl Spatial {
                 btn.unchecked_ref::<HtmlElement>().click();
             }
         });
+        for ev in ["pointerenter", "focus"] {
+            self.on("spatialSeekRange", ev, |a, _| {
+                if let Some(range) = a.el("spatialSeekRange") {
+                    let max_s = a.length().unwrap_or(0.0).floor();
+                    let cur_s = a.position.get().min(a.length().unwrap_or(f64::MAX)).floor();
+                    reflect_set(&range, "max", &max_s.into());
+                    reflect_set(&range, "value", &cur_s.into());
+                }
+            });
+        }
         self.on("spatialSeekRange", "input", |a, v| {
             a.seeking.set(true);
             let at = v.parse().unwrap_or(0.0);

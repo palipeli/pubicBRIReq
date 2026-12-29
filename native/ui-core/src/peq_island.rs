@@ -13,7 +13,7 @@
 //! container; the APO section remains JS-rendered inside that call.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use leptos::html::Div;
 use leptos::prelude::*;
@@ -150,9 +150,19 @@ fn bridge_call(window: &Window, name: &str, args: &[JsValue]) {
     let _ = dom::call_method(&w, name, args);
 }
 
+fn prune_cards(groups: &[Group]) {
+    let valid: HashSet<usize> = groups.iter().flat_map(|g| g.blocks.iter().map(|b| b.idx)).collect();
+    ROWS.with_borrow(|rows| {
+        if let Some(rows) = rows {
+            rows.near.borrow_mut().retain(|k, _| valid.contains(k));
+        }
+    });
+}
+
 fn refresh(window: &Window, has_preset: RwSignal<bool>, groups: RwSignal<Vec<Group>>) {
     let preset = bridge_preset(window);
     let (has, gs) = parse_groups(preset.as_ref());
+    prune_cards(&gs);
     has_preset.set(has);
     groups.set(gs);
 }

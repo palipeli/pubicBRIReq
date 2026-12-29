@@ -69,6 +69,10 @@ struct Spectra {
 
 thread_local! {
     static CORE: RefCell<Option<J>> = const { RefCell::new(None) };
+    static DROP_CORE: Cell<Option<Timeout>> = const { Cell::new(None) };
+    static BYTES_128: RefCell<Option<J>> = const { RefCell::new(None) };
+    static BYTES_512: RefCell<Option<J>> = const { RefCell::new(None) };
+    static DROP_BYTES: Cell<Option<Timeout>> = const { Cell::new(None) };
     static ROOM: RefCell<Option<Rc<RoomSet>>> = const { RefCell::new(None) };
     static GRID: RefCell<Option<(String, Float32Array)>> = const { RefCell::new(None) };
     static GRID_LOCK: Rc<Mutex<()>> = Rc::default();
@@ -185,11 +189,27 @@ pub fn core() -> Option<J> {
     CORE.with_borrow(Clone::clone)
 }
 
+async fn wasm_bytes(large: bool) -> R {
+    let slot = if large { &BYTES_512 } else { &BYTES_128 };
+    let held = slot.with_borrow(Clone::clone);
+    let bytes = match held {
+        Some(bytes) => bytes,
+        None => cores::fetch_bytes(if large { "vendor/briq-surround/briq-surround-512.wasm" } else { "vendor/briq-surround/briq-surround-128simd.wasm" }).await?,
+    };
+    slot.set(Some(bytes.clone()));
+    DROP_BYTES.set(Some(Timeout::new(5_000, || {
+        BYTES_128.set(None);
+        BYTES_512.set(None);
+    })));
+    Ok(bytes)
+}
+
 async fn ensure_core() -> R {
+    DROP_CORE.set(None);
     if let Some(core) = core() {
         return Ok(core);
     }
-    let bytes = cores::fetch_bytes("vendor/briq-surround/briq-surround-128simd.wasm").await?;
+    let bytes = wasm_bytes(false).await?;
     let ex = win().get("WebAssembly").ask("instantiate", args![bytes, J::object()]).await?.at("instance.exports");
     CORE.set(Some(ex.clone()));
     Ok(ex)
@@ -581,7 +601,7 @@ fn stage_key(set: &Prepared, r: &Render) -> String {
 impl Stage {
     async fn new(ctx: &J, r: &Render, large: bool, key: String) -> R<Rc<Stage>> {
         briq::add_worklet(ctx).await?;
-        let bytes = cores::fetch_bytes(if large { "vendor/briq-surround/briq-surround-512.wasm" } else { "vendor/briq-surround/briq-surround-128simd.wasm" }).await?;
+        let bytes = wasm_bytes(large).await?.call("slice", args![0]);
         let eight = || obj! { "channelCount" => 8, "channelCountMode" => "explicit", "channelInterpretation" => "discrete" };
         let options = eight();
         options.set("numberOfInputs", 1);
@@ -609,7 +629,7 @@ impl Stage {
             }
             DONE
         }));
-        port.call("postMessage", args![obj! { "type" => "init", "wasmBytes" => &bytes }, crate::arr![&bytes]]);
+        port.call("postMessage", args![obj! { "type" => "init", "large" => large, "wasmBytes" => &bytes }, crate::arr![&bytes]]);
         match select(rx, Box::pin(sleep(4000))).await {
             Either::Left((Ok(Ok(())), _)) => {}
             Either::Left((Ok(Err(e)), _)) => return Err(error(&e)),
@@ -777,7 +797,7 @@ fn update_soon() {
 }
 
 async fn set_enabled(on: bool) -> bool {
-    if on && mushra::active() {
+    if on && mushra::auditioning() {
         toast("Virtual Surround is unavailable during MUSHRA audition (experimental).", "warn");
         return false;
     }
@@ -785,6 +805,7 @@ async fn set_enabled(on: bool) -> bool {
     show_buttons();
     let mut ok = true;
     if on {
+        DROP_CORE.set(None);
         migrate();
         set_status("Loading HRTF directions…");
         match build().await {
@@ -806,7 +827,12 @@ async fn set_enabled(on: bool) -> bool {
         WIRED.set(None);
         GRID.set(None);
         ROOM.set(None);
-        CORE.set(None);
+        DROP_CORE.set(Some(Timeout::new(5_000, || {
+            if !enabled() {
+                CORE.set(None);
+                cores::collect_soon();
+            }
+        })));
         forget_prepared();
         cores::collect_soon();
     }
@@ -1492,6 +1518,14 @@ fn reset() {
     toast("Virtual Surround reset to reference defaults.", "success");
 }
 
+/// Called every 2 s by the consolidated 1 Hz tick in `live_island.rs`.
+pub fn tick_2s() {
+    if enabled() && !doc().bool("hidden") {
+        ensure_stage();
+        show_status();
+    }
+}
+
 /// After an undo or a restored session.
 pub fn restored() {
     sync_panel();
@@ -1557,11 +1591,7 @@ pub fn init() {
         id(name).on("change", |_| if !super::undo::paused() { listener_changed() });
     }
     sync_panel();
-    // Follows what loads elsewhere, and starts a stage that was waiting for it.
-    every(2000, || if enabled() && !doc().bool("hidden") {
-        ensure_stage();
-        show_status();
-    });
+    // 2 s status refresh is driven by the consolidated tick in `live_island.rs`.
 
     expose("upmix71StageBackend", |_| Ok(if stage().is_some() { "WASM".into() } else { wasm_bindgen::JsValue::NULL }));
     expose("isUpmix71Wired", |_| Ok(wired().into()));

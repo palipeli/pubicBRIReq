@@ -132,6 +132,7 @@ impl Meters {
         self.bars_right = self.rows.iter().map(|r| r.left + r.width).fold(0.0, f64::max) + 1.0;
         self.canvas.set_width((area.width() * look.1).round() as u32);
         self.canvas.set_height((area.height() * look.1).round() as u32);
+        let _ = self.ctx.set_transform(look.1, 0.0, 0.0, look.1, 0.0, 0.0);
         if let Ok(Some(style)) = window.get_computed_style(&self.canvas) {
             let get = |key: &str| style.get_property_value(key).unwrap_or_default();
             self.ctx.set_font(&format!("{} {}", get("font-size"), get("font-family")));
@@ -154,13 +155,11 @@ impl Meters {
         if !self.measure(window) || self.rows.len() != 2 {
             return;
         }
-        let ratio = self.look.1;
-        let filled = [0, 1].map(|i| (levels[i].1 * self.rows[i].width * ratio).round() as i32);
+        let filled = [0, 1].map(|i| (levels[i].1 * self.rows[i].width).round() as i32);
         if self.drawn.is_some_and(|(f, t)| f == filled && t == self.tenths) {
             return;
         }
         let ctx = &self.ctx;
-        let _ = ctx.set_transform(ratio, 0.0, 0.0, ratio, 0.0, 0.0);
         // The texts, right of the bars, change less often.
         let bars = self.bars_right;
         ctx.clear_rect(0.0, 0.0, bars, self.size.1);
@@ -175,7 +174,7 @@ impl Meters {
         for (row, &pixels) in self.rows.iter().zip(&filled) {
             if pixels > 0 {
                 // Direct bar draw with pre-positioned gradient (avoids save/translate/scale/restore per bar).
-                let fill_w = (pixels as f64 / ratio).min(row.width);
+                let fill_w = (pixels as f64).min(row.width);
                 let r = (row.height / 2.0).min(fill_w / 2.0);
                 ctx.set_fill_style(&row.fill);
                 ctx.begin_path();

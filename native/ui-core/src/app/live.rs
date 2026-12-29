@@ -16,6 +16,7 @@ use std::{cell::{Cell, RefCell}, future::Future, rc::Rc};
 
 use app_core::{live as rules, wedge};
 use futures_util::{future::{select, Either}, lock::Mutex};
+use gloo_events::EventListener;
 use gloo_timers::callback::Timeout;
 use serde_json::Value;
 use wasm_bindgen_futures::future_to_promise;
@@ -36,6 +37,9 @@ thread_local! {
     static BLINK_TIMER: Cell<Option<gloo_timers::callback::Interval>> = const { Cell::new(None) };
     static BLINKING: Cell<bool> = const { Cell::new(false) };
     static LEVEL: RefCell<String> = const { RefCell::new(String::new()) };
+    static TRACK_ENDED: RefCell<Option<EventListener>> = const { RefCell::new(None) };
+    static CTX_WATCHERS: RefCell<Vec<EventListener>> = const { RefCell::new(Vec::new()) };
+    static WAKE_LISTENER: RefCell<Option<EventListener>> = const { RefCell::new(None) };
 }
 
 fn live() -> J {
@@ -641,6 +645,7 @@ async fn recreate() -> bool {
         toast("Audio recovery failed — refresh the page if sound is missing.", "error");
         return false;
     }
+    CTX_WATCHERS.with_borrow_mut(Vec::clear);
     set("ctxWatchdogAttached", false);
     watch_context();
     let _ = refresh_devices().await;
@@ -673,32 +678,41 @@ fn watch_context() {
     }
     set("ctxWatchdogAttached", true);
     let ours = || is("sinkTransitionInFlight") || is("inRecoveryLadder");
-    let c = ctx.clone();
-    ctx.on("statechange", move |_| {
-        log("statechange", ctx_facts());
-        sync_icon();
-        show_latency();
-        if matches!(c.str("state").as_str(), "suspended" | "interrupted") && is("wantActive") && !is("autoSuspended") {
-            if ours() {
-                return log("statechange-suppressed", NULL);
+    CTX_WATCHERS.with_borrow_mut(|watchers| {
+        watchers.clear();
+        let c = ctx.clone();
+        if let Some(l) = ctx.listen_held("statechange", move |_| {
+            log("statechange", ctx_facts());
+            sync_icon();
+            show_latency();
+            if matches!(c.str("state").as_str(), "suspended" | "interrupted") && is("wantActive") && !is("autoSuspended") {
+                if ours() {
+                    return log("statechange-suppressed", NULL);
+                }
+                set("sinkNeedsRebind", true);
+                recover("statechange");
             }
-            set("sinkNeedsRebind", true);
-            recover("statechange");
+        }) {
+            watchers.push(l);
         }
-    });
-    ctx.on("error", |_| {
-        log("ctx-error", ctx_facts());
-        if (active() || is("wantActive") || !audio_el().bool("paused")) && !is("sinkTransitionInFlight") {
-            set("sinkNeedsRebind", true);
-            recover("ctx-error");
+        if let Some(l) = ctx.listen_held("error", |_| {
+            log("ctx-error", ctx_facts());
+            if (active() || is("wantActive") || !audio_el().bool("paused")) && !is("sinkTransitionInFlight") {
+                set("sinkNeedsRebind", true);
+                recover("ctx-error");
+            }
+        }) {
+            watchers.push(l);
         }
-    });
-    ctx.on("sinkchange", move |_| {
-        log("sinkchange", ctx_facts());
-        show_latency();
-        if !ours() && sink_id() != value_of("liveOutputSelect") && (is("wantActive") || !audio_el().bool("paused")) {
-            set("sinkNeedsRebind", true);
-            recover("sinkchange");
+        if let Some(l) = ctx.listen_held("sinkchange", move |_| {
+            log("sinkchange", ctx_facts());
+            show_latency();
+            if !ours() && sink_id() != value_of("liveOutputSelect") && (is("wantActive") || !audio_el().bool("paused")) {
+                set("sinkNeedsRebind", true);
+                recover("sinkchange");
+            }
+        }) {
+            watchers.push(l);
         }
     });
 }
@@ -753,7 +767,7 @@ pub async fn start(recreated: bool) {
     if !media_devices().get("getUserMedia").is_fn() {
         return toast("Live input needs getUserMedia (HTTPS or localhost, Chromium recommended).", "error");
     }
-    if mushra::active() {
+    if mushra::auditioning() {
         return toast("Live input is unavailable during a MUSHRA session — end or leave the MUSHRA tab first.", "error");
     }
     win().call("stopSpatial", &[]);
@@ -816,7 +830,7 @@ async fn open(recreated: bool) -> R<()> {
     source.call("connect", args![&gain]);
     gain.call("connect", args![engine().get("liveInputBus")]);
     let analyser = ctx.try_call("createAnalyser", &[])?;
-    analyser.set("fftSize", 1024);
+    analyser.set("fftSize", 512);
     set("analyserConnected", false);
     set("stream", &stream);
     set("sourceNode", source);
@@ -824,13 +838,13 @@ async fn open(recreated: bool) -> R<()> {
     set("analyser", analyser);
     set("active", true);
     sync_icon();
-    track.on("ended", move |_| {
+    TRACK_ENDED.set(track.listen_held("ended", move |_| {
         if live().get("stream") == stream && is("wantActive") {
             stop(true);
             show_waiting();
             schedule_restart();
         }
-    });
+    }));
     audio_el().call("pause", &[]);
     controls::park();
     // A microphone in front of speakers can howl.
@@ -875,6 +889,7 @@ pub fn stop(keep_intent: bool) {
     }
     let l = live();
     let (gain, source, stream) = (l.get("gainNode"), l.get("sourceNode"), l.get("stream"));
+    TRACK_ENDED.set(None);
     set("active", false);
     sync_icon();
     for key in ["stream", "sourceNode", "heldSource", "gainNode", "analyser"] {
@@ -990,9 +1005,13 @@ async fn sync_wake_lock() {
     let held = live().get("wakeLock");
     if want && !held.truthy() {
         let lock = win().at("navigator.wakeLock").ask("request", args!["screen"]).await.unwrap_or(NULL);
-        lock.on("release", |_| set("wakeLock", NULL));
+        WAKE_LISTENER.set(lock.listen_held("release", |_| {
+            WAKE_LISTENER.set(None);
+            set("wakeLock", NULL);
+        }));
         set("wakeLock", lock);
     } else if !want && held.truthy() {
+        WAKE_LISTENER.set(None);
         let _ = held.ask("release", &[]).await;
         set("wakeLock", NULL);
     }

@@ -19,8 +19,19 @@ pub fn init(window: &Window) {
             ("light", "#f6f5f4")
         };
         if let Some(root) = doc.document_element() {
+            let _ = root.class_list().add_1("theme-switching");
             let _ = root.set_attribute("data-theme", theme);
             crate::graph_render::set_light(theme == "light");
+            if let Some(meta) = dom::by_id(&doc, "theme-color-meta") {
+                let _ = meta.set_attribute("content", color);
+            }
+            // The graph canvas paints its own palette.
+            let _ = dom::call_method(&dom::window_js(&w), "renderCanvas", &[]);
+            let root2 = root.clone();
+            crate::js::after(50, move || {
+                let _ = root2.class_list().remove_1("theme-switching");
+            });
+            return;
         }
         if let Some(meta) = dom::by_id(&doc, "theme-color-meta") {
             let _ = meta.set_attribute("content", color);

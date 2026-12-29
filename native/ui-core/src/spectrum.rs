@@ -168,6 +168,9 @@ impl Spectrum {
     /// Between sounds only the picture goes; `free` gives the memory back too.
     fn clear(&mut self, window: &Window, free: bool) {
         self.drawn.clear();
+        if free {
+            self.source = None;
+        }
         if !(std::mem::take(&mut self.visible) || free && self.allocated) {
             return;
         }
@@ -248,25 +251,22 @@ impl Spectrum {
     fn draw(&mut self, window: &Window, look: (f64, f64, bool)) {
         let Some((canvas, ctx)) = self.canvas(window) else { return };
         let (width, height, is_light) = look;
+        let (left, top) = (graph::PAD_LEFT, graph::PAD_TOP);
+        let plot_w = (width - left - graph::PAD_RIGHT).max(50.0);
+        let plot_h = (height - top - graph::PAD_BOTTOM).max(50.0);
+        let bottom = top + plot_h;
         // One pixel per CSS pixel: a soft shape needs no Retina resolution, and
         // it is a quarter of the pixels to paint and keep.
         if canvas.width() != width as u32 || canvas.height() != height as u32 {
             canvas.set_width(width as u32);
             canvas.set_height(height as u32);
         } else {
-            ctx.clear_rect(0.0, 0.0, width, height);
+            ctx.clear_rect(left - 1.0, top - 1.0, plot_w + 2.0, plot_h + 2.0);
         }
-        let (left, top) = (graph::PAD_LEFT, graph::PAD_TOP);
-        let plot_w = (width - left - graph::PAD_RIGHT).max(50.0);
-        let plot_h = (height - top - graph::PAD_BOTTOM).max(50.0);
-        let bottom = top + plot_h;
         let step = plot_w / (self.levels.len().max(2) - 1) as f64;
         let y = |db: f32| {
             bottom - ((db as f64 - FLOOR_DB as f64) / (TOP_DB - FLOOR_DB as f64)).clamp(0.0, 1.0) * plot_h
         };
-        // Trace the open contour once with zero Path2d allocations: stroke it first,
-        // then close the bottom and fill behind the stroke via "destination-over"
-        // (mathematically identical to fill-then-stroke on a cleared transparent canvas).
         let (fill, stroke) = graph::spectrum_colours(is_light);
         if !matches!(&self.fill, Some((_, _, b, l)) if *b == bottom && *l == is_light) {
             let gradient = ctx.create_linear_gradient(0.0, top, 0.0, bottom);
@@ -276,29 +276,27 @@ impl Spectrum {
             self.fill = Some((gradient, JsValue::from_str(stroke), bottom, is_light));
         }
         if let Some((gradient, stroke_style, ..)) = &self.fill {
-            // Fill first, then stroke on top in default "source-over" mode: avoids
-            // Skia/GPU composite-mode switches ("destination-over") on every frame.
-            let trace = |ctx: &CanvasRenderingContext2d| {
-                ctx.begin_path();
-                ctx.move_to(left, y(self.levels[0]));
+            // Build the curve once into a Path2d so fill and stroke share it with half the WASM->JS calls.
+            if let Ok(stroke_path) = web_sys::Path2d::new() {
+                stroke_path.move_to(left, y(self.levels[0]));
                 for (i, pair) in self.levels.windows(2).enumerate() {
                     let x = left + i as f64 * step;
                     let y0 = y(pair[0]);
-                    ctx.quadratic_curve_to(x, y0, x + step * 0.5, (y0 + y(pair[1])) * 0.5);
+                    stroke_path.quadratic_curve_to(x, y0, x + step * 0.5, (y0 + y(pair[1])) * 0.5);
                 }
-                ctx.line_to(left + plot_w, y(*self.levels.last().unwrap_or(&FLOOR_DB)));
-            };
-            trace(&ctx);
-            ctx.line_to(left + plot_w, bottom);
-            ctx.line_to(left, bottom);
-            ctx.close_path();
-            ctx.set_fill_style(gradient);
-            ctx.fill();
-
-            trace(&ctx);
-            ctx.set_stroke_style(stroke_style);
-            ctx.set_line_width(1.1);
-            ctx.stroke();
+                stroke_path.line_to(left + plot_w, y(*self.levels.last().unwrap_or(&FLOOR_DB)));
+                if let Ok(fill_path) = web_sys::Path2d::new() {
+                    fill_path.add_path(&stroke_path);
+                    fill_path.line_to(left + plot_w, bottom);
+                    fill_path.line_to(left, bottom);
+                    fill_path.close_path();
+                    ctx.set_fill_style(gradient);
+                    ctx.fill_with_path_2d(&fill_path);
+                }
+                ctx.set_stroke_style(stroke_style);
+                ctx.set_line_width(1.1);
+                ctx.stroke_with_path(&stroke_path);
+            }
         }
         self.drawn.clone_from(&self.levels);
         self.drawn_size = look;
@@ -339,6 +337,16 @@ pub fn init(window: &Window) {
         SPECTRUM.with(|s| s.borrow_mut().detail = DEFAULT_DETAIL);
     }
     SPECTRUM.with(|s| s.borrow_mut().window = Some(window.clone()));
+}
+
+/// Drop cached analyser and buffers (e.g., when AudioContext is recreated).
+pub fn reset() {
+    SPECTRUM.with_borrow_mut(|s| {
+        s.source = None;
+        s.drawn.clear();
+        s.levels.clear();
+        s.bins.clear();
+    });
 }
 
 /// One frame; without an analyser the picture goes. Returns whether anything is left

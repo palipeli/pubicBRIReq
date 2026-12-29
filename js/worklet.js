@@ -13,6 +13,7 @@
 // holes when it grows: an engine is empty while idle, is reused only for an impulse
 // response of about the same length, and goes after IDLE_SECONDS.
 const idleCores = []; // {core, samples}
+const surroundIdle = []; // {core, partition}
 const IDLE_SECONDS = 2;
 const IDLE_MOST = 2; // discard excess engines immediately
 let idleSince = 0;
@@ -34,9 +35,25 @@ function takeCore(samples) {
   return i < 0 ? null : idleCores.splice(i, 1)[0].core;
 }
 
+function keepSurround(core, partition) {
+  try { core.reset(); } catch (_) {}
+  if (surroundIdle.length >= IDLE_MOST) {
+    surroundIdle.shift();
+    collections = Math.max(collections, 2);
+  }
+  surroundIdle.push({ core, partition });
+  idleSince = currentTime;
+}
+
+function takeSurround(partition) {
+  const i = surroundIdle.findIndex((e) => e.partition === partition);
+  return i < 0 ? null : surroundIdle.splice(i, 1)[0].core;
+}
+
 function dropIdleCores() {
-  if (idleCores.length) collections = 3;
+  if (idleCores.length || surroundIdle.length) collections = 3;
   idleCores.length = 0;
+  surroundIdle.length = 0;
   // Never touched, so it costs nothing, but its size makes Chrome collect the engines:
   // the first only starts a collection, the next ones, a second apart, end it.
   new ArrayBuffer(96 * 1024 * 1024);
@@ -49,6 +66,9 @@ class BriqProcessor extends AudioWorkletProcessor {
     super();
     this.ready = false;
     this.closed = false;
+    this.offline = false;
+    this.offlineFrames = 0;
+    this.renderedFrames = 0;
     this.core = null;
     this.inPtr = 0;
     this.outPtr = 0;
@@ -59,14 +79,24 @@ class BriqProcessor extends AudioWorkletProcessor {
     this.port.onmessage = (e) => this.handleMessage(e.data);
   }
 
+  releaseOffline() {
+    if (this.core) try { this.core.load_program(0); } catch (_) {}
+    this.closed = true;
+    this.core = this.mem = this.outViews = null;
+    this.ready = false;
+    this.port.onmessage = null;
+  }
+
   handleMessage(msg) {
     if (!msg || typeof msg.type !== "string") return;
     if (msg.type === "init") { this.init(msg); return; }
     if (msg.type === "close") {
+      if (this.offline) { this.releaseOffline(); return; }
       if (this.core) keepCore(this.core, this.irSamples);
       this.closed = true;
       this.core = this.mem = this.outViews = null; // a view keeps the engine's whole memory
       this.ready = false;
+      this.port.onmessage = null;
       return;
     }
     if (!this.ready || !this.core) return;
@@ -98,12 +128,18 @@ class BriqProcessor extends AudioWorkletProcessor {
     try {
       if (!msg.wasmBytes) throw new Error("briq wasm bytes missing");
       if (!msg.program || !msg.program.length) throw new Error("briq program missing");
+      this.offline = !msg.hostBlock;
+      this.offlineFrames = msg.offlineFrames || 0;
+      this.renderedFrames = 0;
       this.irSamples = msg.ir ? msg.ir.length : 0;
-      const ex = takeCore(this.irSamples) || (await WebAssembly.instantiate(msg.wasmBytes, {})).instance.exports;
+      const ex = (this.offline ? null : takeCore(this.irSamples)) || (await WebAssembly.instantiate(msg.wasmBytes, {})).instance.exports;
       if (typeof ex.abi_version !== "function" || ex.abi_version() !== 1) {
         throw new Error("briq ABI version mismatch (want 1)");
       }
-      if (this.closed) { keepCore(ex, this.irSamples); return; }
+      if (this.closed) {
+        if (this.offline) { try { ex.load_program(0); } catch (_) {} } else keepCore(ex, this.irSamples);
+        return;
+      }
       this.core = ex;
       if (typeof ex.set_relaxed_simd === "function") ex.set_relaxed_simd(msg.relaxedSimd ? 1 : 0);
       ex.set_host_block(msg.hostBlock); // engines are reused: set it even when 0
@@ -130,7 +166,7 @@ class BriqProcessor extends AudioWorkletProcessor {
 
   process(inputs, outputs) {
     if (this.closed) return false;
-    if ((idleCores.length || collections) && currentTime - idleSince > IDLE_SECONDS) dropIdleCores();
+    if ((idleCores.length || surroundIdle.length || collections) && currentTime - idleSince > IDLE_SECONDS) dropIdleCores();
     const input = inputs[0] || [];
     const output = outputs[0] || [];
     if (!this.ready || !this.core) {
@@ -181,6 +217,13 @@ class BriqProcessor extends AudioWorkletProcessor {
           }
         }
       }
+      if (this.offline && this.offlineFrames > 0) {
+        this.renderedFrames += frames;
+        if (this.renderedFrames >= this.offlineFrames) {
+          this.releaseOffline();
+          return false;
+        }
+      }
     } catch (_) {
       for (const channel of output) channel.fill(0);
     }
@@ -211,11 +254,13 @@ class Upmix71Processor extends AudioWorkletProcessor {
     if (!msg || typeof msg.type !== "string") return;
     if (msg.type === "init") { this.init(msg); return; }
     if (msg.type === "close") {
+      if (this.core) keepSurround(this.core, this.partitionSize);
       this.closed = true;
       this.core = this.mem32 = this.outViews = null;
       this.outViewLen = 0;
       this.pending.length = 0;
       this.ready = false;
+      this.port.onmessage = null;
       return;
     }
     if (msg.type === "uploadIRs" || msg.type === "setParams" || msg.type === "loadIR" || msg.type === "reset") {
@@ -233,15 +278,17 @@ class Upmix71Processor extends AudioWorkletProcessor {
   async init(msg) {
     try {
       if (!msg.wasmBytes) throw new Error("wasm bytes missing");
-      const { instance } = await WebAssembly.instantiate(msg.wasmBytes, {});
-      const ex = instance.exports;
+      const wantPart = msg.large ? 512 : 128;
+      const ex = takeSurround(wantPart) || (await WebAssembly.instantiate(msg.wasmBytes, {})).instance.exports;
       if (ex.abi_version() !== 5) throw new Error("briq-surround ABI version mismatch (want 5)");
+      const part = ex.partition_size ? ex.partition_size() : 128;
+      if (this.closed) { keepSurround(ex, part); return; }
       this.core = ex;
       this.stagePtr = ex.staging_ptr();
       this.paramWords = ex.params_ptr() / 4;
       this.stageWords = this.stagePtr / 4;
       this.maxFrames = ex.max_frames();
-      this.partitionSize = ex.partition_size ? ex.partition_size() : 128;
+      this.partitionSize = part;
       this.cacheViews();
       ex.init(sampleRate);
       this.ready = true;
@@ -292,6 +339,7 @@ class Upmix71Processor extends AudioWorkletProcessor {
 
   process(inputs, outputs) {
     if (this.closed) return false;
+    if ((idleCores.length || surroundIdle.length || collections) && currentTime - idleSince > IDLE_SECONDS) dropIdleCores();
     const output = outputs[0] || [];
     if (!this.ready || !this.core) {
       this.passthrough(inputs, outputs);
@@ -348,12 +396,20 @@ const FRAMES = 4096;
 registerProcessor("recorder-capture", class extends AudioWorkletProcessor {
   constructor() {
     super();
+    this.started = false;
+    this.stopping = false;
+    this.done = false;
     this.port.onmessage = ({ data }) => {
       if (data) { this.out = data; return; }
-      this.flush();
-      this.out.postMessage(null);
-      this.done = true;
+      if (this.started) { this.stopping = true; return; }
+      this.finish();
     };
+  }
+  finish() {
+    this.flush();
+    if (this.out) this.out.postMessage(null);
+    this.out = this.block = this.port.onmessage = null;
+    this.done = true;
   }
   flush() {
     if (!this.block || !this.at) return;
@@ -362,7 +418,9 @@ registerProcessor("recorder-capture", class extends AudioWorkletProcessor {
     this.block = null;
   }
   process([input]) {
+    this.started = true;
     if (this.done) return false;
+    if (this.stopping) { this.finish(); return false; }
     if (!this.out || !input.length) return true;
     if (!this.block) {
       this.block = input.map(() => new Float32Array(FRAMES));
@@ -386,7 +444,10 @@ registerProcessor("spatial-out", class extends AudioWorkletProcessor {
     this.queue = [];
     this.at = this.drop = this.gain = 0;
     this.port.onmessage = ({ data }) => {
-      if (data.end) this.over = true;
+      if (data.end) {
+        this.over = true;
+        if (!this.gain && !this.play) this.cleanup();
+      }
       if ("play" in data) this.play = data.play;
       if (!data.port) return;
       this.worker = data.port;
@@ -396,20 +457,32 @@ registerProcessor("spatial-out", class extends AudioWorkletProcessor {
       };
     };
   }
+  cleanup() {
+    this.queue.length = 0;
+    this.port.onmessage = null;
+    if (this.worker) {
+      this.worker.onmessage = null;
+      this.worker = null;
+    }
+  }
   done() {
     const block = this.queue.shift();
-    this.worker.postMessage(block, [block.buffer]);
+    if (this.worker) this.worker.postMessage(block, [block.buffer]);
     this.at = 0;
   }
   process(_, [[left, right]]) {
     const step = 1 / (0.012 * sampleRate);
     if (!this.gain) while (this.drop) { this.drop--; this.done(); }
     const target = this.play && !this.drop ? 1 : 0;
-    if (!this.gain && !target) return !this.over;
+    if (!this.gain && !target) {
+      if (this.over) { this.cleanup(); return false; }
+      return true;
+    }
     if (!this.queue.length) {
       if (this.gain) this.port.postMessage("empty");
       this.gain = 0;
-      return !this.over;
+      if (this.over) { this.cleanup(); return false; }
+      return true;
     }
     const len = left.length;
     if (this.gain === 1 && target === 1 && !this.drop) {
@@ -431,7 +504,8 @@ registerProcessor("spatial-out", class extends AudioWorkletProcessor {
         this.at = at + take;
         if (this.at === half) this.done();
       }
-      return !this.over;
+      if (this.over) { this.cleanup(); return false; }
+      return true;
     }
     for (let i = 0; i < len && this.queue.length; i++) {
       const block = this.queue[0], half = block.length >> 1;
@@ -440,6 +514,7 @@ registerProcessor("spatial-out", class extends AudioWorkletProcessor {
       if (right) right[i] = block[half + this.at] * this.gain;
       if (++this.at === half) { if (this.drop) this.drop--; this.done(); }
     }
-    return !this.over;
+    if (this.over) { this.cleanup(); return false; }
+    return true;
   }
 });

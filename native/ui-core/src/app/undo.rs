@@ -553,7 +553,6 @@ pub fn init() {
         e.call("preventDefault", &[]);
         step(key == "z" && !e.bool("shiftKey"));
     });
-    every(1000, poll);
     d.on("visibilitychange", |_| {
         if doc().bool("hidden") {
             persist::save_settings();
@@ -568,4 +567,9 @@ pub fn init() {
         bump();
         DONE
     }));
+}
+
+/// Called by the consolidated 1 Hz tick in `live_island.rs`.
+pub fn poll_tick() {
+    poll();
 }

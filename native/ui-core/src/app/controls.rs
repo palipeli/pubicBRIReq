@@ -5,13 +5,46 @@
 //! at a position) until it is played, and again during live input.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+
+use wasm_bindgen::JsCast;
+use web_sys::{CanvasGradient, CanvasRenderingContext2d, HtmlCanvasElement};
 
 use super::{engine::{self, audio_el, db_gain, glide, mm_ss}, files, live, mushra};
 use crate::{args, js::*, layout::tab_is, obj};
 
+const SCRUB_W: f64 = 256.0;
+const SCRUB_H: f64 = 2.0;
+
 thread_local! {
     static PARKED: Cell<Option<f64>> = const { Cell::new(None) };
     static SOURCE: RefCell<String> = RefCell::new("tracks".into());
+    static SCRUB_MAIN: RefCell<(i32, String)> = RefCell::new((-1, String::new()));
+    static SCRUB_MUSHRA: RefCell<(i32, String)> = RefCell::new((-1, String::new()));
+    static SCRUB_CTX: RefCell<HashMap<&'static str, (CanvasRenderingContext2d, CanvasGradient)>> = RefCell::new(HashMap::new());
+}
+
+/// Paint a seek-bar canvas fill (256x2 stretched via CSS) with zero DOM style/layout/compositor updates.
+pub fn paint_scrub(name: &'static str, share: f64) {
+    let share = share.clamp(0.0, 1.0);
+    SCRUB_CTX.with_borrow_mut(|map| {
+        let entry = map.entry(name).or_insert_with(|| {
+            let canvas: HtmlCanvasElement = doc().call("getElementById", args![name]).0.unchecked_into();
+            let ctx: CanvasRenderingContext2d = canvas.get_context("2d").unwrap().unwrap().unchecked_into();
+            let grad = ctx.create_linear_gradient(0.0, 0.0, SCRUB_W, 0.0);
+            let _ = grad.add_color_stop(0.0, "#67e8f9");
+            let _ = grad.add_color_stop(0.5, "#38bdf8");
+            let _ = grad.add_color_stop(1.0, "#818cf8");
+            (ctx, grad)
+        });
+        let (ctx, grad) = entry;
+        ctx.clear_rect(0.0, 0.0, SCRUB_W, SCRUB_H);
+        let w = (share * SCRUB_W).round();
+        if w > 0.0 {
+            ctx.set_fill_style(grad);
+            ctx.fill_rect(0.0, 0.0, w, SCRUB_H);
+        }
+    });
 }
 
 /// Active universal player bar source: `"tracks"` or `"spatial"`.
@@ -228,12 +261,41 @@ fn show_length() {
     }
 }
 
+fn scrubber_is_interactive(el: &J) -> bool {
+    engine().bool("isScrubbing") || el.call("matches", args![":hover, :focus-visible"]).truthy()
+}
+
 fn show_position(share: f64, duration: f64) {
     let share = share.clamp(0.0, 1.0);
-    for (fill, scrubber, time) in [("audioScrubFill", "audioScrubber", "audioCurrentTime"), ("mushraScrubFill", "mushraScrubber", "mushraCurrentTime")] {
-        id(fill).get("style").set("width", format!("{}%", fix(share * 100.0, 2)));
-        id(scrubber).set("value", round(share * 1000.0).to_string());
-        text_of(time, &mm_ss(share * duration));
+    let step = round(share * 1000.0) as i32;
+    let time_text = mm_ss(share * duration);
+    let update = |slot: &'static std::thread::LocalKey<RefCell<(i32, String)>>, fill: &'static str, scrubber: &str, time: &str| {
+        let (step_changed, time_changed) = slot.with_borrow_mut(|(prev_step, prev_time)| {
+            let sc = *prev_step != step || step == 0;
+            let tc = *prev_time != time_text;
+            if sc {
+                *prev_step = step;
+            }
+            if tc {
+                prev_time.clear();
+                prev_time.push_str(&time_text);
+            }
+            (sc, tc)
+        });
+        if step_changed {
+            paint_scrub(fill, share);
+            let scrub_el = id(scrubber);
+            if step == 0 || scrubber_is_interactive(&scrub_el) {
+                scrub_el.set("value", step.to_string());
+            }
+        }
+        if time_changed {
+            text_of(time, &time_text);
+        }
+    };
+    update(&SCRUB_MAIN, "audioScrubFill", "audioScrubber", "audioCurrentTime");
+    if tab_is("mushra") || share == 0.0 {
+        update(&SCRUB_MUSHRA, "mushraScrubFill", "mushraScrubber", "mushraCurrentTime");
     }
 }
 
@@ -386,6 +448,15 @@ fn bind_scrubber(name: &'static str) {
     let el = id(name);
     let share = move || (parse_float(&value_of(name)) / 1000.0).clamp(0.0, 1.0);
     let scrubbing = |on: bool| engine().set("isScrubbing", on);
+    let sync_thumb = move |_| {
+        let slot = if name == "mushraScrubber" { &SCRUB_MUSHRA } else { &SCRUB_MAIN };
+        let step = slot.with_borrow(|(s, _)| *s);
+        if step >= 0 {
+            id(name).set("value", step.to_string());
+        }
+    };
+    el.on("pointerenter", sync_thumb);
+    el.on("focus", sync_thumb);
     el.on("pointerdown", move |_| scrubbing(true));
     el.on("input", move |_| if duration() > 0.0 { show_position(share(), duration()) });
     el.on("change", move |_| {

@@ -103,7 +103,7 @@ fn el(doc: &web_sys::Document, id: &str) -> Option<Element> {
 }
 
 fn set_text(el: &Element, text: &str) {
-    el.set_text_content(Some(text));
+    dom::set_text_in_place(el, text);
 }
 
 fn set_detail(window: &Window, id: &str, txt: &str) {
@@ -400,10 +400,10 @@ fn refresh_details(window: &Window) {
     } else {
         set_detail(window, "liveDetailOutput", "system default");
     }
-    // DSP engine.
+    // DSP engine (compose optional Virtual Surround suffix before writing so the cache never thrashes).
     let ei = obj_get(&ae, "engineInfo");
-    if ei.is_null() || ei.is_undefined() {
-        set_detail(window, "liveDetailEngine", "—");
+    let mut engine_text = if ei.is_null() || ei.is_undefined() {
+        "—".to_string()
     } else if js_str(&obj_get(&ei, "kind")) == "worklet" {
         let ctx_extra = if has_ctx {
             let b = js_num(&obj_get(&ctx, "baseLatency"));
@@ -428,45 +428,34 @@ fn refresh_details(window: &Window) {
         } else {
             String::new()
         };
-        set_detail(
-            window,
-            "liveDetailEngine",
-            &format!(
-                "briq WASM {} ({}) · {} eff · lat {} · tot ~{} ms{}",
-                js_str(&obj_get(&ei, "version")),
-                js_str(&obj_get(&ei, "variant")),
-                num_str(js_num(&obj_get(&ei, "effects"))),
-                lat_s,
-                js_to_fixed(tot, 1),
-                ir_s
-            ),
-        );
+        format!(
+            "briq WASM {} ({}) · {} eff · lat {} · tot ~{} ms{}",
+            js_str(&obj_get(&ei, "version")),
+            js_str(&obj_get(&ei, "variant")),
+            num_str(js_num(&obj_get(&ei, "effects"))),
+            lat_s,
+            js_to_fixed(tot, 1),
+            ir_s
+        )
     } else {
         let reason = obj_get(&ei, "reason");
-        let text = if js_truthy(&reason) {
+        if js_truthy(&reason) {
             format!("WebAudio fallback — {}", js_str(&reason))
         } else {
             "WebAudio fallback".to_string()
-        };
-        set_detail(window, "liveDetailEngine", &text);
-    }
-    // Virtual surround suffix (reads back the just-set text, as JS does).
+        }
+    };
     let upmix = call_bridge(window, "getStateValue", &[JsValue::from_str("upmix71")]).unwrap_or(JsValue::NULL);
     if !upmix.is_null() && js_truthy(&obj_get(&upmix, "enabled")) {
         let ub = call_window(window, "upmix71StageBackend", &[])
             .and_then(|v| v.as_string())
             .filter(|s| !s.is_empty());
-        if let Some(doc) = window.document() {
-            if let Some(e) = el(&doc, "liveDetailEngine") {
-                let cur = js_str(&dom::reflect_get(&dom::js_value_of(&e), "textContent"));
-                let suffix = match &ub {
-                    Some(u) => format!(" · Virtual Surround exp ({u})"),
-                    None => " · Virtual Surround exp".to_string(),
-                };
-                set_detail(window, "liveDetailEngine", &format!("{cur}{suffix}"));
-            }
+        match &ub {
+            Some(u) => engine_text.push_str(&format!(" · Virtual Surround exp ({u})")),
+            None => engine_text.push_str(" · Virtual Surround exp"),
         }
     }
+    set_detail(window, "liveDetailEngine", &engine_text);
     // Graph stats.
     let branch = obj_get(&ae, "activeBranch");
     if branch.is_null() || branch.is_undefined() {
@@ -937,6 +926,18 @@ async fn refresh_device_lists(window: &Window) {
 // ---------------------------------------------------------------------------
 
 fn tick(window: &Window) {
+    thread_local! {
+        static EVEN_TICK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    crate::app::undo::poll_tick();
+    let even = EVEN_TICK.with(|c| {
+        let next = !c.get();
+        c.set(next);
+        next
+    });
+    if even {
+        crate::app::surround::tick_2s();
+    }
     let hidden = crate::app::quick::hidden();
     let active = crate::app::quick::live(|l| l.active()).unwrap_or(false);
     let playing_file = crate::app::quick::file_playing();

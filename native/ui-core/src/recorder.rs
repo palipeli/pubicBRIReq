@@ -34,8 +34,8 @@ struct Session {
     track: JsValue,
     /// The last report.
     last: JsValue,
-    /// Capture context and node, without `MediaStreamTrackProcessor` only.
-    capture: Option<(JsValue, JsValue)>,
+    /// Capture context, node, and source, without `MediaStreamTrackProcessor` only.
+    capture: Option<(JsValue, JsValue, JsValue)>,
     name: String,
     _on_message: Closure<dyn FnMut(JsValue)>,
 }
@@ -188,7 +188,7 @@ impl Recorder {
 
     /// Hand the track to the worker: as captured where the browser allows it,
     /// else through a worklet in an audio context of its own.
-    async fn connect(&self, worker: &JsValue, track: &JsValue, format: &str, version: &str) -> Result<Option<(JsValue, JsValue)>, JsValue> {
+    async fn connect(&self, worker: &JsValue, track: &JsValue, format: &str, version: &str) -> Result<Option<(JsValue, JsValue, JsValue)>, JsValue> {
         if track.is_null() {
             let (port, rate) = spatial::start_tape()?;
             let job = object(&[("format", format.into()), ("file", FILE.into()), ("port", port.clone()), ("rate", rate.into())]);
@@ -233,11 +233,11 @@ impl Recorder {
             let source = call_method(&ctx, "createMediaStreamSource", &[stream]).ok_or("the input cannot be read")?;
             let _ = call_method(&source, "connect", &[node.clone()]);
             wait(&ctx, "resume", &[]).await?;
-            Ok(node)
+            Ok((node, source))
         }
         .await;
         match node {
-            Ok(node) => Ok(Some((ctx, node))),
+            Ok((node, source)) => Ok(Some((ctx, node, source))),
             Err(e) => {
                 let _ = call_method(&ctx, "close", &[]);
                 Err(e)
@@ -289,7 +289,7 @@ impl Recorder {
                 return Err(e);
             }
         };
-        if let Some((_, node)) = &capture {
+        if let Some((_, node, _)) = &capture {
             // The worklet cannot see the device disappear.
             let port = reflect_get(node, "port");
             let end = Closure::once_into_js(move || {
@@ -302,7 +302,10 @@ impl Recorder {
             // Failed meanwhile; `finished` has reported it.
             None if spatial => spatial::end_tape(),
             None => {
-                if let Some((ctx, _)) = capture {
+                if let Some((ctx, node, source)) = capture {
+                    let _ = call_method(&source, "disconnect", &[]);
+                    let _ = call_method(&node, "disconnect", &[]);
+                    reflect_set(&reflect_get(&node, "port"), "onmessage", &JsValue::NULL);
                     let _ = call_method(&ctx, "close", &[]);
                 }
             }
@@ -318,7 +321,7 @@ impl Recorder {
                 let (r, worker) = (self.clone(), session.worker.clone());
                 dom::set_timeout(&self.window, END_MS, move || r.give_up(&worker));
             }
-            if let Some((_, node)) = &session.capture {
+            if let Some((_, node, _)) = &session.capture {
                 let _ = call_method(&reflect_get(node, "port"), "postMessage", &[JsValue::NULL]);
             }
             let _ = call_method(&session.track, "stop", &[]);
@@ -365,13 +368,19 @@ impl Recorder {
         // Not inside the worker's callback, which this drops.
         spawn_local(async move {
             let Some(session) = r.session.take() else { return };
+            reflect_set(&session.track, "onended", &JsValue::NULL);
             let _ = call_method(&session.track, "stop", &[]);
+            reflect_set(&session.worker, "onmessage", &JsValue::NULL);
+            reflect_set(&session.worker, "onerror", &JsValue::NULL);
             let _ = call_method(&session.worker, "terminate", &[]);
             if session.track.is_null() {
                 spatial::end_tape();
             }
-            if let Some((ctx, _)) = &session.capture {
-                let _ = call_method(ctx, "close", &[]);
+            if let Some((ctx, node, source)) = &session.capture {
+                let _ = call_method(source, "disconnect", &[]);
+                let _ = call_method(node, "disconnect", &[]);
+                reflect_set(&reflect_get(node, "port"), "onmessage", &JsValue::NULL);
+                let _ = wait(ctx, "close", &[]).await;
             }
             let recorded = reflect_get(&data, "frames").as_f64().unwrap_or(0.0) > 0.0;
             let error = dom::str_prop(&data, "error");

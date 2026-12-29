@@ -1,8 +1,9 @@
 //! What survives a reload: settings (localStorage), and files, undo history and
 //! caches (IndexedDB `pubicBriqPersistV1`).
 
-use std::cell::RefCell;
+use std::{cell::RefCell, rc::Rc};
 
+use futures_util::lock::Mutex;
 use rexie::{ObjectStore, Rexie, TransactionMode};
 use wasm_bindgen::JsValue;
 
@@ -11,23 +12,53 @@ use crate::{args, arr, js::*, obj};
 
 const SETTINGS_KEY: &str = "pubic.settings.v1";
 
+thread_local! {
+    static DB: RefCell<Option<Rc<Rexie>>> = const { RefCell::new(None) };
+    static DB_LOCK: Rc<Mutex<()>> = Rc::default();
+}
+
 fn failed(e: rexie::Error) -> JsValue {
     error(&format!("IndexedDB: {e:?}"))
 }
 
-async fn open() -> R<Rexie> {
-    Rexie::builder("pubicBriqPersistV1").version(1)
-        .add_object_store(ObjectStore::new("kv"))
-        .add_object_store(ObjectStore::new("files"))
-        .add_object_store(ObjectStore::new("brirBlobs"))
-        .build().await.map_err(failed)
+async fn open() -> R<Rc<Rexie>> {
+    if let Some(db) = DB.with_borrow(Clone::clone) {
+        return Ok(db);
+    }
+    let lock = DB_LOCK.with(Rc::clone);
+    let _guard = lock.lock().await;
+    if let Some(db) = DB.with_borrow(Clone::clone) {
+        return Ok(db);
+    }
+    let db = Rc::new(
+        Rexie::builder("pubicBriqPersistV1")
+            .version(1)
+            .add_object_store(ObjectStore::new("kv"))
+            .add_object_store(ObjectStore::new("files"))
+            .add_object_store(ObjectStore::new("brirBlobs"))
+            .build()
+            .await
+            .map_err(failed)?,
+    );
+    DB.set(Some(db.clone()));
+    Ok(db)
+}
+
+async fn open_tx(store: &str, mode: TransactionMode) -> R<rexie::Transaction> {
+    let db = open().await?;
+    match db.transaction(&[store], mode) {
+        Ok(tx) => Ok(tx),
+        Err(_) => {
+            DB.set(None);
+            open().await?.transaction(&[store], mode).map_err(failed)
+        }
+    }
 }
 
 /// `null` if there is none, or no database.
 pub async fn get(store: &str, key: &str) -> J {
     let read = async {
-        let db = open().await?;
-        let tx = db.transaction(&[store], TransactionMode::ReadOnly).map_err(failed)?;
+        let tx = open_tx(store, TransactionMode::ReadOnly).await?;
         let value = tx.store(store).map_err(failed)?.get(key.into()).await.map_err(failed)?;
         tx.done().await.map_err(failed)?;
         R::Ok(J(value.unwrap_or(JsValue::NULL)))
@@ -37,8 +68,7 @@ pub async fn get(store: &str, key: &str) -> J {
 
 /// Storing null deletes.
 pub async fn put(store: &str, key: &str, value: &J) -> R<()> {
-    let db = open().await?;
-    let tx = db.transaction(&[store], TransactionMode::ReadWrite).map_err(failed)?;
+    let tx = open_tx(store, TransactionMode::ReadWrite).await?;
     let table = tx.store(store).map_err(failed)?;
     if value.some() {
         table.put(&value.0, Some(&key.into())).await.map_err(failed)?;
@@ -51,8 +81,7 @@ pub async fn put(store: &str, key: &str, value: &J) -> R<()> {
 
 pub async fn keys(store: &str) -> Vec<String> {
     let read = async {
-        let db = open().await?;
-        let tx = db.transaction(&[store], TransactionMode::ReadOnly).map_err(failed)?;
+        let tx = open_tx(store, TransactionMode::ReadOnly).await?;
         let keys = tx.store(store).map_err(failed)?.get_all_keys(None, None).await.map_err(failed)?;
         R::Ok(keys.iter().filter_map(|k| k.as_string()).collect())
     };

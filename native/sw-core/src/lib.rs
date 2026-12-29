@@ -22,7 +22,7 @@ use web_sys::{
     Response, ResponseInit, ResponseType, ServiceWorkerGlobalScope, Url,
 };
 
-const APP_ASSET_V: &str = "20261229-7";
+const APP_ASSET_V: &str = "20261230-3";
 const PRECACHE_PATHS: &[&str] = &[
     "js/worker.js",
     "js/worklet.js",
