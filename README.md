@@ -2,7 +2,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue.svg" alt="License: AGPL-3.0"></a>
-  <img src="https://img.shields.io/badge/version-2.6.1-pink.svg" alt="Version 2.6.1">
+  <img src="https://img.shields.io/badge/version-2.7.0-pink.svg" alt="Version 2.7.0">
   <img src="https://img.shields.io/badge/build-cargo%20%2B%20trunk-dea584.svg" alt="Build: cargo + trunk (Rust/WASM cores ship prebuilt in vendor/)">
   <img src="https://img.shields.io/badge/core-Rust%20%E2%86%92%20WASM-orange.svg" alt="Rust/WASM engine core">
   <img src="https://img.shields.io/badge/DSP-BRIQ%20Rust%2FWASM-green.svg" alt="BRIQ Rust/WASM DSP">
@@ -38,7 +38,14 @@ A single browser page with no runtime dependencies that calibrates your headphon
 
 Open the **Spatial** tab and import an `.ec3`, `.m4a` or `.mp4` file with E-AC-3 JOC audio. More in [Spatial player](#spatial-player).
 
-## What's new in 2.6.1
+## What's new in 2.7.0
+
+- **BRIRs generate by themselves:** every change of room, listener or setting is heard at once. The button is now **Export IR**.
+- **Spatial always plays in your room:** its speakers are generated when you choose a room, listener, setting or layout, or before a track plays. Nothing plays without them.
+- **Downloads are visible:** the progress bars show which room or listener is being downloaded and how much of it has arrived.
+- **Less memory after a change:** 147–177 instead of 227–272 MB from 10 seconds after it, with a 34 MB personal HRTF and live input. A gain change after a longer pause takes 0.2 instead of 0.6 s (Apple M1, headless Chromium).
+
+From 2.6.1:
 
 - **The app is the same as in 2.6.0.** This release corrects its memory figures and fixes one of the tests.
 - **Memory in the background:** with live input, a hidden tab settles at about 90 MB after two minutes, when Chrome has tidied up; 2.5.1 settled at about 84 MB. The figures of 2.6.0 were taken too early.
@@ -175,7 +182,7 @@ ITU-R BS.1534-style blind testing, rendered and loudness-matched (BS.1770) in-pa
 Plays E-AC-3 JOC object audio (`.ec3`, `.m4a`, `.mp4`) over virtual speakers around you, in 13 layouts from 2.0 to 9.1.6 and 22.2 (7.1.4 by default), on the **Spatial** tab.
 
 - **Speaker space:** drag to turn a room with a measurement head, the layout's speakers and the moving audio objects; solo, mute and level for every speaker.
-- **Your room:** *Renderer → Generate* builds the layout's speakers from any room and listener of the Room drawer. Without one, the listener's plain HRIRs are used.
+- **Your room:** the layout's speakers are always heard in the room, and with the listener and settings, of the Room drawer. They are generated when you choose one or, at the latest, before a track plays.
 - **Your EQ and effects** apply after it, while live routing keeps its own BRIR.
 - **Playlists** with cover art stay in the browser; nothing is uploaded.
 - The decoder and renderer are Rust/WASM SIMD in a worker that exists only while a track is loaded.

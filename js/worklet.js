@@ -16,6 +16,7 @@ const idleCores = []; // {core, samples}
 const IDLE_SECONDS = 5;
 const IDLE_MOST = 4; // then any is reused
 let idleSince = 0;
+let collections = 0; // still to ask for
 
 function keepCore(core, samples) {
   core.load_program(0); // frees the chain
@@ -30,9 +31,13 @@ function takeCore(samples) {
 }
 
 function dropIdleCores() {
+  if (idleCores.length) collections = 3;
   idleCores.length = 0;
-  // Never touched, so it costs nothing, but its size makes Chrome collect the engines.
+  // Never touched, so it costs nothing, but its size makes Chrome collect the engines:
+  // the first only starts a collection, the next ones, a second apart, end it.
   new ArrayBuffer(96 * 1024 * 1024);
+  collections--;
+  idleSince = currentTime - IDLE_SECONDS + 1;
 }
 
 class BriqProcessor extends AudioWorkletProcessor {
@@ -121,7 +126,7 @@ class BriqProcessor extends AudioWorkletProcessor {
 
   process(inputs, outputs) {
     if (this.closed) return false;
-    if (idleCores.length && currentTime - idleSince > IDLE_SECONDS) dropIdleCores();
+    if ((idleCores.length || collections) && currentTime - idleSince > IDLE_SECONDS) dropIdleCores();
     const input = inputs[0] || [];
     const output = outputs[0] || [];
     if (!this.ready || !this.core) {

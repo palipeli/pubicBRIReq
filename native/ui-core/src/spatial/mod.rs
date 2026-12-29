@@ -16,19 +16,23 @@ use wasm_bindgen::{prelude::*, JsCast};
 use wasm_bindgen_futures::{spawn_local, JsFuture};
 use web_sys::{Document, Element, HtmlElement, Window};
 
+use briq_surround::layouts::Layout;
+
+use crate::app::{ash_data, ash_synth, undo};
 use crate::dom::{self, call_method, on_event, on_simple, reflect_get, reflect_set};
 use model::{Library, RoomSet, Settings, Tags, SPEAKERS};
 use scene::{Dot, Scene, View};
 
 const LIBRARY_KEY: &str = "spatialLibraryV1";
 const ROOM_KEY: &str = "spatialBrirV2";
-const HRIR_KEY: &str = "spatialHrirV2";
 /// Streams are 48 kHz in practice; the worker refuses a set at another rate.
 const RATE: f64 = 48000.0;
 /// A paused player gives its memory back after this long.
 const IDLE_MS: i32 = 60_000;
 const SAVE_MS: i32 = 400;
 const FADE_MS: i32 = 40;
+/// After the last change of the room settings; the BRIR of the analyzer comes first.
+const FOLLOW_MS: i32 = 250;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Phase {
@@ -83,15 +87,17 @@ struct Spatial {
     seeking: Cell<bool>,
     /// Moments of the block being heard: when to show them (page clock, ms).
     moments: RefCell<VecDeque<(f64, Vec<f32>)>>,
-    /// HRIR pairs of a listener, at 44.1 kHz.
-    pairs: RefCell<Option<(String, Vec<f32>)>>,
     scene: RefCell<Option<Scene>>,
     selected: Cell<usize>,
     visible: Cell<bool>,
     shown_objects: Cell<Option<usize>>,
     underruns: Cell<u32>,
     generating: Cell<bool>,
-    timers: [Cell<i32>; 3],
+    /// Key of the set read last.
+    set_used: RefCell<String>,
+    /// One set at a time.
+    making: futures_util::lock::Mutex<()>,
+    timers: [Cell<i32>; 4],
     /// Being recorded.
     tape: RefCell<Option<Recorded>>,
 }
@@ -114,6 +120,7 @@ enum Restore {
 const IDLE: usize = 0;
 const SAVE: usize = 1;
 const FADE: usize = 2;
+const FOLLOW: usize = 3;
 
 thread_local!(static PLAYER: RefCell<Option<Rc<Spatial>>> = const { RefCell::new(None) });
 
@@ -142,7 +149,7 @@ fn numbers(values: &[f64]) -> JsValue {
 /// (an LFE takes the centre pair). `None` when `src` lacks a slot `dst`
 /// needs. Sets stay in JS arrays: up to 27 MB that this module's memory, which
 /// never shrinks, would keep for good.
-fn remap_set(data: &Float32Array, src: &'static briq_surround::layouts::Layout, dst: &'static briq_surround::layouts::Layout) -> Option<Float32Array> {
+fn remap_set(data: &Float32Array, src: &'static Layout, dst: &'static Layout) -> Option<Float32Array> {
     let taps = data.length() / (src.channels.len() * 2) as u32;
     if taps == 0 || data.length() != src.channels.len() as u32 * 2 * taps {
         return None;
@@ -298,14 +305,15 @@ async fn settle(value: JsValue) -> Result<JsValue, JsValue> {
 // Settings ---------------------------------------------------------------
 
 impl Spatial {
+    /// An uploaded room by its file's name.
     fn room(&self) -> String {
-        self.value("ashSpaceSelect")
+        ash_data::room_label()
     }
 
     /// The generated set belongs to the selected room.
     fn room_set(&self) -> Option<RoomSet> {
         let room = self.room();
-        self.settings.borrow().brir_set_meta.clone().filter(|m| room.is_empty() || m.space_id == room)
+        self.settings.borrow().brir_set_meta.clone().filter(|m| m.space_id == room)
     }
 
     fn edit(self: &Rc<Self>, change: impl FnOnce(&mut Settings)) {
@@ -322,18 +330,28 @@ impl Spatial {
     fn sync(self: &Rc<Self>) {
         let value = self.bridge("getStateValue", &["spatial".into()]);
         let json = js_sys::JSON::stringify(&value).ok().and_then(|s| s.as_string());
-        self.apply(Settings::parse(json.as_deref()));
+        let mut next = Settings::parse(json.as_deref());
+        // The store has only the latest set: an undo step must not bring back another's name.
+        let latest = self.settings.borrow().brir_set_meta.clone();
+        if latest.is_some() && latest != next.brir_set_meta && undo::paused() && !undo::restoring() {
+            next.brir_set_meta = latest;
+            return self.edit(|s| *s = next);
+        }
+        self.apply(next);
     }
 
     fn apply(self: &Rc<Self>, next: Settings) {
         let before = self.settings.replace(next);
-        let (same_decoder, same_gains, same_room) = {
+        let (same_layout, same_decoder, same_gains, same_room) = {
             let now = self.settings.borrow();
-            (now.decoder() == before.decoder(), now.gains() == before.gains(), now.brir_set_meta == before.brir_set_meta)
+            (now.layout == before.layout, now.decoder() == before.decoder(), now.gains() == before.gains(), now.brir_set_meta == before.brir_set_meta)
         };
         self.set_volume();
         self.render_settings();
         self.render_transport();
+        if !same_layout {
+            self.follow();
+        }
         if !same_decoder && self.loaded() {
             // The decoder takes these when it is made.
             let playing = self.playing();
@@ -347,7 +365,7 @@ impl Spatial {
             let gains = numbers(&self.settings.borrow().gains());
             self.post(&[("cmd", "gains".into()), ("gains", gains)]);
         }
-        if !same_room {
+        if !same_room && self.settings.borrow().brir_set_meta.is_some() {
             self.swap_set();
         }
     }
@@ -438,13 +456,13 @@ impl Spatial {
             (Some(m), _) => {
                 format!("{} · {} · {:.0} taps at {:.1} kHz", m.space_id, m.listener_name, m.taps, m.fs / 1000.0)
             }
-            (None, Some(m)) => format!("The generated set is for {}, not {name}. Until you generate one, speakers play without a room.", m.space_id),
-            (None, None) => "None yet: speakers play without a room.".into(),
+            (None, Some(m)) => format!("The last set is for {}. The one for {name} is generated before it plays.", m.space_id),
+            (None, None) => "Generated before the first track plays.".into(),
         });
         if !self.generating.get() {
             self.set_text("spatialGenerateBtn", &format!("Generate for {name}"));
         }
-        self.set_value("spatialRoomSelect", &room);
+        self.set_value("spatialRoomSelect", &self.value("ashSpaceSelect"));
         let spaces = Array::from(&reflect_get(&self.bridge("getAshState", &[]), "spaces"));
         let space = spaces.iter().find(|s| dom::str_prop(s, "id") == room);
         self.set_text("spatialRoomInfo", &space.map_or(String::new(), |s| format!("RT60 {:.2} s", number(&s, "rt60"))));
@@ -492,83 +510,78 @@ impl Spatial {
 // Speaker sets -----------------------------------------------------------
 
 impl Spatial {
-    /// Impulse responses for the fold, left and right ear of every channel
-    /// of the current layout, in decoder order.
-    async fn speaker_set(&self) -> Result<JsValue, JsValue> {
-        let layout_name = self.settings.borrow().layout.clone();
-        let layout = briq_surround::layouts::by_name(&layout_name)
-            .or_else(|| briq_surround::layouts::by_name("7.1.4"))
-            .ok_or("Unknown speaker layout.")?;
-        let count = layout.channels.len();
-        // A room set generated for this layout, or for a layout whose pairs
-        // cover this one's slots, plays without generating again. Sets saved
-        // before layouts had their own sets (`layout` empty) are not reused.
-        if let Some(meta) = self.room_set().filter(|m| !m.layout.is_empty()) {
-            let saved = self.wait("persistIdbGet", &["kv".into(), ROOM_KEY.into()]).await?;
-            if dom::str_prop(&saved, "key") != meta.key {
-                return Err(format!("The room set for {} is no longer in the browser's storage. Generate it again.", meta.space_id).into());
-            }
-            let fs = number(&saved, "fs");
-            let data = Float32Array::new(&reflect_get(&saved, "data"));
-            let src = briq_surround::layouts::by_name(&meta.layout);
-            let pairs = src.and_then(|src| remap_set(&data, src, layout));
-            if let Some(pairs) = pairs {
-                let silent = silent_in(&pairs, layout.channels);
-                if !silent.is_empty() {
-                    return Err(format!(
-                        "The saved room set has no sound for {}. Generate the room set again.",
-                        silent.join(", ")
-                    )
-                    .into());
-                }
-                return self.resampled(&pairs, fs, count).await;
-            }
-        }
-        // The layout's pairs are kept, so that a known listener needs none of the
-        // room and listener data. An uploaded file may change under its name.
-        let value = |id: &str| self.el(id).map(|e| dom::str_prop(&e, "value")).unwrap_or_default();
-        let kind = value("ashListenerTypeSelect");
-        let uploaded = kind == "user_sofa";
-        let key = format!("{kind}|{}|{}|{}", value("ashListenerSelect"), value("ashDirCorrectionSelect"), layout.name);
-        let known = self.pairs.borrow().as_ref().filter(|p| !uploaded && p.0 == key).map(|p| p.1.clone());
-        let pairs = match known {
-            Some(pairs) => pairs,
-            None => {
-                let saved = self.wait("persistIdbGet", &["kv".into(), HRIR_KEY.into()]).await.unwrap_or(JsValue::NULL);
-                let found = !uploaded && dom::str_prop(&saved, "key") == key;
-                let pairs = if found { Float32Array::new(&reflect_get(&saved, "data")).to_vec() } else { self.read_pairs(layout).await? };
-                if !found && !uploaded {
-                    let data = Float32Array::from(&pairs[..]).buffer();
-                    let record = object(&[("key", key.as_str().into()), ("data", data.into())]);
-                    let _ = self.wait("persistIdbPut", &["kv".into(), HRIR_KEY.into(), record]).await;
-                }
-                self.pairs.replace(Some((key, pairs.clone())));
-                pairs
-            }
-        };
-        self.resampled(&Float32Array::from(&pairs[..]), 44100.0, count).await
+    fn layout(&self) -> Result<&'static Layout, JsValue> {
+        let name = self.settings.borrow().layout.clone();
+        briq_surround::layouts::by_name(&name).or_else(|| briq_surround::layouts::by_name("7.1.4")).ok_or("Unknown speaker layout.".into())
     }
 
-    /// The listener's HRIRs at the layout's directions, expanded to decoder
-    /// order: an LFE shares the centre's pair.
-    async fn read_pairs(&self, layout: &'static briq_surround::layouts::Layout) -> Result<Vec<f32>, JsValue> {
-        self.status("Preparing the listener's HRIRs…");
-        let full = layout.full_range();
-        let dirs: Vec<(f64, f64)> = full.iter().map(|&u| model::DIRECTIONS[u]).collect();
-        let pairs = crate::app::surround::hrirs(&dirs).await?.to_vec();
-        let taps = pairs.len() / (full.len() * 2);
-        let centre_at = full.iter().position(|&u| u == briq_surround::layouts::CENTRE).unwrap_or(0);
-        let mut out = Vec::with_capacity(layout.channels.len() * 2 * taps);
-        for &u in layout.channels {
-            let slot = u as usize;
-            let src = if briq_surround::layouts::is_lfe(slot) {
-                centre_at
-            } else {
-                full.iter().position(|&x| x == slot).unwrap_or(0)
-            };
-            out.extend_from_slice(&pairs[src * 2 * taps..][..2 * taps]);
+    /// The set in the store, if it is for the room, the listener and the settings chosen
+    /// (`wanted`) and has all speakers of the layout.
+    fn usable(&self, wanted: &str, layout: &'static Layout) -> Option<RoomSet> {
+        let meta = self.settings.borrow().brir_set_meta.clone()?;
+        // Sets of older versions only know their room.
+        let same = if meta.made_for.is_empty() { meta.space_id == self.room() } else { meta.made_for == wanted };
+        let covers = briq_surround::layouts::by_name(&meta.layout).filter(|l| l.name == meta.layout).is_some_and(|src| model::covers(src, layout));
+        (same && covers).then_some(meta)
+    }
+
+    /// The set for what is chosen now, generated if there is none, or in any case with
+    /// `anew`. There is no sound without one: a failure is an error.
+    async fn ensure_set(self: &Rc<Self>, mut anew: bool) -> Result<RoomSet, JsValue> {
+        let _one = self.making.lock().await;
+        // Another choice meanwhile needs another set.
+        for _ in 0..8 {
+            let (wanted, layout) = (ash_synth::room_key().await, self.layout()?);
+            if let Some(meta) = self.usable(&wanted, layout).filter(|_| !anew) {
+                return Ok(meta);
+            }
+            self.generating.set(true);
+            self.set_disabled("spatialGenerateBtn", true);
+            self.set_class("spatialGenProgressWrap", "hidden", false);
+            self.progress(0.0, "Starting…");
+            if self.phase.get() == Phase::Starting {
+                self.status(&format!("Generating the speakers in {}…", self.room()));
+            }
+            let made = self.synthesize(&wanted, layout).await;
+            self.generating.set(false);
+            self.set_class("spatialGenProgressWrap", "hidden", true);
+            self.set_disabled("spatialGenerateBtn", false);
+            self.render_room();
+            self.keep_set(Some(made?));
+            anew = false;
         }
-        Ok(out)
+        Err("The room settings keep changing.".into())
+    }
+
+    /// The store has one set, so this is no undo step.
+    fn keep_set(self: &Rc<Self>, meta: Option<RoomSet>) {
+        undo::without_step(|| self.edit(|s| s.brir_set_meta = meta));
+    }
+
+    /// Impulse responses for the fold, left and right ear of every channel
+    /// of the current layout, in decoder order.
+    async fn speaker_set(self: &Rc<Self>) -> Result<JsValue, JsValue> {
+        let mut anew = false;
+        for _ in 0..3 {
+            let meta = self.ensure_set(anew).await?;
+            let layout = self.layout()?;
+            let saved = self.wait("persistIdbGet", &["kv".into(), ROOM_KEY.into()]).await?;
+            // The browser may have cleared its store.
+            anew = dom::str_prop(&saved, "key") != meta.key;
+            if anew {
+                continue;
+            }
+            let data = Float32Array::new(&reflect_get(&saved, "data"));
+            let pairs = briq_surround::layouts::by_name(&meta.layout).and_then(|src| remap_set(&data, src, layout));
+            match pairs.filter(|p| silent_in(p, layout.channels).is_empty()) {
+                Some(pairs) => {
+                    self.set_used.replace(meta.key);
+                    return self.resampled(&pairs, number(&saved, "fs"), layout.channels.len()).await;
+                }
+                None => anew = true,
+            }
+        }
+        Err("The room set could not be kept in the browser's storage.".into())
     }
 
     async fn resampled(&self, set: &Float32Array, from: f64, count: usize) -> Result<JsValue, JsValue> {
@@ -592,7 +605,8 @@ impl Spatial {
 
     /// Another room while a track is open: the worker crossfades to it.
     fn swap_set(self: &Rc<Self>) {
-        if !self.loaded() {
+        // One that is starting takes the latest set itself.
+        if !self.loaded() || self.run.borrow().is_none() {
             return;
         }
         let (a, session) = (self.clone(), self.session.get());
@@ -627,31 +641,31 @@ impl Spatial {
     }
 
     async fn generate(self: Rc<Self>) {
-        if self.generating.replace(true) {
-            return;
-        }
-        self.set_disabled("spatialGenerateBtn", true);
-        self.set_class("spatialGenProgressWrap", "hidden", false);
-        self.progress(0.0, "Starting…");
-        match self.synthesize().await {
-            Ok(meta) => {
-                self.toast(&format!("Room set for {} ready.", meta.space_id), "success");
-                self.edit(|s| s.brir_set_meta = Some(meta));
-            }
+        match self.ensure_set(true).await {
+            Ok(meta) => self.toast(&format!("Room set for {} ready.", meta.space_id), "success"),
             Err(e) => self.toast(&format!("Room set failed: {}", text(&e)), "error"),
         }
-        self.generating.set(false);
-        self.set_class("spatialGenProgressWrap", "hidden", true);
-        self.set_disabled("spatialGenerateBtn", false);
-        self.render_room();
     }
 
-    async fn synthesize(self: &Rc<Self>) -> Result<RoomSet, JsValue> {
+    /// Something in the Room panel or the layout changed: the set follows at once if the
+    /// player is in use, else before it plays. What plays goes on with the last set until then.
+    fn follow(self: &Rc<Self>) {
+        self.render_room();
+        if undo::restoring() || !self.loaded() && !self.visible.get() {
+            return;
+        }
+        self.timer(FOLLOW, FOLLOW_MS, |a| {
+            let a = a.clone();
+            spawn_local(async move {
+                if let Err(e) = a.ensure_set(false).await {
+                    a.toast(&format!("Room set failed: {}", text(&e)), "error");
+                }
+            });
+        });
+    }
+
+    async fn synthesize(self: &Rc<Self>, wanted: &str, layout: &'static Layout) -> Result<RoomSet, JsValue> {
         let space_id = self.room();
-        let layout_name = self.settings.borrow().layout.clone();
-        let layout = briq_surround::layouts::by_name(&layout_name)
-            .or_else(|| briq_surround::layouts::by_name("7.1.4"))
-            .ok_or("Unknown speaker layout.")?;
         let ids = layout.full_range();
         let directions: Array = ids
             .iter()
@@ -663,7 +677,7 @@ impl Spatial {
         let on_progress = Closure::<dyn FnMut(JsValue, JsValue)>::new(move |share: JsValue, label: JsValue| {
             a.progress(share.as_f64().unwrap_or(0.0) * 0.92, &label.as_string().unwrap_or_default());
         });
-        let args = [directions.into(), numbers(&vec![0.0; ids.len()]), RATE.into(), on_progress.as_ref().clone()];
+        let args = [directions.into(), numbers(&vec![0.0; ids.len()]), RATE.into(), on_progress.as_ref().clone(), true.into()];
         let capture = self.wait("captureSpeakerPairs", &args).await?;
         let pairs = Array::from(&reflect_get(&capture, "pairs"));
         let mut paths = Vec::new();
@@ -689,7 +703,7 @@ impl Spatial {
         let silent = silent_in(&all, layout.channels);
         if !silent.is_empty() {
             return Err(format!(
-                "The synthesis returned no sound for {}. Set Spatial Resolution to High in the Room panel's Advanced settings and generate again.",
+                "the synthesis returned no sound for {}.",
                 silent.join(", ")
             )
             .into());
@@ -702,6 +716,7 @@ impl Spatial {
             listener_name: dom::str_prop(&listener, "name"),
             space_id,
             layout: layout.name.to_string(),
+            made_for: wanted.to_string(),
         };
         let record = object(&[("key", meta.key.as_str().into()), ("fs", meta.fs.into()), ("taps", meta.taps.into()), ("data", all.buffer().into())]);
         self.wait("persistIdbPut", &["kv".into(), ROOM_KEY.into(), record]).await?;
@@ -857,6 +872,10 @@ impl Spatial {
         let worker = self.worker.borrow().clone().unwrap_or(JsValue::NULL);
         call_method(&worker, "postMessage", &[message, Array::of2(&channel.port2(), &set).into()]);
         self.run.replace(Some(Run { key, node, gain, ctx, opened: false }));
+        // Replaced since it was read?
+        if self.settings.borrow().brir_set_meta.as_ref().is_some_and(|m| m.key != *self.set_used.borrow()) {
+            self.swap_set();
+        }
         self.enter(session).await;
         Ok(())
     }
@@ -1068,7 +1087,7 @@ impl Spatial {
 
     fn describe(&self) {
         let (key, layout) = (self.room_set(), self.settings.borrow().layout.clone());
-        let place = key.map_or("no room".to_string(), |m| m.space_id);
+        let place = key.map_or_else(|| self.room(), |m| m.space_id);
         self.status(&format!("{layout} · {place}"));
     }
 }
@@ -1768,12 +1787,7 @@ impl Spatial {
         all("spatialClearSoloBtn", |c| c.solo = false);
 
         self.on("spatialRoomSelect", "change", |a, id| a.pick_room(&id));
-        self.on("ashSpaceSelect", "change", |a, _| {
-            a.render_room();
-            if a.settings.borrow().brir_set_meta.is_some() {
-                a.swap_set();
-            }
-        });
+        self.on("ashSpaceSelect", "change", |a, _| a.render_room());
         self.click("spatialGenerateBtn", |a| spawn_local(a.clone().generate()));
 
         self.on("spatialPlaylistSelect", "change", |a, id| a.edit_library(|l| l.switch(id.parse().unwrap_or(1))));
@@ -2015,6 +2029,30 @@ pub fn tab_changed() {
     }
 }
 
+/// A room or listener is being downloaded; `None`: finished.
+pub fn show_download(progress: Option<&ash_data::Progress>) {
+    let Some(a) = PLAYER.with_borrow(Clone::clone) else { return };
+    let Some(p) = progress else {
+        return a.set_class("spatialGenProgressWrap", "hidden", !a.generating.get());
+    };
+    a.set_class("spatialGenProgressWrap", "hidden", false);
+    a.progress(p.share.unwrap_or(0.0), &p.what);
+    a.set_text("spatialGenProgressPct", &p.size);
+    if a.phase.get() == Phase::Starting {
+        a.status(&format!("{} {}", p.what, p.size));
+    }
+}
+
+/// The Room panel has other settings, or with `new_data` another file.
+pub fn room_changed(new_data: bool) {
+    if let Some(player) = PLAYER.with_borrow(Clone::clone) {
+        if new_data && player.settings.borrow().brir_set_meta.is_some() {
+            player.keep_set(None);
+        }
+        player.follow();
+    }
+}
+
 /// Record the player: the port that gets its sound (planar blocks, null at the
 /// end) and the sample rate. It may start before or during playback, and gets
 /// nothing while the player is silent.
@@ -2061,13 +2099,14 @@ pub fn init(window: &Window) {
         duration: Cell::new(0.0),
         seeking: Cell::new(false),
         moments: RefCell::default(),
-        pairs: RefCell::default(),
         scene: RefCell::new(Scene::new(room, sound, bars)),
         selected: Cell::new(0),
         visible: Cell::new(false),
         shown_objects: Cell::new(None),
         underruns: Cell::new(0),
         generating: Cell::new(false),
+        set_used: RefCell::default(),
+        making: Default::default(),
         timers: Default::default(),
         tape: RefCell::default(),
     });

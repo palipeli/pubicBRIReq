@@ -90,7 +90,7 @@ let ashHost = (function(exports) {
 
     /**
      * Free what is only kept to make the next generation fast, WebGPU and idle
-     * workers included.
+     * workers included. The listener's grid stays (`release_grid`).
      */
     function releaseCaches() {
         wasm.releaseCaches();

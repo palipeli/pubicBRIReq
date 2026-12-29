@@ -557,17 +557,21 @@ pub async fn build(ctx: &J, preset: Option<J>, source: Option<Source>, options: 
             "effects" => effects, "irFrames" => ir.f64_or("frames", 0.0),
         });
     }
-    let set = node.clone();
+    // Weak: the JS node owning the Rust one, which owns it, would never be collected.
+    let set = Rc::downgrade(&node);
     node.js.set("setParam", function(move |[id, name, value, ..]| {
-        let node = set.clone();
+        let node = set.upgrade();
         Ok(wasm_bindgen_futures::future_to_promise(async move {
+            let Some(node) = node else { return fail("node closed") };
             node.set_param(&id.text(), &name.text(), value.value()).await?;
             DONE
         }).into())
     }));
-    let closing = node.clone();
+    let closing = Rc::downgrade(&node);
     node.js.set("close", function(move |_| {
-        closing.close();
+        if let Some(node) = closing.upgrade() {
+            node.close();
+        }
         DONE
     }));
     let (closing, chained) = (node.clone(), nodes.clone());

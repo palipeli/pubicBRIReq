@@ -1,5 +1,5 @@
 //! The ASH worker pool, on the page. A session claims workers for one
-//! generation; idle workers end after two minutes. Any worker failure fails
+//! generation; workers end ten seconds after the last one that needed them. Any worker failure fails
 //! the calls waiting on it.
 
 use std::cell::{Cell, RefCell};
@@ -17,8 +17,8 @@ use crate::room::{Hp, RoomHeld};
 use crate::state;
 use crate::synth::{AZIMS, DF_HALF, ELEVS};
 
-/// Generations that have to start the workers take several times as long.
-const IDLE_MS: i32 = 120_000;
+/// Starting them again takes about 75 ms, keeping them about 100 MB.
+const IDLE_MS: i32 = 10_000;
 /// Safety net only: a silently dead worker must not hang a generation.
 const TASK_TIMEOUT_MS: i32 = 600_000;
 
@@ -210,8 +210,8 @@ fn schedule_teardown() {
         let idle = p.idle.get_or_insert_with(|| {
             Closure::new(|| {
                 pool(|p| p.idle_timer = None);
-                // A live session owns the pool: retry later.
-                if pool(|p| p.sessions) > 0 {
+                // Retry later if they work.
+                if busy() {
                     schedule_teardown();
                 } else {
                     terminate_all();

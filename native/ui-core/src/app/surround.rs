@@ -411,7 +411,7 @@ async fn generate(report: Rc<dyn Fn(f64, &str)>) -> R<()> {
     report(0.0, "Synthesizing 7-speaker BRIR set (full ASH pipeline)…");
     // At the context's rate, which saves resampling.
     let rate = ctx().map_or(0.0, |c| c.f64("sampleRate"));
-    let made = synth::capture_pairs(dirs.into_iter().collect(), gains, rate, Some(report)).await?;
+    let made = synth::capture_pairs(dirs.into_iter().collect(), gains, rate, false, Some(report)).await?;
     let (pairs, fs) = (made.get("pairs"), made.f64("fs"));
     let part = |i: usize, ear: usize| pairs.idx(i).idx(ear).to::<Float32Array>().ok_or_else(|| error("Captured BRIR set is incomplete."));
     let core = ensure_core().await?;

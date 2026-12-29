@@ -89,6 +89,14 @@ pub struct RoomSet {
     pub listener_name: String,
     #[serde(default)]
     pub layout: String,
+    /// `ash_synth::room_key` when it was generated; empty in older sets.
+    pub made_for: String,
+}
+
+/// Whether a set for `src` has every speaker of `dst` (an LFE takes the centre's).
+pub fn covers(src: &briq_surround::layouts::Layout, dst: &briq_surround::layouts::Layout) -> bool {
+    let has = |slot: usize| src.channels.iter().any(|&s| s as usize == slot);
+    dst.channels.iter().all(|&u| has(if briq_surround::layouts::is_lfe(u as usize) { briq_surround::layouts::CENTRE } else { u as usize }))
 }
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
@@ -534,6 +542,13 @@ mod tests {
             assert_eq!(el % 5.0, 0.0, "{slot}");
             assert!((-60.0..=60.0).contains(&el), "{slot}");
         }
+    }
+
+    #[test]
+    fn a_set_plays_the_layouts_it_has_all_speakers_of() {
+        let by = |name| briq_surround::layouts::by_name(name).unwrap();
+        assert!(covers(by("7.1.4"), by("7.1.4")) && covers(by("7.1.4"), by("5.1")));
+        assert!(!covers(by("5.1"), by("7.1.4")) && !covers(by("7.1.4"), by("22.2")));
     }
 
     #[test]

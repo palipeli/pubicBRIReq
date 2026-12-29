@@ -40,8 +40,9 @@ thread_local! {
     static DUE: Cell<bool> = const { Cell::new(false) };
     static AUTO: Cell<bool> = const { Cell::new(false) };
     static AUTO_TIMER: Cell<Option<Timeout>> = const { Cell::new(None) };
-    static LOADS_TIMER: Cell<Option<Timeout>> = const { Cell::new(None) };
     static REUSE_TIMER: Cell<Option<Timeout>> = const { Cell::new(None) };
+    static GRID_TIMER: Cell<Option<Timeout>> = const { Cell::new(None) };
+    static RESPONSES_DUE: Cell<bool> = const { Cell::new(false) };
     static HOLDS: Cell<bool> = const { Cell::new(false) };
     static WANTED: RefCell<Option<J>> = const { RefCell::new(None) };
     static EXPORTING: Cell<bool> = const { Cell::new(false) };
@@ -63,39 +64,52 @@ pub fn wanted() -> bool {
 
 // --- Idle memory ---
 
-/// Ten seconds after a generation go the impulse responses of the datasets (40 MB for
-/// a dense listener; the engine has its own grid of them), the idle workers and
-/// WebGPU.
-fn release_loads() {
-    if busy() {
-        return; // its end schedules the next release
-    }
-    ash_host::release_helpers();
-    data::release_ir(&ash().get("loadedListenerSofa"));
-    data::release_ir(&ash().at("loadedRoomIr.sofa"));
-    cores::collect_soon();
-}
-
-/// How long after a generation or a loaded dataset what edits reuse stays, about
-/// 100 MB. Without it an edit takes half a second instead of milliseconds.
-pub const KEEP_MS: u32 = 20_000;
+/// How long after a generation or a loaded dataset what edits reuse stays, up to
+/// 200 MB: the engine, the workers, WebGPU and the datasets. An edit after that takes
+/// about 0.2 s longer.
+pub const KEEP_MS: u32 = 10_000;
+/// The listener's finished grid (4 MB) stays longer: with it no listener is read again.
+const KEEP_GRID_MS: u32 = 120_000;
 
 /// What edits reuse goes `delay` ms after the last generation: `KEEP_MS`, or sooner
 /// after a speaker set, which is not edited afterwards.
 pub fn schedule_release(delay: u32) {
     HOLDS.set(true);
-    LOADS_TIMER.set(Some(Timeout::new(delay.min(10_000), release_loads)));
+    GRID_TIMER.set(None);
     REUSE_TIMER.set(Some(Timeout::new(delay, move || {
         if busy() {
             return schedule_release(delay);
         }
         HOLDS.set(false);
         ash_host::release_caches();
+        GRID_TIMER.set(Some(Timeout::new(KEEP_GRID_MS, ash_host::release_grid)));
         data::release_caches();
         data::release_sectors(&ash().get("loadedRoomIr"));
+        release_responses();
         cores::settle_ash();
-        release_loads();
+        cores::collect_soon();
     })));
+    if !RESPONSES_DUE.replace(true) {
+        after(KEEP_MS, release_responses_later);
+    }
+}
+
+fn release_responses() {
+    data::release_ir(&ash().get("loadedListenerSofa"));
+    data::release_ir(&ash().at("loadedRoomIr.sofa"));
+}
+
+/// The impulse responses of a listener (40 MB for a dense one) are only read to build
+/// its grid: they go ten seconds after they came, however many edits follow.
+fn release_responses_later() {
+    if busy() || surround::building() {
+        return after(1000, release_responses_later);
+    }
+    RESPONSES_DUE.set(false);
+    if ash().at("loadedListenerSofa").bool("irFlat") || ash().at("loadedRoomIr.sofa").bool("irFlat") {
+        release_responses();
+        cores::collect_soon();
+    }
 }
 
 // --- Settings ---
@@ -177,11 +191,31 @@ fn hide_progress() {
     id("ashSynthProgressWrap").class("hidden", true);
 }
 
+/// A room or listener being downloaded, in the bar of the generation that waits for it
+/// or follows; `None`: finished.
+pub fn show_download(progress: Option<&data::Progress>) {
+    let Some(p) = progress else {
+        if !busy() {
+            hide_progress();
+        }
+        return;
+    };
+    id("ashSynthProgressWrap").class("hidden", false);
+    // Without a size the bar stays full and dim.
+    let style = id("ashSynthProgressBar").get("style");
+    style.set("width", format!("{:.0}%", 100.0 * p.share.unwrap_or(1.0)));
+    style.set("opacity", if p.share.is_some() { "" } else { "0.4" });
+    text_of("ashSynthStageText", &p.what);
+    text_of("ashSynthTimerText", &p.size);
+}
+
 impl Bar {
     fn show(&self, percent: f64, label: &str) {
         self.shown.set(now());
         id("ashSynthProgressWrap").class("hidden", false);
-        id("ashSynthProgressBar").get("style").set("width", format!("{}%", percent.clamp(0.0, 100.0)));
+        let style = id("ashSynthProgressBar").get("style");
+        style.set("width", format!("{}%", percent.clamp(0.0, 100.0)));
+        style.set("opacity", "");
         text_of("ashSynthStageText", label);
         text_of("ashSynthTimerText", &format!("{} ms ({}%)", round(now() - self.started), round(percent)));
     }
@@ -401,6 +435,37 @@ fn changed(delay: u32) {
     REVISION.set(REVISION.get() + 1);
     DUE.set(true);
     schedule_auto(delay);
+    crate::spatial::room_changed(false);
+}
+
+/// Other data under a name that may be the same.
+fn uploaded() {
+    crate::spatial::room_changed(true);
+    changed(0);
+}
+
+/// Everything in the Room panel that shapes the impulse response of a speaker in a given
+/// direction: the same text, the same sound.
+pub async fn room_key() -> String {
+    const VALUES: [&str; 19] = ["ashDirCorrectionSelect", "ashDirectGainSlider", "ashDriverEarSelect", "ashLoudnessSelect", "ashLfXoverSlider",
+        "advDirectPolarity", "advEarlyReflDelay", "advForceSymmetry", "advTailCropDb", "advMaxOutLen", "advSuppCutoff", "advDfCalib", "advCalibMethod",
+        "advCalibLowHz", "advCalibHighHz", "advCalibSmoothN", "advCalibFactor", "advGeneralFirLen", "ashListenerTypeSelect"];
+    const CHECKS: [&str; 4] = ["ashHpRolloffCheck", "advZeroPhaseLfExt", "advLfNoiseSupp", "advZeroPhaseSupp"];
+    let listener = if value_of("ashListenerTypeSelect") == "user_sofa" {
+        let loaded = ash().at("loadedListenerSofa.loadedListenerKey").text();
+        match loaded.strip_prefix("user|") {
+            Some(name) => name.to_string(),
+            None => persist::get("files", "userSofa").await.get("files").idx(0).str("name"),
+        }
+    } else {
+        data::chosen_listener().map_or(String::new(), |l| l.str("id"))
+    };
+    // An uploaded filter has its file's name in the list.
+    let shown = |name: &str| id(name).get("selectedOptions").idx(0).str("textContent");
+    let mut parts = vec![data::room_label(), listener, shown("ashRoomTargetSelect"), shown("ashLfExtSelect")];
+    parts.extend(VALUES.map(value_of));
+    parts.extend(CHECKS.map(|name| (checked(name) as u8).to_string()));
+    parts.join("|")
 }
 
 fn schedule_auto(delay: u32) {
@@ -482,14 +547,22 @@ pub struct Aside {
     listener: J,
     texts: Vec<(J, String)>,
     values: Vec<(&'static str, String)>,
-    auto: bool,
+    auto: Option<bool>,
     _paused: undo::Paused,
 }
 
 const CHOICES: [&str; 7] = ["ashSpaceCategorySelect", "ashSpaceSelect", "ashListenerTypeSelect", "ashDatasetSelect", "ashListenerSelect", "ashSampleRateSelect", "ashLfXoverSlider"];
 
 impl Aside {
+    /// Whoever tries out other rooms and listeners has the whole panel put back.
     pub fn new() -> Aside {
+        let mut aside = Aside::keeping(&CHOICES);
+        aside.auto = Some(checked("ashLfAutoCheck"));
+        aside
+    }
+
+    /// Of the panel only these are put back: the rest may be changed by the user meanwhile.
+    fn keeping(choices: &[&'static str]) -> Aside {
         toast::quiet(true);
         let s = state();
         Aside {
@@ -500,8 +573,8 @@ impl Aside {
             listener: ash().get("loadedListenerSofa"),
             texts: ["ashRoomStatusPill", "ashListenerStatusPill", "ashSofaMetaBox", "ashLfXoverVal"].into_iter()
                 .map(|n| (id(n), id(n).str("textContent"))).collect(),
-            values: CHOICES.into_iter().map(|n| (n, value_of(n))).collect(),
-            auto: checked("ashLfAutoCheck"),
+            values: choices.iter().map(|&n| (n, value_of(n))).collect(),
+            auto: None,
             _paused: undo::Paused::new(),
         }
     }
@@ -525,7 +598,9 @@ impl Drop for Aside {
                 _ => {}
             }
         }
-        id("ashLfAutoCheck").set("checked", self.auto);
+        if let Some(auto) = self.auto {
+            id("ashLfAutoCheck").set("checked", auto);
+        }
         for (el, text) in &self.texts {
             el.set("textContent", text.as_str());
         }
@@ -536,10 +611,15 @@ impl Drop for Aside {
 }
 
 /// Ear pairs of speakers in several directions, from one run in the background.
-pub async fn capture_pairs(dirs: J, gains: J, rate: f64, progress: Option<Progress>) -> R {
+/// `everywhere`: at the highest spatial resolution, whatever the panel says. The lower
+/// ones have no sound for directions between their steps, such as heights of 45 degrees.
+pub async fn capture_pairs(dirs: J, gains: J, rate: f64, everywhere: bool, progress: Option<Progress>) -> R {
     want_loaded().await;
     settled().await;
-    let _aside = Aside::new();
+    let _aside = Aside::keeping(&["ashSampleRateSelect", "advSpatialRes"]);
+    if everywhere {
+        id("advSpatialRes").set("value", "2");
+    }
     let rates = id("ashSampleRateSelect");
     if rates.get("options").iter().any(|o| o.str("value").parse() == Ok(rate)) {
         rates.set("value", num_text(rate));
@@ -596,7 +676,7 @@ async fn own_listener(file: J) -> R<String> {
     data::use_own_listener(&sofa, &name);
     persist::keep_upload("userSofa", &file);
     surround::listener_changed();
-    changed(0);
+    uploaded();
     Ok(format!("Loaded local listener SOFA: {name}"))
 }
 
@@ -604,7 +684,7 @@ async fn own_room(file: J) -> R<String> {
     let name = file.str("name");
     data::use_own_room(&file, &name).await?;
     persist::keep_upload("customRoom", &file);
-    changed(0);
+    uploaded();
     Ok(format!("Loaded custom room IR: {name}"))
 }
 
@@ -614,7 +694,7 @@ async fn own_target(file: J) -> R<String> {
     persist::use_room_target(&npy, &name);
     persist::keep_upload("userRoomTarget", &file);
     id("ashRoomTargetSelect").set("value", "user");
-    changed(0);
+    uploaded();
     Ok(format!("Loaded user room target FIR: {name} ({} taps)", ash().get("userRoomTargetFir").len()))
 }
 
@@ -624,7 +704,7 @@ async fn own_sub(file: J) -> R<String> {
     persist::use_sub(&npy, &name);
     persist::keep_upload("userSub", &file);
     id("ashLfExtSelect").set("value", "user");
-    changed(0);
+    uploaded();
     Ok(format!("Loaded user LF-extension BRIR: {name} ({} smp/ch)", ash().get("userSubChs").idx(0).len()))
 }
 
@@ -771,11 +851,11 @@ pub fn init() {
         let _ = want().wait().await;
         DONE
     });
-    expose_async("captureSpeakerPairs", |[dirs, gains, rate, progress, ..]| async move {
+    expose_async("captureSpeakerPairs", |[dirs, gains, rate, progress, everywhere, ..]| async move {
         let report: Option<Progress> = progress.is_fn().then(|| Rc::new(move |share: f64, label: &str| {
             progress.invoke(args![share, label]);
         }) as Progress);
-        Ok(capture_pairs(dirs, gains, rate.num(), report).await?.into())
+        Ok(capture_pairs(dirs, gains, rate.num(), everywhere.truthy(), report).await?.into())
     });
     win().set("ashDatasetsWanted", NULL);
 }

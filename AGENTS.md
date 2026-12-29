@@ -180,7 +180,8 @@ rows.
 | Spatial player (E-AC-3 JOC object audio): playlists, transport, renderer settings, visualiser | ui-core `src/spatial/{mod,model,scene}.rs` (settings in `state.spatial`, library in IDB `spatialLibraryV1`, audio in files `spatialTrack:<key>`); markup `#spatialSection` and the drawer panels `playlist`/`renderer`/`spatial-details` in `index.html`. The room layer redraws only when the view changes, the sound layer in the meter tick; both give their memory back while the player is out of view |
 | Spatial decoding and the 12-speaker binaural fold | `native/spatial/` (media reader, object positions, player, worker; fold in `native/briq-surround/src/fold.rs`) → `vendor/spatial/`; boot in `js/worker.js`, output in `js/worklet.js`. The worker, both WASM modules and the track exist only while a track is loaded and are given back 60 s after a pause. Gates: `cargo test -p spatial`, `tests/spatial-worklet.mjs`, `tests/spatial-player.py TRACK` (no object-audio track is in the repo) |
 | E-AC-3 JOC decoder | OpenJOC (Apache-2.0) at a pinned commit plus `native/openjoc/openjoc.patch` (settings in the C interface, FFTs, SIMD-friendly loops, no duplicate parsing or copies) → `vendor/openjoc/` via `native/openjoc/build.sh`. Compare every change with the previous build: `tests/openjoc-pcm.mjs OLD.wasm NEW.wasm FILE.eac3` |
-| Room sets for surround and the spatial player | `hrirs` and `generate` in ui-core `src/app/surround.rs`; the player keeps the plain HRIR pairs in IDB `spatialHrirV2`, so a known listener starts without the ASH datasets |
+| Room sets for surround and the spatial player | surround: `hrirs` and `generate` in ui-core `src/app/surround.rs`. Spatial (owner request 2026-12-29: never heard without the room): `ensure_set`, `follow` in `src/spatial/mod.rs`; a set belongs to `ash_synth::room_key` and is generated when a room, listener, setting or layout is chosen while the player is in use, else before a track plays, always at the High resolution; a failure is an error, there is no dry fallback. A saved set plays without the ASH datasets. Gate: `tests/spatial-room.py TRACK` (network) |
+| Room or listener being downloaded, in the bars of the Room panel and the Spatial player | `download_shown`, `Progress` in ui-core `src/app/ash_data.rs`; `show_download` in `ash_synth.rs` and `spatial/mod.rs`. Gate: `tests/room-download.py` (network) |
 | Which sound gets the BRIR | ui-core `src/app/engine.rs`: files and live input enter through `fileInputBus`/`liveInputBus`; what is binaural already goes through `binauralBus` and a second briq node with the same effects and no BRIR (`syncBinauralChain`), which exists only while needed. briq-surround takes the files, and the live input only if switched on there (`syncUpmix71Wiring`). Gate: `tests/routing.py [TRACK]` |
 | Graph geometry (freq grid, axis mapping, bounds, zoom, hit-test) | app-core `src/graph.rs`, oracle Parts 4–5 |
 | WASM build system (cargo workspace, umbrella roles, ABI freeze) | `native/Cargo.toml` (workspace: shared dep pins + common release profile; member profiles removed), `native/mybrir/`, `tests/abi-inventory.py` + `tests/abi-inventory.txt` (export freeze, regenerate after intentional ABI changes); phased spec in `WORKSPACE-PLAN.md` |
@@ -377,10 +378,8 @@ on the GPU.
 ### Memory after a generation (2026-12-27)
 
 A generation takes the tab from about 150 to 450-480 MB: the main engine grows
-to 70 MB and up to seven workers have engines of their own. Everything is given
-back by `schedule_release` 20 s after the last one (`KEEP_MS`, two minutes until
-2026-12-28), or 5 s after a speaker set; the datasets' impulse responses, idle workers and WebGPU already after
-10 s (`releaseAshLoads`). Three rules, each once a leak of 40 to 190 MB:
+to 70 MB and up to seven workers have engines of their own. Everything is given back by `schedule_release` 10 s after the last one (`KEEP_MS`, 20 s until
+2026-12-29), or 5 s after a speaker set; only the listener's grid (4 MB) stays two minutes more. Three rules, each once a leak of 40 to 190 MB:
 
 - Nothing may keep an ash-core instance but `ashMainCoreState.ex`: a promise that
   resolved to it held the first engine for ever.
@@ -623,3 +622,36 @@ BRIR, Apple M1 with 8 GB, headless Chromium.
   (2 MB less Blink heap, 89.0 against 88.5 MB in total over 4 runs each); no transitions,
   shadows or universal Tailwind variables; `overflow: clip` around the drawer, which does not
   limit how far ahead Chrome prepares `content-visibility: auto`.
+
+## Memory while BRIRs generate by themselves, measured 2026-12-29 (`e894d4e` against now)
+
+Conditions: Apple M1 with 8 GB, headless Chromium, no debugger, the owner's 34 MB HRTF, live
+input, 24 changes in the Room panel 0.8 s apart
+(`tests/generation-memory.py FILE.sofa --part edits --timeline`). The owner saw 268 MB: the
+plateau 10 to 20 s after a change. Every change starts it again, where the button did it once.
+
+| MB (`footprint`), time after the last change | Before | Now |
+|---|---|---|
+| 0-3 s | 473 | 482 |
+| 4-8 s | 384-440 | 334-355 |
+| 10-19 s | 227-272 | 147-177 |
+| 20-24 s | 137-182 | 130-132 |
+| 40 s | 98-110 | 103-107 |
+
+| Change to BRIR, ms | Before | Now |
+|---|---|---|
+| At once, gain / room | 57 / 93 | 53 / 92 |
+| After 13 s, gain / room | 150 / 167 | 203 / 264 |
+| After 26 s, gain | 588 | 193 |
+
+- **The finished grid outlives the engine** (`spare_grid` in ash-host `state.rs`), so the engine
+  (80 MB after a room with long responses) can go after 10 s: a listener is not read and
+  decoded again. BRIRs are bit-identical, for an uploaded and a catalog listener.
+- The listener's responses (40 MB) go 10 s after they came and workers 10 s after they were
+  needed, not after the last change of anything.
+- **A closure on a JS node must not own the Rust node that owns the JS node**: no collector sees
+  through that circle. Every BRIR left an AudioWorkletNode behind (185 after 185 rebuilds,
+  now 1; gate in `tests/briq-node-churn.py`). They were small: settled memory is the same.
+- Not improved: the peak while changing (engine, seven workers, WebGPU) and CPU, which was level
+  (hidden tab 5.4-5.6% before, 5.1-5.7% now; graph 10.4-10.7%, 7.9-9.9%, within the noise).
+  In the owner's trace the busy seconds were a reload and the window being resized.

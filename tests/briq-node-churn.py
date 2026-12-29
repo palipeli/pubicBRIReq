@@ -4,7 +4,8 @@
 Closed nodes must hand their WASM engine to the next one; otherwise Chrome
 runs out of WASM address space after roughly 100 nodes. Nor may they keep
 their impulse response (2 MB here) when playback rebuilds its chain: Chrome
-does not collect every closed node. Serve the repo root,
+does not collect every closed node. The page itself must let go of its nodes:
+only those in the graph are left after a collection. Serve the repo root,
 then: python3 tests/briq-node-churn.py [url] [count]
 """
 import asyncio
@@ -15,6 +16,7 @@ from playwright.async_api import async_playwright
 URL = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8123/"
 COUNT = int(sys.argv[2]) if len(sys.argv) > 2 else 300
 MAX_GROWTH_MB = 20
+MAX_NODES = 6
 
 CHURN = """async (count) => {
   const ctx = new AudioContext({ sampleRate: 48000 });
@@ -89,10 +91,14 @@ async def main():
 
         _, before = await held(5)
         kind, after = await held(60)
+        proto = (await cdp.send("Runtime.evaluate", {"expression": "AudioWorkletNode.prototype"}))["result"]["objectId"]
+        found = (await cdp.send("Runtime.queryObjects", {"prototypeObjectId": proto}))["objects"]["objectId"]
+        nodes = (await cdp.send("Runtime.callFunctionOn", {"objectId": found, "returnByValue": True, "functionDeclaration": "function() { return this.length; }"}))["result"]["value"]
         await browser.close()
+    print(f"worklet nodes left after {COUNT + 65}: {nodes} (max {MAX_NODES})")
     print(f"built {result['built']}/{COUNT} nodes; error: {result['error']}; pageerrors: {errors[:3]}")
     print(f"ArrayBuffers held after 5 and 65 playback rebuilds: {before:.0f}, {after:.0f} MB (growth max {MAX_GROWTH_MB}); engine: {kind}")
-    ok = result["error"] is None and not errors and kind == "worklet" and after - before <= MAX_GROWTH_MB
+    ok = result["error"] is None and not errors and kind == "worklet" and after - before <= MAX_GROWTH_MB and nodes <= MAX_NODES
     sys.exit(0 if ok else 1)
 
 

@@ -4,10 +4,10 @@
 //! Pinned to the upstream commit the goldens were made with (metadata v4.2.2); bump
 //! it only with new goldens.
 
-use std::{cell::RefCell, collections::HashMap, rc::Rc};
+use std::{cell::{Cell, RefCell}, collections::HashMap, rc::Rc};
 
 use futures_util::lock::Mutex;
-use js_sys::{Float32Array, Float64Array};
+use js_sys::{Float32Array, Float64Array, Uint8Array};
 use rexie::{ObjectStore, Rexie, TransactionMode};
 use serde_json::{json, Value};
 use wasm_bindgen::JsValue;
@@ -147,12 +147,106 @@ struct Download {
     cached: bool,
 }
 
-async fn fetch_bytes(url: &str) -> R {
+/// A download shown in the progress bars, for as long as this lives.
+struct Shown(u32);
+
+struct Part {
+    id: u32,
+    what: String,
+    received: f64,
+    /// 0 if the server does not say.
+    total: f64,
+}
+
+/// What the bars say: the file, its size so far and the share of it, if known.
+pub struct Progress {
+    pub what: String,
+    pub size: String,
+    pub share: Option<f64>,
+}
+
+thread_local! {
+    static PARTS: RefCell<Vec<Part>> = const { RefCell::new(Vec::new()) };
+    static PARTS_SHOWN: Cell<f64> = const { Cell::new(0.0) };
+}
+
+impl Progress {
+    /// A room and a listener chosen together are one download.
+    fn of(parts: &[Part]) -> Option<Progress> {
+        if parts.is_empty() {
+            return None;
+        }
+        let what: Vec<&str> = parts.iter().map(|p| p.what.as_str()).collect();
+        let sum = |f: fn(&Part) -> f64| parts.iter().map(f).sum::<f64>();
+        let (received, total) = (sum(|p| p.received) / 1e6, sum(|p| p.total) / 1e6);
+        // A server that compresses gives the smaller size.
+        let known = parts.iter().all(|p| p.total > 0.0 && p.received <= p.total);
+        Some(Progress {
+            what: format!("Downloading {}…", what.join(" and ")),
+            size: if received == 0.0 { "connecting".into() } else if known { format!("{received:.1} of {total:.1} MB ({:.0}%)", 100.0 * received / total) } else { format!("{received:.1} MB") },
+            share: known.then(|| received / total),
+        })
+    }
+}
+
+impl Shown {
+    fn new(what: String) -> Shown {
+        thread_local!(static NEXT: Cell<u32> = const { Cell::new(0) });
+        let id = NEXT.replace(NEXT.get().wrapping_add(1));
+        PARTS.with_borrow_mut(|p| p.push(Part { id, what, received: 0.0, total: 0.0 }));
+        Shown::draw();
+        Shown(id)
+    }
+
+    fn set(&self, received: f64, total: f64) {
+        PARTS.with_borrow_mut(|parts| if let Some(p) = parts.iter_mut().find(|p| p.id == self.0) {
+            (p.received, p.total) = (received, total);
+        });
+        if now() - PARTS_SHOWN.get() >= 100.0 {
+            Shown::draw();
+        }
+    }
+
+    fn draw() {
+        PARTS_SHOWN.set(now());
+        let progress = PARTS.with_borrow(|parts| Progress::of(parts));
+        ash_synth::show_download(progress.as_ref());
+        crate::spatial::show_download(progress.as_ref());
+    }
+}
+
+impl Drop for Shown {
+    fn drop(&mut self) {
+        PARTS.with_borrow_mut(|parts| parts.retain(|p| p.id != self.0));
+        Shown::draw();
+    }
+}
+
+async fn fetch_bytes(url: &str, shown: Option<&Shown>) -> R {
     let res = win().ask("fetch", args![url]).await?;
     if !res.bool("ok") {
         return Err(error(&format!("HTTP {} fetching {url}", res.f64("status"))));
     }
-    res.ask("arrayBuffer", &[]).await
+    let (Some(shown), true) = (shown, res.bool("body")) else { return res.ask("arrayBuffer", &[]).await };
+    let total = res.get("headers").call("get", args!["content-length"]).text().parse().unwrap_or(0.0);
+    let reader = res.get("body").call("getReader", &[]);
+    let (mut chunks, mut received) = (Vec::new(), 0u32);
+    loop {
+        let read = reader.ask("read", &[]).await?;
+        if read.bool("done") {
+            break;
+        }
+        let chunk = Uint8Array::new(&read.get("value").0);
+        received += chunk.length();
+        chunks.push(chunk);
+        shown.set(received as f64, total);
+    }
+    let (all, mut at) = (Uint8Array::new_with_length(received), 0);
+    for chunk in chunks {
+        all.set(&chunk, at);
+        at += chunk.length();
+    }
+    Ok(all.buffer().into())
 }
 
 thread_local! {
@@ -169,6 +263,11 @@ thread_local! {
 /// Directly, then through the relays. Failing is an error: a generation without one
 /// of its datasets would sound different.
 async fn download(url: &str, cache: bool) -> R<Download> {
+    download_shown(url, cache, None).await
+}
+
+/// `what` names the file in the progress bars; one from the cache is not shown.
+async fn download_shown(url: &str, cache: bool, what: Option<String>) -> R<Download> {
     let lock = BUSY.with_borrow_mut(|b| b.entry(url.into()).or_default().clone());
     let _one = lock.lock().await;
     if cache {
@@ -176,17 +275,19 @@ async fn download(url: &str, cache: bool) -> R<Download> {
             return Ok(Download { bytes, relayed: false, cached: true });
         }
     }
-    let mut result = fetch_bytes(url).await.map(|b| (b, false));
+    let shown = what.map(Shown::new);
+    let mut result = fetch_bytes(url, shown.as_ref()).await.map(|b| (b, false));
     if result.is_err() {
         let target = String::from(js_sys::encode_uri_component(url));
         for relay in relays() {
             let via = if relay.contains("{url}") { relay.replace("{url}", &target) } else { relay + &target };
-            result = fetch_bytes(&via).await.map(|b| (b, true));
+            result = fetch_bytes(&via, shown.as_ref()).await.map(|b| (b, true));
             if result.is_ok() {
                 break;
             }
         }
     }
+    drop(shown);
     let (bytes, relayed) = result?;
     if cache {
         let (key, bytes) = (url.to_string(), bytes.clone());
@@ -760,6 +861,7 @@ async fn read_room(space: Option<J>) {
     let path = repo_path(&path);
     let url = String::from(js_sys::encode_uri(&if path.starts_with("http") { path.to_string() } else { repo(path) }));
     pill("Fetching room...");
+    let fetch = || download_shown(&url, true, Some(format!("room {code}")));
     let read = async {
         let lower = url.to_lowercase();
         if lower.ends_with(".npy") {
@@ -767,7 +869,7 @@ async fn read_room(space: Option<J>) {
             let data = match parsed(&key).await {
                 Some(data) => data,
                 None => {
-                    let data = room_from_npy(&cores::parse_npy(download(&url, true).await?.bytes).await?);
+                    let data = room_from_npy(&cores::parse_npy(fetch().await?.bytes).await?);
                     store_parsed(&key, &data);
                     data
                 }
@@ -783,7 +885,7 @@ async fn read_room(space: Option<J>) {
             let sofa = match parsed(&key).await {
                 Some(sofa) => sofa,
                 None => {
-                    let sofa = parse_sofa(&download(&url, true).await?.bytes, &name).await?;
+                    let sofa = parse_sofa(&fetch().await?.bytes, &name).await?;
                     store_parsed(&key, &sofa);
                     sofa
                 }
@@ -794,7 +896,7 @@ async fn read_room(space: Option<J>) {
             room.set("sofa", sofa);
             Ok((room, pill))
         } else {
-            let wav = brir::parse_wav(download(&url, true).await?.bytes).await?;
+            let wav = brir::parse_wav(fetch().await?.bytes).await?;
             let room = make(wav.get("sampleRate"));
             room.set("channels", wav.get("fourCh"));
             Ok((room, format!("WAV Room ({} smp)", wav.f64("numFrames"))))
@@ -907,7 +1009,7 @@ async fn read_listener(kind: &str, url: &str, key: &str, name: &str, flip: bool)
     let (sofa, relayed, cached) = match parsed(key).await {
         Some(sofa) => (sofa, false, true),
         None => {
-            let file = download(url, true).await?;
+            let file = download_shown(url, true, Some(format!("listener {name}"))).await?;
             let sofa = if kind == "npy" {
                 listener_from_npy(&cores::parse_npy(file.bytes).await?, name)
             } else {
@@ -1095,4 +1197,23 @@ pub fn init() {
         index.set(key, i as u32);
     }
     win().set("ASH_ROOM_TARGET_FIR_INDEX", index);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Part, Progress};
+
+    #[test]
+    fn a_download_says_what_and_how_much() {
+        let part = |what: &str, received, total| Part { id: 0, what: what.into(), received, total };
+        assert!(Progress::of(&[]).is_none());
+        let p = Progress::of(&[part("room AS-036", 1.5e6, 6e6)]).unwrap();
+        assert_eq!((p.what.as_str(), p.size.as_str(), p.share), ("Downloading room AS-036…", "1.5 of 6.0 MB (25%)", Some(0.25)));
+        assert_eq!(Progress::of(&[part("r", 0.0, 0.0)]).unwrap().size, "connecting");
+        // Without a size, or with that of the compressed file, there is no share.
+        assert_eq!(Progress::of(&[part("r", 1.5e6, 0.0)]).unwrap().size, "1.5 MB");
+        assert_eq!(Progress::of(&[part("r", 3e6, 2e6)]).unwrap().share, None);
+        let both = Progress::of(&[part("room A", 1e6, 2e6), part("listener B", 2e6, 4e6)]).unwrap();
+        assert_eq!((both.what.as_str(), both.share), ("Downloading room A and listener B…", Some(0.5)));
+    }
 }

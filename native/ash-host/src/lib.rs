@@ -131,11 +131,16 @@ pub fn release_helpers() {
 }
 
 /// Free what is only kept to make the next generation fast, WebGPU and idle
-/// workers included.
+/// workers included. The listener's grid stays (`release_grid`).
 #[wasm_bindgen(js_name = releaseCaches)]
 pub fn release_caches() {
     release_helpers();
     state::with(|h| h.release());
+}
+
+/// Free the listener's grid kept over a release.
+pub fn release_grid() {
+    state::with(|h| h.drop_spare_grid());
 }
 
 #[wasm_bindgen(js_name = terminateWorkers)]

@@ -4,8 +4,8 @@
 //! What index.html, the islands, the console and the tests need by name is
 //! published on `window` in each module's `init`.
 
-mod ash_data;
-mod ash_synth;
+pub(crate) mod ash_data;
+pub(crate) mod ash_synth;
 mod bridge;
 mod briq;
 mod brir;
@@ -27,7 +27,7 @@ pub mod simd;
 mod state;
 pub mod surround;
 pub mod toast;
-mod undo;
+pub(crate) mod undo;
 
 use crate::js::*;
 

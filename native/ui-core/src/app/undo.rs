@@ -157,9 +157,23 @@ fn poll() {
         h.tick += 1;
         rules::poll_decision(false, paused(), h.last.is_some(), hidden, VERSION.get(), h.seen, h.tick) == rules::POLL_RUN_HASH
     });
-    if !run {
-        return;
+    if run {
+        record();
     }
+}
+
+/// A change that is no step of the user's: what came before it is recorded first.
+pub fn without_step(change: impl FnOnce()) {
+    if paused() {
+        return change();
+    }
+    record();
+    change();
+    set_last(Snapshot::take());
+    save_soon();
+}
+
+fn record() {
     persist::save_settings();
     let now = Snapshot::take();
     let changed = HISTORY.with_borrow_mut(|h| {

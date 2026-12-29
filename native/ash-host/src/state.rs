@@ -58,6 +58,9 @@ pub struct Host {
     kept: HashMap<&'static str, (Vec<JsValue>, u32, u32)>,
     // What the engine of the core currently holds.
     pub grid_cache: Option<GridCache>,
+    /// The last grid after a release, apart from the core (4 MB): the next generation
+    /// need not read and decode the listener again (40 MB, at times with 128 more).
+    spare_grid: Option<GridCache>,
     pub held_grid: JsValue,
     /// Counts the grids put into the engine; keys what the GPU holds of them.
     pub grid_revision: u32,
@@ -156,13 +159,22 @@ impl Host {
         self.prepared = None;
         self.drop_edits();
         self.grid_cache = None;
+        self.spare_grid = None;
         self.held_grid = JsValue::UNDEFINED;
         self.held_room = None;
     }
 
-    /// Free what is only kept to make the next generation fast.
+    /// Free what is only kept to make the next generation fast, but for the grid.
     pub fn release(&mut self) {
+        let mut spare = self.grid_cache.take().or_else(|| self.spare_grid.take());
+        if let Some(grid) = &mut spare {
+            let flat = &grid.built.flat;
+            if flat.buffer().is_instance_of::<js_sys::SharedArrayBuffer>() {
+                grid.built.flat = flat.slice(0, flat.length()); // a view of the engine's
+            }
+        }
         self.drop_reuse();
+        self.spare_grid = spare;
         self.fade = None;
         let Some(core) = self.core.clone() else { return };
         for (_, (_, ptr, bytes)) in self.sources.drain() {
@@ -172,6 +184,17 @@ impl Host {
         for (_, (_, ptr, bytes)) in self.kept.drain() {
             let _ = core.free_bytes(ptr, bytes);
         }
+    }
+
+    /// Use the grid kept over a release.
+    pub fn restore_grid(&mut self) {
+        if self.grid_cache.is_none() {
+            self.grid_cache = self.spare_grid.take();
+        }
+    }
+
+    pub fn drop_spare_grid(&mut self) {
+        self.spare_grid = None;
     }
 
     /// `chunks` back to back as f32 in the core's memory, kept for as long as

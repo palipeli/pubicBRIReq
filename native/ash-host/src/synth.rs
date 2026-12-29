@@ -628,6 +628,7 @@ pub async fn synthesize(job: JsValue) -> Result<JsValue, JsValue> {
     let job = Job::new(&job)?;
     let workers = Workers::new(None);
     let core = state::core()?;
+    state::with(|h| h.restore_grid());
     let hooks = state::hooks()?;
     let gpu = gpu::ready();
     gpu::start(); // for the next one, after a release
@@ -1006,6 +1007,7 @@ pub async fn synthesize(job: JsValue) -> Result<JsValue, JsValue> {
 /// A copy of the grid of `sofa` (for the surround HRTF stage), built by up to
 /// `opts.maxWorkers` workers.
 pub async fn grid_flat(sofa: JsValue, opts: JsValue) -> Result<JsValue, JsValue> {
+    state::with(|h| h.restore_grid());
     let max = js::num(&opts, "maxWorkers");
     let workers = Workers::new(max.is_finite().then_some(max as u32));
     let report = js::get(&opts, "onProgress").dyn_into::<Function>().ok().map(|f| Report { f, offset: 0.0, scale: 1.0 });

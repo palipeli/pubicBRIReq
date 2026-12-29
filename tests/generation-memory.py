@@ -3,12 +3,15 @@
 debugger attached: DevTools and Playwright keep a copy of every downloaded file in
 the tab, 10 to 20 MB here. The page drives itself and tells this server its stages.
 
-Gate: 40 s after three generations the tab is under --limit MB, and again after
-another edit. macOS only (footprint); network: the rooms, once.
+Gate: 40 s after three generations the tab is under --limit MB, again after another
+edit, and again after --edits changes in the Room panel, each of which generates by
+itself. macOS only (footprint); network: the rooms, once.
 
 Usage: python3 tests/generation-memory.py FILE.sofa [--root DIR] [--limit MB]
+           [--part generations|edits] [--edits N] [--timeline]
+The parts are independent: run both at once, each with a --port of its own.
 """
-import argparse, http.server, importlib.util, json, os, shutil, subprocess, sys, tempfile, threading, urllib.parse
+import argparse, http.server, importlib.util, json, os, shutil, subprocess, sys, tempfile, threading, time, urllib.parse
 from playwright.sync_api import sync_playwright
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -26,12 +29,27 @@ DRIVE = """<script>if (location.hash === '#drive') (async () => {
   await say('busy'); await wait(10);
   if (!liveRoutingState.active || !state.brirLoaded) return say('error: no live input');
   await say('before');
+  if (PART !== 'edits') {
   await wantAshDatasets();
   for (const id of %s) { await (%s)(id); await synthesizeAsh4chBrir(); await wait(1); }
   await say('generated'); await wait(40); await say('settled');
   ashDirectGainSlider.value = '1'; await synthesizeAsh4chBrir();
-  await wait(40); await say('settled after an edit'); await say('end');
-})();</script>""" % (json.dumps(ROOMS), CHOOSE)
+  await wait(40); await say('settled after an edit');
+  }
+  if (PART === 'generations') return say('end');
+  const set = (el, value) => { el.value = value; for (const t of ['input', 'change']) el.dispatchEvent(new Event(t, { bubbles: true })); };
+  let made = 0, last = state.brirRawChannels;
+  for (let i = 0; i < EDITS; i++) {
+    if (i %% 4 === 3) set(ashSpaceSelect, %s[(i >> 2) %% 3]);
+    else if (i %% 4 === 1) set(ashSpeakerAngleSelect, ashSpeakerAngleSelect.options[1 + (i >> 2) %% 4].value);
+    else set(ashDirectGainSlider, String((i %% 9) - 4));
+    await wait(0.8);
+    if (state.brirRawChannels !== last) made++;
+    last = state.brirRawChannels;
+  }
+  await say(`${EDITS} changes, ${made} BRIRs`); await wait(40); await say('settled after them');
+  await say('end');
+})();</script>""" % (json.dumps(ROOMS), CHOOSE, json.dumps(ROOMS))
 
 
 def main():
@@ -40,6 +58,9 @@ def main():
     ap.add_argument("--root", default=HERE)
     ap.add_argument("--port", type=int, default=8221)
     ap.add_argument("--limit", type=int, default=110)
+    ap.add_argument("--edits", type=int, default=24)
+    ap.add_argument("--part", choices=["all", "generations", "edits"], default="all")
+    ap.add_argument("--timeline", action="store_true", help="also every 2 s after the edits")
     args = ap.parse_args()
     profile, end = tempfile.mkdtemp(prefix="generation-memory-"), threading.Event()
     before, tab, failed = {}, [0], []
@@ -61,6 +82,14 @@ def main():
             print("    " if not name.startswith("settled") else "PASS" if good else "FAIL", f"{name}: {json.dumps(used)}, GPU process {gpu}", flush=True)
             if not good:
                 failed.append(name)
+            if args.timeline and "changes" in name:
+                threading.Thread(target=timeline, daemon=True).start()
+
+    def timeline():
+        start = time.time()
+        while time.time() - start < 37:
+            print(f"      {time.time() - start:4.0f} s  {json.dumps(memory.footprint(tab[0]))}", flush=True)
+            time.sleep(1.5)
 
     class Handler(http.server.SimpleHTTPRequestHandler):
         def __init__(self, *a):
@@ -75,7 +104,7 @@ def main():
                 stage(urllib.parse.unquote(query))
                 body, kind = b"", "text/plain"
             elif path == "/index.html":
-                body, kind = open(f"{args.root}/index.html").read().replace("<head>", "<head>" + DRIVE, 1).encode(), "text/html"
+                body, kind = open(f"{args.root}/index.html").read().replace("<head>", "<head>" + DRIVE.replace("PART", json.dumps(args.part)).replace("EDITS", str(args.edits)), 1).encode(), "text/html"
             else:
                 return super().do_GET()
             self.send_response(200)
@@ -109,7 +138,7 @@ def main():
         chrome = subprocess.Popen([program, "--headless=new", f"--user-data-dir={profile}", "--no-first-run", "--use-mock-keychain",
                                    "--window-size=1440,860", "--force-device-scale-factor=2", *flags, url + "#drive"],
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        if not end.wait(180):
+        if not end.wait(240 + 2 * args.edits):
             failed.append("timeout")
     finally:
         if chrome:
