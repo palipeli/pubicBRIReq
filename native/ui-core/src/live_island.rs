@@ -103,7 +103,7 @@ fn el(doc: &web_sys::Document, id: &str) -> Option<Element> {
 }
 
 fn set_text(el: &Element, text: &str) {
-    el.set_text_content(Some(text));
+    dom::set_text_in_place(el, text);
 }
 
 fn set_detail(window: &Window, id: &str, txt: &str) {
@@ -121,9 +121,7 @@ fn set_detail(window: &Window, id: &str, txt: &str) {
     }
     if let Some(doc) = window.document() {
         if let Some(e) = el(&doc, id) {
-            if obj_get(&dom::js_value_of(&e), "textContent").as_string().unwrap_or_default() != txt {
-                set_text(&e, txt);
-            }
+            set_text(&e, txt);
         }
     }
 }
@@ -146,9 +144,7 @@ fn set_label(window: &Window, id: &str, txt: &str) {
     }
     if let Some(doc) = window.document() {
         if let Some(e) = el(&doc, id) {
-            if obj_get(&dom::js_value_of(&e), "textContent").as_string().unwrap_or_default() != txt {
-                set_text(&e, txt);
-            }
+            set_text(&e, txt);
         }
     }
 }
@@ -173,9 +169,7 @@ fn set_class(window: &Window, id: &str, cls: &str) {
     if let Some(doc) = window.document() {
         if let Some(e) = el(&doc, id) {
             let ej = dom::js_value_of(&e);
-            if dom::str_prop(&ej, "className") != cls {
-                dom::reflect_set(&ej, "className", &JsValue::from_str(cls));
-            }
+            dom::reflect_set(&ej, "className", &JsValue::from_str(cls));
         }
     }
 }
@@ -406,10 +400,10 @@ fn refresh_details(window: &Window) {
     } else {
         set_detail(window, "liveDetailOutput", "system default");
     }
-    // DSP engine.
+    // DSP engine (compose optional Virtual Surround suffix before writing so the cache never thrashes).
     let ei = obj_get(&ae, "engineInfo");
-    if ei.is_null() || ei.is_undefined() {
-        set_detail(window, "liveDetailEngine", "—");
+    let mut engine_text = if ei.is_null() || ei.is_undefined() {
+        "—".to_string()
     } else if js_str(&obj_get(&ei, "kind")) == "worklet" {
         let ctx_extra = if has_ctx {
             let b = js_num(&obj_get(&ctx, "baseLatency"));
@@ -434,45 +428,34 @@ fn refresh_details(window: &Window) {
         } else {
             String::new()
         };
-        set_detail(
-            window,
-            "liveDetailEngine",
-            &format!(
-                "briq WASM {} ({}) · {} eff · lat {} · tot ~{} ms{}",
-                js_str(&obj_get(&ei, "version")),
-                js_str(&obj_get(&ei, "variant")),
-                num_str(js_num(&obj_get(&ei, "effects"))),
-                lat_s,
-                js_to_fixed(tot, 1),
-                ir_s
-            ),
-        );
+        format!(
+            "briq WASM {} ({}) · {} eff · lat {} · tot ~{} ms{}",
+            js_str(&obj_get(&ei, "version")),
+            js_str(&obj_get(&ei, "variant")),
+            num_str(js_num(&obj_get(&ei, "effects"))),
+            lat_s,
+            js_to_fixed(tot, 1),
+            ir_s
+        )
     } else {
         let reason = obj_get(&ei, "reason");
-        let text = if js_truthy(&reason) {
+        if js_truthy(&reason) {
             format!("WebAudio fallback — {}", js_str(&reason))
         } else {
             "WebAudio fallback".to_string()
-        };
-        set_detail(window, "liveDetailEngine", &text);
-    }
-    // Virtual surround suffix (reads back the just-set text, as JS does).
+        }
+    };
     let upmix = call_bridge(window, "getStateValue", &[JsValue::from_str("upmix71")]).unwrap_or(JsValue::NULL);
     if !upmix.is_null() && js_truthy(&obj_get(&upmix, "enabled")) {
         let ub = call_window(window, "upmix71StageBackend", &[])
             .and_then(|v| v.as_string())
             .filter(|s| !s.is_empty());
-        if let Some(doc) = window.document() {
-            if let Some(e) = el(&doc, "liveDetailEngine") {
-                let cur = js_str(&dom::reflect_get(&dom::js_value_of(&e), "textContent"));
-                let suffix = match &ub {
-                    Some(u) => format!(" · Virtual Surround exp ({u})"),
-                    None => " · Virtual Surround exp".to_string(),
-                };
-                set_detail(window, "liveDetailEngine", &format!("{cur}{suffix}"));
-            }
+        match &ub {
+            Some(u) => engine_text.push_str(&format!(" · Virtual Surround exp ({u})")),
+            None => engine_text.push_str(" · Virtual Surround exp"),
         }
     }
+    set_detail(window, "liveDetailEngine", &engine_text);
     // Graph stats.
     let branch = obj_get(&ae, "activeBranch");
     if branch.is_null() || branch.is_undefined() {
@@ -567,10 +550,35 @@ fn perf_now(window: &Window) -> f64 {
         .unwrap_or(0.0)
 }
 
+thread_local! {
+    static LAST_LABELS: RefCell<Option<(bool, u64, bool, bool)>> = const { RefCell::new(None) };
+}
+
 fn refresh_labels(window: &Window) {
     let ae = audio_engine(window);
-    let muted = js_truthy(&obj_get(&ae, "muted"));
-    let gain_db = js_num(&obj_get(&ae, "outputGainDb"));
+    let ls = live_state(window);
+    let (muted, gain_db) = match &ls {
+        Some(l) => (
+            js_truthy(&obj_get(l, "muted")),
+            obj_get(l, "outputGainDb").as_f64().unwrap_or(0.0),
+        ),
+        None => (false, 0.0),
+    };
+    let dsp = js_truthy(&obj_get(&ae, "dspActive"));
+    let lim = js_truthy(&obj_get(&ae, "limiterEnabled"));
+    let key = (muted, gain_db.to_bits(), dsp, lim);
+    let same = LAST_LABELS.with(|c| {
+        let mut c = c.borrow_mut();
+        if *c == Some(key) {
+            true
+        } else {
+            *c = Some(key);
+            false
+        }
+    });
+    if same {
+        return;
+    }
     set_label(
         window,
         "liveOutVolLabel",
@@ -588,16 +596,23 @@ fn refresh_labels(window: &Window) {
                 .map(|a| a == &dom::js_value_of(&slider))
                 .unwrap_or(false);
             if !is_active {
-                dom::reflect_set(
-                    &dom::js_value_of(&slider),
-                    "value",
-                    &JsValue::from_str(&num_str(gain_db)),
-                );
+                let want = num_str(gain_db);
+                if value_str(&slider) != want {
+                    set_value(&slider, &want);
+                }
             }
         }
     }
     set_label(window, "liveMuteBtn", if muted { "Unmute" } else { "Mute" });
-    let dsp = js_truthy(&obj_get(&ae, "dspActive"));
+    set_class(
+        window,
+        "liveMuteBtn",
+        if muted {
+            "lg-btn px-2.5 py-1 text-xs font-semibold lg-btn-rose"
+        } else {
+            "lg-btn px-2.5 py-1 text-xs font-semibold"
+        },
+    );
     set_label(
         window,
         "liveDspToggleLabel",
@@ -623,22 +638,13 @@ fn refresh_labels(window: &Window) {
             if dsp { "lg-btn-emerald" } else { "lg-btn-amber" }
         ),
     );
-    let lim = js_truthy(&obj_get(&ae, "limiterEnabled"));
     set_label(window, "liveLimiterBtn", if lim { "Limiter on" } else { "Limiter off" });
     let lim_cls = if lim {
         "lg-btn lg-btn-emerald px-3 py-1.5 text-xs font-mono"
     } else {
         "lg-btn px-3 py-1.5 text-xs font-mono text-slate-300"
     };
-    set_class(window, "liveLimiterBtnCls", lim_cls);
-    if let Some(doc) = window.document() {
-        if let Some(btn) = el(&doc, "liveLimiterBtn") {
-            let bj = dom::js_value_of(&btn);
-            if dom::str_prop(&bj, "className") != lim_cls {
-                dom::reflect_set(&bj, "className", &JsValue::from_str(lim_cls));
-            }
-        }
-    }
+    set_class(window, "liveLimiterBtn", lim_cls);
 }
 
 // ---------------------------------------------------------------------------
@@ -919,15 +925,66 @@ async fn refresh_device_lists(window: &Window) {
 // 1 Hz tick (auto-suspend and clock reading stay JS; details/labels here).
 // ---------------------------------------------------------------------------
 
+thread_local! {
+    static TICK_TIMER: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+    static TICK_CB: std::cell::RefCell<Option<Closure<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
+    static TICK_WIN: std::cell::RefCell<Option<Window>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Pause the 1 Hz background timer while hidden and the engine meter tick is already
+/// running (at 500 ms) and sampling the wedge detector; always run otherwise.
+pub fn sync_timer() {
+    let want = !(crate::app::quick::hidden() && crate::app::engine::is_ticking());
+    let Some(window) = TICK_WIN.with_borrow(Clone::clone) else { return };
+    if want {
+        if TICK_TIMER.get().is_some() {
+            return;
+        }
+        let func: Option<JsValue> = TICK_CB.with_borrow(|slot| {
+            slot.as_ref().map(|cb| cb.as_ref().unchecked_ref::<js_sys::Function>().clone().into())
+        });
+        if let Some(func) = func {
+            let handle = dom::call_method(
+                &dom::window_js(&window),
+                "setInterval",
+                &[func, JsValue::from(1000u32)],
+            )
+            .and_then(|v| v.as_f64())
+            .map(|v| v as i32);
+            TICK_TIMER.set(handle);
+        }
+    } else if let Some(handle) = TICK_TIMER.take() {
+        window.clear_interval_with_handle(handle);
+    }
+}
+
 fn tick(window: &Window) {
+    thread_local! {
+        static EVEN_TICK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
     let hidden = crate::app::quick::hidden();
+    if !hidden {
+        crate::app::undo::poll_tick();
+        let even = EVEN_TICK.with(|c| {
+            let next = !c.get();
+            c.set(next);
+            next
+        });
+        if even {
+            crate::app::surround::tick_2s();
+        }
+    }
     let active = crate::app::quick::live(|l| l.active()).unwrap_or(false);
     let playing_file = crate::app::quick::file_playing();
-    if hidden && !active && !playing_file {
+    let playing_spatial = crate::app::quick::spatial_playing();
+    if hidden && !active && !playing_file && !playing_spatial {
         return;
     }
-    crate::app::live::detect_wedge(crate::js::now());
-    crate::app::live::suspend_if_idle();
+    let has_ctx = crate::app::quick::engine(|e| e.ctx().is_some()).unwrap_or(false);
+    if has_ctx {
+        crate::app::live::detect_wedge(crate::js::now());
+        crate::app::live::suspend_if_idle();
+    }
     if !hidden && crate::layout::tab_is("live") {
         refresh_details(window);
         refresh_labels(window);
@@ -976,19 +1033,15 @@ pub fn init(window: &Window) -> bool {
         reg(window, name, v);
         cb.forget();
     }
-    // 1 s tick.
+    // 1 s tick (managed by `sync_timer()` so hidden active audio runs one timer only).
     {
         let w = window.clone();
         let cb = Closure::wrap(Box::new(move || {
             tick(&w);
         }) as Box<dyn FnMut()>);
-        let func: JsValue = cb.as_ref().unchecked_ref::<js_sys::Function>().clone().into();
-        let _ = dom::call_method(
-            &dom::window_js(window),
-            "setInterval",
-            &[func, JsValue::from(1000u32)],
-        );
-        cb.forget();
+        TICK_CB.set(Some(cb));
+        TICK_WIN.set(Some(window.clone()));
+        sync_timer();
     }
     // devicechange -> rebind flag + refresh + immediate restart when waiting.
     {

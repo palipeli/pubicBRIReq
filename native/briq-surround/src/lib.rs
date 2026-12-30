@@ -238,22 +238,27 @@ impl Engine {
     /// Feed `take` (<= Q, chunk-local) samples starting at staging offset
     /// `off` into speaker histories: slots -> sparse routing ->
     /// (speaker 3: LFE lowpass) -> gain ramp -> ring. Advances abs_in.
-    unsafe fn process_partial(&mut self, in_ptr: *const f32, off: usize, take: usize) {
-        let p = read_params();
+    unsafe fn process_partial(&mut self, p: &[f32; PARAM_WORDS], in_ptr: *const f32, off: usize, take: usize) {
         let exact = p[PARAM_EXACT] > 0.5;
         let dz = self.dezip;
         let abs0 = self.abs_in as usize;
         let hmask = self.hist_ring - 1;
+        let settled = exact
+            || (self.cur_preamp == p[PARAM_PREAMP]
+                && (0..SPK).all(|s| self.cur_gain[s] == p[PARAM_GAIN + s]));
         // Gain trajectories (same per-sample recurrence/order as the old
         // scalar core; values stored so the routing multiplies below can
         // run as flat loops).
-        if exact {
+        if settled {
             self.cur_preamp = p[PARAM_PREAMP];
             for s in 0..SPK {
                 self.cur_gain[s] = p[PARAM_GAIN + s];
             }
-            for i in 0..take {
-                self.prestash[(abs0 + i) & (PRE_RING - 1)] = self.cur_preamp;
+            let ppos = abs0 & (PRE_RING - 1);
+            let pfirst = take.min(PRE_RING - ppos);
+            self.prestash[ppos..ppos + pfirst].fill(self.cur_preamp);
+            if pfirst < take {
+                self.prestash[..take - pfirst].fill(self.cur_preamp);
             }
         } else {
             for i in 0..take {
@@ -272,6 +277,8 @@ impl Engine {
             p[PARAM_LFE + 3],
             p[PARAM_LFE + 4],
         );
+        let hpos = abs0 & hmask;
+        let hfirst = take.min(self.hist_ring - hpos);
         for s in 0..SPK {
             // Copy this row's sparse entries out (small) to free the
             // borrow on self.route_entries while sigbuf is written.
@@ -330,11 +337,19 @@ impl Engine {
                 }
             }
             let base = s * self.hist_ring;
-            if exact {
+            if settled {
                 let g = self.cur_gain[s];
-                for i in 0..take {
-                    let idx = (abs0 + i) & hmask;
-                    self.hist[base + idx] = self.sigbuf[i] * g;
+                write_scaled(
+                    &mut self.hist[base + hpos..base + hpos + hfirst],
+                    &self.sigbuf[..hfirst],
+                    g,
+                );
+                if hfirst < take {
+                    write_scaled(
+                        &mut self.hist[base..base + (take - hfirst)],
+                        &self.sigbuf[hfirst..take],
+                        g,
+                    );
                 }
             } else {
                 for i in 0..take {
@@ -346,13 +361,13 @@ impl Engine {
         // Routed-silence tracking over the samples just written (post
         // routing/gain/LFE, i.e. exactly what the convolver gathers).
         let mut chunk_zero = true;
-        'scan: for s in 0..SPK {
+        for s in 0..SPK {
             let base = s * self.hist_ring;
-            for i in 0..take {
-                if self.hist[base + ((abs0 + i) & hmask)] != 0.0 {
-                    chunk_zero = false;
-                    break 'scan;
-                }
+            if !slice_all_zero(&self.hist[base + hpos..base + hpos + hfirst])
+                || (hfirst < take && !slice_all_zero(&self.hist[base..base + (take - hfirst)]))
+            {
+                chunk_zero = false;
+                break;
             }
         }
         if chunk_zero {
@@ -361,6 +376,74 @@ impl Engine {
             self.routed_silent = 0;
         }
         self.abs_in += take as u64;
+    }
+}
+
+#[inline]
+fn write_scaled(dst: &mut [f32], src: &[f32], g: f32) {
+    if g == 0.0 {
+        dst.fill(0.0);
+        return;
+    }
+    let n = dst.len();
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    unsafe {
+        use core::arch::wasm32::*;
+        let gv = f32x4_splat(g);
+        let dp = dst.as_mut_ptr();
+        let sp = src.as_ptr();
+        let mut i = 0usize;
+        while i + 4 <= n {
+            v128_store(dp.add(i) as *mut v128, f32x4_mul(v128_load(sp.add(i) as *const v128), gv));
+            i += 4;
+        }
+        while i < n {
+            *dp.add(i) = *sp.add(i) * g;
+            i += 1;
+        }
+        return;
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    for (d, &s) in dst.iter_mut().zip(&src[..n]) {
+        *d = s * g;
+    }
+}
+
+#[inline]
+fn slice_all_zero(a: &[f32]) -> bool {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    unsafe {
+        use core::arch::wasm32::*;
+        let zero = f32x4_splat(0.0);
+        let p = a.as_ptr();
+        let n = a.len();
+        let mut i = 0usize;
+        while i + 8 <= n {
+            let v0 = v128_load(p.add(i) as *const v128);
+            let v1 = v128_load(p.add(i + 4) as *const v128);
+            if v128_any_true(v128_or(f32x4_ne(v0, zero), f32x4_ne(v1, zero))) {
+                return false;
+            }
+            i += 8;
+        }
+        while i + 4 <= n {
+            let v = v128_load(p.add(i) as *const v128);
+            if v128_any_true(f32x4_ne(v, zero)) {
+                return false;
+            }
+            i += 4;
+        }
+        while i < n {
+            if *p.add(i) != 0.0 {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        a.iter().all(|&v| v == 0.0)
     }
 }
 
@@ -489,15 +572,15 @@ pub extern "C" fn process(in_base: usize, out_l: usize, out_r: usize, frames: i3
     }
     let Some(e) = engine() else { return };
     e.ensure_plan();
+    let p = read_params();
     let in_ptr = in_base as *const f32;
     let mut done = 0usize;
     while done < n {
         let in_block = (e.abs_in % Q as u64) as usize;
         let take = (Q - in_block).min(n - done);
-        unsafe { e.process_partial(in_ptr, done, take) };
+        unsafe { e.process_partial(&p, in_ptr, done, take) };
         done += take;
         // Per-speaker delay/frac + activity snapshot for this chunk.
-        let p = read_params();
         let mut delay_frac: DelayFrac = [(0, 0.0); SPK];
         let mut active = [false; SPK];
         let mut max_delay: u64 = 0;
@@ -522,7 +605,7 @@ pub extern "C" fn process(in_base: usize, out_l: usize, out_r: usize, frames: i3
     }
     // Drain assembled samples, applying per-sample preamp + dither
     // (ear-major order, matching the old core's dither sequence).
-    let exact = read_params()[PARAM_EXACT] > 0.5;
+    let exact = p[PARAM_EXACT] > 0.5;
     let (count, start) = {
         let conv = &mut e.conv;
         let tmp_l = &mut e.tmp_l;

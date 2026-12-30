@@ -335,50 +335,73 @@ macro_rules! kernels {
 
         /// `a` = sum of x h.0 and `c` = sum of x h.1 over all `terms`: offsets of the
         /// spectra in `x` and of the interleaved pairs of spectra in `h`.
+        /// Tiled over L1-resident `TILE` chunks, 2 terms per pass (matches E-core & P-core
+        /// stream prefetchers), with first-pair zero-init hoisted to avoid `fill` + first load.
         $(#[$feature])?
         #[allow(unused_unsafe)]
         fn $products(a: &mut [V], c: &mut [V], x: &[V], h: &[[V; 4]], terms: &[(usize, usize)]) {
-            /// Four bins each. The sums of a pass stay in the L1 cache.
             const TILE: usize = 64;
             let pairs = a.len() / 2;
             assert!(c.len() == a.len());
             for &(xo, ho) in terms {
                 assert!(xo + 2 * pairs <= x.len() && ho + pairs <= h.len());
             }
-            a.fill(zero());
-            c.fill(zero());
+            if terms.is_empty() {
+                a.fill(zero());
+                c.fill(zero());
+                return;
+            }
+            // SAFETY: i < pairs, checked for every term above.
+            macro_rules! add {
+                ($term:expr, $i:expr, $s:expr) => {
+                    unsafe {
+                        let (xo, ho) = $term;
+                        let (re, im) = (*x.get_unchecked(xo + 2 * $i), *x.get_unchecked(xo + 2 * $i + 1));
+                        let [ar, ai, cr, ci] = *h.get_unchecked(ho + $i);
+                        $s.0 = $nmadd(im, ai, $madd(re, ar, $s.0));
+                        $s.1 = $madd(im, ar, $madd(re, ai, $s.1));
+                        $s.2 = $nmadd(im, ci, $madd(re, cr, $s.2));
+                        $s.3 = $madd(im, cr, $madd(re, ci, $s.3));
+                    }
+                };
+            }
+            let ap = a.as_mut_ptr();
+            let cp = c.as_mut_ptr();
             for start in (0..pairs).step_by(TILE) {
                 let end = (start + TILE).min(pairs);
-                // SAFETY: i < pairs, checked for every term above.
-                macro_rules! add {
-                    ($term:expr, $i:expr, $s:expr) => {
-                        unsafe {
-                            let (xo, ho) = $term;
-                            let (re, im) = (*x.get_unchecked(xo + 2 * $i), *x.get_unchecked(xo + 2 * $i + 1));
-                            let [ar, ai, cr, ci] = *h.get_unchecked(ho + $i);
-                            $s.0 = $nmadd(im, ai, $madd(re, ar, $s.0));
-                            $s.1 = $madd(im, ar, $madd(re, ai, $s.1));
-                            $s.2 = $nmadd(im, ci, $madd(re, cr, $s.2));
-                            $s.3 = $madd(im, cr, $madd(re, ci, $s.3));
-                        }
-                    };
-                }
-                let mut sums = |i: usize| unsafe { (a.as_mut_ptr().add(2 * i), c.as_mut_ptr().add(2 * i)) };
                 let mut two = terms.chunks_exact(2);
-                for t in &mut two {
+                if let Some(first) = two.next() {
+                    let (t0, t1) = (first[0], first[1]);
                     for i in start..end {
-                        let (a, c) = sums(i);
-                        let mut s = unsafe { (*a, *a.add(1), *c, *c.add(1)) };
-                        add!(t[0], i, s);
-                        add!(t[1], i, s);
+                        let (a, c) = unsafe { (ap.add(2 * i), cp.add(2 * i)) };
+                        let mut s = (zero(), zero(), zero(), zero());
+                        add!(t0, i, s);
+                        add!(t1, i, s);
                         unsafe { (*a, *a.add(1), *c, *c.add(1)) = s };
                     }
-                }
-                for &t in two.remainder() {
+                    for t in &mut two {
+                        let (t0, t1) = (t[0], t[1]);
+                        for i in start..end {
+                            let (a, c) = unsafe { (ap.add(2 * i), cp.add(2 * i)) };
+                            let mut s = unsafe { (*a, *a.add(1), *c, *c.add(1)) };
+                            add!(t0, i, s);
+                            add!(t1, i, s);
+                            unsafe { (*a, *a.add(1), *c, *c.add(1)) = s };
+                        }
+                    }
+                    for &t in two.remainder() {
+                        for i in start..end {
+                            let (a, c) = unsafe { (ap.add(2 * i), cp.add(2 * i)) };
+                            let mut s = unsafe { (*a, *a.add(1), *c, *c.add(1)) };
+                            add!(t, i, s);
+                            unsafe { (*a, *a.add(1), *c, *c.add(1)) = s };
+                        }
+                    }
+                } else if let Some(&t0) = two.remainder().first() {
                     for i in start..end {
-                        let (a, c) = sums(i);
-                        let mut s = unsafe { (*a, *a.add(1), *c, *c.add(1)) };
-                        add!(t, i, s);
+                        let (a, c) = unsafe { (ap.add(2 * i), cp.add(2 * i)) };
+                        let mut s = (zero(), zero(), zero(), zero());
+                        add!(t0, i, s);
                         unsafe { (*a, *a.add(1), *c, *c.add(1)) = s };
                     }
                 }

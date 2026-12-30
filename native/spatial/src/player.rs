@@ -92,7 +92,32 @@ pub struct Player<D> {
     folded: [Vec<f32>; 4],
 }
 
+/// Highest absolute sample (8-wide SIMD128 on wasm32).
 fn peak(samples: &[f32]) -> f32 {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    unsafe {
+        use core::arch::wasm32::*;
+        let p = samples.as_ptr();
+        let n = samples.len();
+        let mut m0 = f32x4_splat(0.0);
+        let mut m1 = f32x4_splat(0.0);
+        let mut i = 0;
+        while i + 8 <= n {
+            m0 = f32x4_pmax(m0, f32x4_abs(v128_load(p.add(i) as *const v128)));
+            m1 = f32x4_pmax(m1, f32x4_abs(v128_load(p.add(i + 4) as *const v128)));
+            i += 8;
+        }
+        let m = f32x4_pmax(m0, m1);
+        let m = f32x4_pmax(m, i32x4_shuffle::<2, 3, 0, 1>(m, m));
+        let m = f32x4_pmax(m, i32x4_shuffle::<1, 0, 3, 2>(m, m));
+        let mut best = f32x4_extract_lane::<0>(m);
+        while i < n {
+            best = best.max((*p.add(i)).abs());
+            i += 1;
+        }
+        return best;
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     samples.iter().fold(0.0, |p, v| p.max(v.abs()))
 }
 
@@ -189,11 +214,21 @@ impl<D: Decoder> Player<D> {
         if self.ready.end + n > STOCK {
             return Err("The decoder returned more sound than expected.".into());
         }
-        // The stock is per decoder channel, in fold order.
-        for channel in 0..slots.len() {
-            let stock = &mut self.stock[channel * STOCK + self.ready.end..][..n];
-            let pcm = self.pcm[skip * slots.len()..].chunks_exact(slots.len());
-            stock.iter_mut().zip(pcm).for_each(|(s, frame)| *s = frame[channel]);
+        // Cache-friendly tiled deinterleave: reads `self.pcm` once in 64-frame tiles
+        // instead of rescanning the entire interleaved buffer `channels` times.
+        let ch = slots.len();
+        let src = &self.pcm[skip * ch..][..n * ch];
+        let base = self.ready.end;
+        const CHUNK: usize = 64;
+        for tile in (0..n).step_by(CHUNK) {
+            let len = (n - tile).min(CHUNK);
+            let tile_src = &src[tile * ch..(tile + len) * ch];
+            for channel in 0..ch {
+                let dst = &mut self.stock[channel * STOCK + base + tile..][..len];
+                for (f, d) in dst.iter_mut().enumerate() {
+                    *d = tile_src[f * ch + channel];
+                }
+            }
         }
         self.ready.end += n;
         Ok(())

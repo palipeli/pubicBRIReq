@@ -263,13 +263,44 @@ impl Stage {
             self.acc[bins - 1].im = 0.0;
             let _ = self.inv.process_with_scratch(&mut self.acc, &mut self.time_out, &mut self.scratch_inv);
             let tsrc = &self.time_out[b..];
-            for j in 0..b {
-                let idx = (seg_start + j) & (RING_OUT - 1);
-                out_ring[ear * RING_OUT + idx] += tsrc[j] * scale;
+            let at = seg_start & (RING_OUT - 1);
+            let first = b.min(RING_OUT - at);
+            let ear_base = ear * RING_OUT;
+            add_scaled(&mut out_ring[ear_base + at..ear_base + at + first], &tsrc[..first], scale);
+            if first < b {
+                add_scaled(&mut out_ring[ear_base..ear_base + (b - first)], &tsrc[first..b], scale);
             }
         }
         self.counter = 0;
         self.block_index += 1;
+    }
+}
+
+#[inline]
+fn add_scaled(dst: &mut [f32], src: &[f32], scale: f32) {
+    let n = dst.len();
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    unsafe {
+        use core::arch::wasm32::*;
+        let sv = f32x4_splat(scale);
+        let dp = dst.as_mut_ptr();
+        let sp = src.as_ptr();
+        let mut i = 0usize;
+        while i + 4 <= n {
+            let v = v128_load(dp.add(i) as *const v128);
+            let t = v128_load(sp.add(i) as *const v128);
+            v128_store(dp.add(i) as *mut v128, f32x4_add(v, f32x4_mul(t, sv)));
+            i += 4;
+        }
+        while i < n {
+            *dp.add(i) += *sp.add(i) * scale;
+            i += 1;
+        }
+        return;
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    for (d, &s) in dst.iter_mut().zip(&src[..n]) {
+        *d += s * scale;
     }
 }
 

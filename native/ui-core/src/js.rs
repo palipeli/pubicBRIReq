@@ -262,6 +262,15 @@ impl J {
         self.call("querySelector", args![selector])
     }
 
+    /// Update an element's text in place on its single `#text` child when possible.
+    pub fn set_text(&self, text: &str) {
+        if let Some(el) = self.0.dyn_ref::<web_sys::Element>() {
+            crate::dom::set_text_in_place(el, text);
+        } else {
+            self.set("textContent", text);
+        }
+    }
+
     /// Page-lifetime event listener.
     pub fn on(&self, event: &'static str, f: impl FnMut(J) + 'static) {
         self.listen(event, gloo_events::EventListenerOptions::enable_prevent_default(), f);
@@ -289,6 +298,14 @@ impl J {
         if self.some() {
             EventListener::once(self.0.unchecked_ref(), event, move |e| f(J(e.clone().into()))).forget();
         }
+    }
+
+    /// Event listener whose lifetime is managed by the returned guard (removed when dropped).
+    pub fn listen_held(&self, event: &'static str, mut f: impl FnMut(J) + 'static) -> Option<EventListener> {
+        self.some().then(|| {
+            let target: &web_sys::EventTarget = self.0.unchecked_ref();
+            EventListener::new_with_options(target, event, gloo_events::EventListenerOptions::enable_prevent_default(), move |e| f(J(e.into())))
+        })
     }
 }
 
@@ -330,7 +347,9 @@ pub fn id(name: &str) -> J {
 }
 
 pub fn text_of(name: &str, text: &str) {
-    id(name).set("textContent", text);
+    if let Some(el) = web_sys::window().and_then(|w| w.document()).and_then(|d| d.get_element_by_id(name)) {
+        crate::dom::set_text_in_place(&el, text);
+    }
 }
 
 pub fn create(tag: &str) -> J {
@@ -440,7 +459,10 @@ pub async fn sleep(ms: u32) {
 }
 
 pub fn after(ms: u32, f: impl FnOnce() + 'static) {
-    gloo_timers::callback::Timeout::new(ms, f).forget();
+    spawn(async move {
+        sleep(ms).await;
+        f();
+    });
 }
 
 pub fn every(ms: u32, f: impl FnMut() + 'static) {

@@ -16,6 +16,7 @@ use std::{cell::{Cell, RefCell}, future::Future, rc::Rc};
 
 use app_core::{live as rules, wedge};
 use futures_util::{future::{select, Either}, lock::Mutex};
+use gloo_events::EventListener;
 use gloo_timers::callback::Timeout;
 use serde_json::Value;
 use wasm_bindgen_futures::future_to_promise;
@@ -36,6 +37,10 @@ thread_local! {
     static BLINK_TIMER: Cell<Option<gloo_timers::callback::Interval>> = const { Cell::new(None) };
     static BLINKING: Cell<bool> = const { Cell::new(false) };
     static LEVEL: RefCell<String> = const { RefCell::new(String::new()) };
+    static TRACK_ENDED: RefCell<Option<EventListener>> = const { RefCell::new(None) };
+    static CTX_WATCHERS: RefCell<Vec<EventListener>> = const { RefCell::new(Vec::new()) };
+    static WAKE_LISTENER: RefCell<Option<EventListener>> = const { RefCell::new(None) };
+    static HIDDEN_GC: Cell<Option<Timeout>> = const { Cell::new(None) };
 }
 
 fn live() -> J {
@@ -162,11 +167,21 @@ pub fn sync_icon() {
 /// page, 9 ms with the EQ drawer open, else it only passes the number on.
 const LIT: &str = "0.999";
 
+thread_local! {
+    static LIVE_DOT_STYLE: RefCell<Option<J>> = const { RefCell::new(None) };
+}
+
 fn blink() {
+    if quick::hidden() {
+        return;
+    }
     let (on, at) = BLINK.get();
     if BLINKING.get() && now() - at >= 450.0 {
         BLINK.set((!on, now()));
-        id("uiTabBtn-live").find(".live-dot").get("style").set("opacity", if on { "0" } else { LIT });
+        LIVE_DOT_STYLE.with_borrow_mut(|slot| {
+            let style = slot.get_or_insert_with(|| id("uiTabBtn-live").find(".live-dot").get("style"));
+            style.set("opacity", if on { "0" } else { LIT });
+        });
     }
 }
 
@@ -634,6 +649,7 @@ async fn recreate() -> bool {
         toast("Audio recovery failed — refresh the page if sound is missing.", "error");
         return false;
     }
+    CTX_WATCHERS.with_borrow_mut(Vec::clear);
     set("ctxWatchdogAttached", false);
     watch_context();
     let _ = refresh_devices().await;
@@ -666,32 +682,41 @@ fn watch_context() {
     }
     set("ctxWatchdogAttached", true);
     let ours = || is("sinkTransitionInFlight") || is("inRecoveryLadder");
-    let c = ctx.clone();
-    ctx.on("statechange", move |_| {
-        log("statechange", ctx_facts());
-        sync_icon();
-        show_latency();
-        if matches!(c.str("state").as_str(), "suspended" | "interrupted") && is("wantActive") && !is("autoSuspended") {
-            if ours() {
-                return log("statechange-suppressed", NULL);
+    CTX_WATCHERS.with_borrow_mut(|watchers| {
+        watchers.clear();
+        let c = ctx.clone();
+        if let Some(l) = ctx.listen_held("statechange", move |_| {
+            log("statechange", ctx_facts());
+            sync_icon();
+            show_latency();
+            if matches!(c.str("state").as_str(), "suspended" | "interrupted") && is("wantActive") && !is("autoSuspended") {
+                if ours() {
+                    return log("statechange-suppressed", NULL);
+                }
+                set("sinkNeedsRebind", true);
+                recover("statechange");
             }
-            set("sinkNeedsRebind", true);
-            recover("statechange");
+        }) {
+            watchers.push(l);
         }
-    });
-    ctx.on("error", |_| {
-        log("ctx-error", ctx_facts());
-        if (active() || is("wantActive") || !audio_el().bool("paused")) && !is("sinkTransitionInFlight") {
-            set("sinkNeedsRebind", true);
-            recover("ctx-error");
+        if let Some(l) = ctx.listen_held("error", |_| {
+            log("ctx-error", ctx_facts());
+            if (active() || is("wantActive") || !audio_el().bool("paused")) && !is("sinkTransitionInFlight") {
+                set("sinkNeedsRebind", true);
+                recover("ctx-error");
+            }
+        }) {
+            watchers.push(l);
         }
-    });
-    ctx.on("sinkchange", move |_| {
-        log("sinkchange", ctx_facts());
-        show_latency();
-        if !ours() && sink_id() != value_of("liveOutputSelect") && (is("wantActive") || !audio_el().bool("paused")) {
-            set("sinkNeedsRebind", true);
-            recover("sinkchange");
+        if let Some(l) = ctx.listen_held("sinkchange", move |_| {
+            log("sinkchange", ctx_facts());
+            show_latency();
+            if !ours() && sink_id() != value_of("liveOutputSelect") && (is("wantActive") || !audio_el().bool("paused")) {
+                set("sinkNeedsRebind", true);
+                recover("sinkchange");
+            }
+        }) {
+            watchers.push(l);
         }
     });
 }
@@ -746,7 +771,7 @@ pub async fn start(recreated: bool) {
     if !media_devices().get("getUserMedia").is_fn() {
         return toast("Live input needs getUserMedia (HTTPS or localhost, Chromium recommended).", "error");
     }
-    if mushra::active() {
+    if mushra::auditioning() {
         return toast("Live input is unavailable during a MUSHRA session — end or leave the MUSHRA tab first.", "error");
     }
     win().call("stopSpatial", &[]);
@@ -809,7 +834,7 @@ async fn open(recreated: bool) -> R<()> {
     source.call("connect", args![&gain]);
     gain.call("connect", args![engine().get("liveInputBus")]);
     let analyser = ctx.try_call("createAnalyser", &[])?;
-    analyser.set("fftSize", 1024);
+    analyser.set("fftSize", 512);
     set("analyserConnected", false);
     set("stream", &stream);
     set("sourceNode", source);
@@ -817,13 +842,13 @@ async fn open(recreated: bool) -> R<()> {
     set("analyser", analyser);
     set("active", true);
     sync_icon();
-    track.on("ended", move |_| {
+    TRACK_ENDED.set(track.listen_held("ended", move |_| {
         if live().get("stream") == stream && is("wantActive") {
             stop(true);
             show_waiting();
             schedule_restart();
         }
-    });
+    }));
     audio_el().call("pause", &[]);
     controls::park();
     // A microphone in front of speakers can howl.
@@ -868,6 +893,7 @@ pub fn stop(keep_intent: bool) {
     }
     let l = live();
     let (gain, source, stream) = (l.get("gainNode"), l.get("sourceNode"), l.get("stream"));
+    TRACK_ENDED.set(None);
     set("active", false);
     sync_icon();
     for key in ["stream", "sourceNode", "heldSource", "gainNode", "analyser"] {
@@ -904,6 +930,26 @@ fn gain_db() -> f64 {
     Some(parse_float(&value_of("liveInputGainSlider"))).filter(|v| v.is_finite()).unwrap_or(0.0)
 }
 
+/// Linear gain for `liveInputBus` (separated from the player volume).
+pub fn output_gain_linear() -> f64 {
+    let l = live();
+    if l.bool("muted") { 0.0 } else { db_gain(l.f64_or("outputGainDb", 0.0)) }
+}
+
+fn sync_live_volume() {
+    let l = live();
+    let (muted, db) = (l.bool("muted"), l.f64_or("outputGainDb", 0.0));
+    text_of("liveOutVolLabel", &if muted { "MUTE".into() } else { format!("{} dB", signed(db, 1)) });
+    let btn = id("liveMuteBtn");
+    btn.set("textContent", if muted { "Unmute" } else { "Mute" });
+    btn.set("className", format!("lg-btn px-2.5 py-1 text-xs font-semibold{}", if muted { " lg-btn-rose" } else { "" }));
+    let slider = id("liveOutVolSlider");
+    if slider.some() && doc().get("activeElement") != slider {
+        slider.set("value", num_text(db));
+    }
+    glide(&engine().get("liveInputBus"), output_gain_linear(), 0.01);
+}
+
 // --- Meters, power, detection ---
 
 fn show_level(db: f64) {
@@ -919,7 +965,7 @@ pub fn meter_tick(at: f64, repaint: bool) {
     if !active() {
         return;
     }
-    if repaint {
+    if repaint && !quick::hidden() {
         blink();
     }
     let Some(Some(analyser)) = quick::live(|l| l.analyser()) else { return };
@@ -963,9 +1009,13 @@ async fn sync_wake_lock() {
     let held = live().get("wakeLock");
     if want && !held.truthy() {
         let lock = win().at("navigator.wakeLock").ask("request", args!["screen"]).await.unwrap_or(NULL);
-        lock.on("release", |_| set("wakeLock", NULL));
+        WAKE_LISTENER.set(lock.listen_held("release", |_| {
+            WAKE_LISTENER.set(None);
+            set("wakeLock", NULL);
+        }));
         set("wakeLock", lock);
     } else if !want && held.truthy() {
+        WAKE_LISTENER.set(None);
         let _ = held.ask("release", &[]).await;
         set("wakeLock", NULL);
     }
@@ -1071,6 +1121,7 @@ pub fn init_state() {
         "outputPresentPrev": true, "outputAppearedTs": 0, "devicesChangedTs": 0, "heldSource": null,
         "gestureResumeArmed": false, "inputLabel": "", "devicesKnown": false, "battery": null, "wakeLock": null,
         "autoSuspended": false, "lastActivityTs": 0, "meterFrames": 0, "meterFpsMeasured": 0, "lastFpsTs": 0, "lastFpsFrames": 0,
+        "outputGainDb": 0.0, "muted": false,
     }));
     let old = parse_json(&win().get("localStorage").call("getItem", args![LOG_KEY]).text()).unwrap_or(NULL);
     if js_sys::Array::is_array(&old.0) {
@@ -1090,6 +1141,13 @@ fn init_routing() {
         id("liveInputGainSlider").set("value", num_text(db));
         text_of("liveInputGainLabel", &format!("{} dB", signed(db, 1)));
     }
+    if let Some(db) = prefs().get("liveOutputGainDb").0.as_f64() {
+        set("outputGainDb", db.clamp(-60.0, 12.0));
+    }
+    if prefs().bool("liveMuted") {
+        set("muted", true);
+    }
+    sync_live_volume();
     id("liveInputToggleBtn").on("click", |_| if active() || is("wantActive") { stop(false) } else { spawn(start(false)) });
     id("liveResetAudioBtn").on("click", |_| {
         set("autoSuspended", false);
@@ -1203,11 +1261,24 @@ fn init_power() {
             // Immediately release idle workers and transient synthesis caches when backgrounded.
             super::ash_synth::on_hidden();
             crate::spatial::on_hidden();
+            crate::graph_render::on_hidden();
+            crate::meters::on_hidden();
+            super::briq::on_hidden();
+            super::surround::on_hidden();
+            crate::live_island::sync_timer();
+            HIDDEN_GC.set(Some(Timeout::new(4_000, || {
+                if quick::hidden() {
+                    super::cores::collect_soon();
+                }
+            })));
             if suspends_idle() && !active() && !file_playing() && !spatial_playing() && running() {
                 suspend_unless(|| !quick::hidden());
             }
             return;
         }
+        HIDDEN_GC.set(None);
+        crate::graph_render::on_visible();
+        crate::live_island::sync_timer();
         wake_suspended();
         spawn(sync_wake_lock());
         // A device changed while hidden can leave a running context with a dead output.
@@ -1218,19 +1289,27 @@ fn init_power() {
     });
     win().on("beforeunload", |_| save_log());
 
-    // The player's controls again.
-    for (button, original) in [("liveMuteBtn", "audioMuteBtn"), ("liveDspToggleBtn", "audioDspToggleBtn"), ("liveLimiterBtn", "audioLimiterBtn")] {
+    // Hidden synced DSP/limiter controls in #uiHiddenStatus.
+    for (button, original) in [("liveDspToggleBtn", "audioDspToggleBtn"), ("liveLimiterBtn", "audioLimiterBtn")] {
         id(button).on("click", move |_| {
             id(original).call("click", &[]);
             win().call("refreshLiveControlLabels", &[]);
         });
     }
+    // Live output volume & mute are independent of player volume/mute.
+    id("liveMuteBtn").on("click", |_| {
+        let muted = !is("muted");
+        set("muted", muted);
+        save_prefs(&obj! { "liveMuted" => muted });
+        sync_live_volume();
+        win().call("refreshLiveControlLabels", &[]);
+    });
     id("liveOutVolSlider").on("input", |_| {
-        let main = id("audioOutputVolSlider");
-        main.set("value", value_of("liveOutVolSlider"));
-        if let Ok(event) = win().get("Event").construct(args!["input", obj! { "bubbles" => true }]) {
-            main.call("dispatchEvent", args![event]);
-        }
+        let db = parse_float(&value_of("liveOutVolSlider")).clamp(-60.0, 12.0);
+        set("outputGainDb", db);
+        set("muted", false);
+        save_prefs(&obj! { "liveOutputGainDb" => db, "liveMuted" => false });
+        sync_live_volume();
         win().call("refreshLiveControlLabels", &[]);
     });
     id("liveClipLed").on("click", |_| {

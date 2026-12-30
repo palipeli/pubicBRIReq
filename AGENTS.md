@@ -190,6 +190,8 @@ rows.
 | Room picker, RT60 sort, speaker map, previous/next room of a type | ui-core `src/room_drawer.rs` (views of the existing selects; sets them with `change` events) |
 | Version and commit on hovering the logo | `data-name`/`data-desc` of `.rail-logo` in `index.html`, written by `native/stamp.sh VERSION`. Release: commit everything, stamp, commit `index.html` alone, tag that commit |
 | Finished progress bars (result, "fetch · render" times, `RESULT_MS`) | `show_result` in ui-core `src/app/ash_synth.rs`, `ensure_set` in `src/spatial/mod.rs`; a toast only if no bar is in sight. Fetch time is `loaded_ms` in `ash_data.rs`: the time any dataset was loading since the last BRIR |
+| What is built only when needed: rows of an EQ card (when it comes within 400 px of the visible part), the room list (when opened), the angles of the surround speakers (a select has only its value until it is used: set it with `surround::show_angle`, not `.value`) | `Rows` in ui-core `src/peq_island.rs`, `opened` in `src/room_drawer.rs`, `show_angle`/`offer_angles` in `src/app/surround.rs`. Gate: `tests/on-demand.py` |
+| Curves and prepared impulse response of the stored BRIR, so that a start needs no ash-core (IDB `kv` `brirReadyV1`; keyed by BRIR, settings and asset version: bump the cache-buster when the analysis changes) | `held`, `keep`, `load_kept` in ui-core `src/app/brir.rs`. Gate: `tests/start-kept.py` |
 | Theme (follows the system) | inline resolver in `index.html` `<head>` + ui-core `src/theme.rs` |
 | MUSHRA | ui-core `src/app/mushra.rs`; pure helpers in app-core `src/mushra.rs` |
 
@@ -657,3 +659,40 @@ plateau 10 to 20 s after a change. Every change starts it again, where the butto
 - Not improved: the peak while changing (engine, seven workers, WebGPU) and CPU, which was level
   (hidden tab 5.4-5.6% before, 5.1-5.7% now; graph 10.4-10.7%, 7.9-9.9%, within the noise).
   In the owner's trace the busy seconds were a reload and the window being resized.
+
+## Live input after a start, measured 2026-12-30 (`d02e3e8` against now)
+
+From the owner's traces (163 MB, 5% in Task Manager, taken after two DevTools recordings and a
+heap snapshot, with a password manager and an ad blocker). Conditions: Apple M1 with 8 GB,
+headless Chromium 161, no debugger, factory preset, reference BRIR, 48 kHz
+(`tests/live-memory.py`). "As the owner": a content script that walks the page
+(`--extension`) and a reload in the same process (`--reloads 1`).
+
+| MB (`footprint`) | Before | Now |
+|---|---|---|
+| New browser, in view, 20 s / settled | 109 / 78 | 100 / 72 |
+| As the owner, in view, settled | 95 | 82 |
+| As the owner, 70 s in view, then hidden | 93.5 | 81.5 |
+| Hidden right after the start, 75 s | 106 (as the owner) | 85-99 |
+| The owner's DevTools sequence: after the snapshot / DevTools closed | 133 / 111 | 110 / 97 |
+
+| Live input | Before | Now |
+|---|---|---|
+| Hidden tab, Minstr/s | 74.4 | 71.4 |
+| In view, Minstr/s | 109.2 | 107.8 |
+
+- **DevTools adds 25 to 45 MB**: copies of every download (base64, 4/3 of the size), script and
+  WASM debug data. Read Task Manager in a tab that never had it open.
+- **A WebP painted while it still arrives is decoded to RGBA** (11 MB), a complete one to YUV (4 MB):
+  the background is painted by `data-picture`, set by the `onload` of its preload.
+- 962 of the 1,278 displayed elements were EQ rows, of which one was in view. Elements in
+  the page: 6,315 -> 2,961. A password manager calls back for each of them at every load.
+- Chrome gives freed malloc pages back once a minute, beginning a minute after the start, and only
+  in view. A page hidden before that keeps about 12 MB more. The page cannot ask for it.
+- **CPU:** microphone to output without any of our code takes 33 Minstr/s (2.5%) in a hidden tab, with a
+  worklet that copies 36 (2.9%). The DSP is about 30, the graph's nodes 5. The way around the
+  effects and the parked file player are connected only while used (-3 Minstr/s).
+- Tried without gain, not kept: `opt-level = "z"` or "s" for the UI crates (10% smaller module, same
+  memory), compiling the module from bytes, a collection some time after the start.
+- What an attached debugger measures (`memory-infra` over CDP) has its copies in it: use
+  `--flag=--trace-config-file=...` with `--trace-startup-format=json` instead.

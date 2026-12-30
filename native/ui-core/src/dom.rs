@@ -78,13 +78,11 @@ pub fn on_simple(target: &JsValue, event: &str, f: impl FnMut() + 'static) {
     cb.forget();
 }
 
-pub fn set_timeout(window: &Window, delay_ms: i32, f: impl FnMut() + 'static) -> i32 {
-    let cb = Closure::wrap(Box::new(f) as Box<dyn FnMut()>);
-    let id = window
-        .set_timeout_with_callback_and_timeout_and_arguments_0(cb.as_ref().unchecked_ref(), delay_ms)
-        .unwrap_or(-1);
-    cb.forget();
-    id
+pub fn set_timeout(window: &Window, delay_ms: i32, f: impl FnOnce() + 'static) -> i32 {
+    let cb = Closure::once_into_js(f);
+    window
+        .set_timeout_with_callback_and_timeout_and_arguments_0(cb.unchecked_ref(), delay_ms)
+        .unwrap_or(-1)
 }
 
 /// Capture-phase listener; the closure is forgotten (page-lifetime).
@@ -100,6 +98,17 @@ pub fn on_capture(target: &JsValue, event: &str, f: impl FnMut(JsValue) + 'stati
 
 pub fn attr(el: &Element, name: &str) -> String {
     el.get_attribute(name).unwrap_or_default()
+}
+
+/// Update text in place on an existing single `#text` child to avoid DOM remove/insert style+layout invalidation.
+pub fn set_text_in_place(el: &Element, text: &str) {
+    if let Some(first) = el.first_child() {
+        if el.child_nodes().length() == 1 && first.node_type() == web_sys::Node::TEXT_NODE {
+            first.set_node_value(Some(text));
+            return;
+        }
+    }
+    el.set_text_content(Some(text));
 }
 
 pub fn set_hidden(el: &Element, hidden: bool) {

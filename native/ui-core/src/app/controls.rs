@@ -4,12 +4,121 @@
 //! when silent, most of it for good. So one of known length is only shown ("parked"
 //! at a position) until it is played, and again during live input.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+
+use wasm_bindgen::JsCast;
+use web_sys::{CanvasGradient, CanvasRenderingContext2d, HtmlCanvasElement};
 
 use super::{engine::{self, audio_el, db_gain, glide, mm_ss}, files, live, mushra};
-use crate::{args, js::*, obj};
+use crate::{args, js::*, layout::tab_is, obj};
 
-thread_local!(static PARKED: Cell<Option<f64>> = const { Cell::new(None) });
+const SCRUB_W: f64 = 256.0;
+const SCRUB_H: f64 = 2.0;
+
+thread_local! {
+    static PARKED: Cell<Option<f64>> = const { Cell::new(None) };
+    static SOURCE: RefCell<String> = RefCell::new("tracks".into());
+    static SCRUB_MAIN: RefCell<(i32, String)> = RefCell::new((-1, String::new()));
+    static SCRUB_MUSHRA: RefCell<(i32, String)> = RefCell::new((-1, String::new()));
+    static SCRUB_CTX: RefCell<HashMap<&'static str, (CanvasRenderingContext2d, CanvasGradient)>> = RefCell::new(HashMap::new());
+}
+
+/// Paint a seek-bar canvas fill (256x2 stretched via CSS) with zero DOM style/layout/compositor updates.
+pub fn paint_scrub(name: &'static str, share: f64) {
+    let share = share.clamp(0.0, 1.0);
+    SCRUB_CTX.with_borrow_mut(|map| {
+        let entry = map.entry(name).or_insert_with(|| {
+            let canvas: HtmlCanvasElement = doc().call("getElementById", args![name]).0.unchecked_into();
+            let ctx: CanvasRenderingContext2d = canvas.get_context("2d").unwrap().unwrap().unchecked_into();
+            let grad = ctx.create_linear_gradient(0.0, 0.0, SCRUB_W, 0.0);
+            let _ = grad.add_color_stop(0.0, "#67e8f9");
+            let _ = grad.add_color_stop(0.5, "#38bdf8");
+            let _ = grad.add_color_stop(1.0, "#818cf8");
+            (ctx, grad)
+        });
+        let (ctx, grad) = entry;
+        ctx.clear_rect(0.0, 0.0, SCRUB_W, SCRUB_H);
+        let w = (share * SCRUB_W).round();
+        if w > 0.0 {
+            ctx.set_fill_style(grad);
+            ctx.fill_rect(0.0, 0.0, w, SCRUB_H);
+        }
+    });
+}
+
+/// Active universal player bar source: `"tracks"` or `"spatial"`.
+pub fn player_source() -> String {
+    SOURCE.with_borrow(Clone::clone)
+}
+
+pub fn set_player_source(source: &str) {
+    let next = if source == "spatial" { "spatial" } else { "tracks" };
+    SOURCE.with_borrow_mut(|s| {
+        if s != next {
+            s.clear();
+            s.push_str(next);
+        }
+    });
+    win().set("__playerSource", next);
+    let section = id("audioPlayerSection");
+    if section.some() {
+        section.call("setAttribute", args!["data-player-source", next]);
+    }
+    id("playerSourceTracksBtn").call("setAttribute", args!["aria-pressed", if next == "tracks" { "true" } else { "false" }]);
+    id("playerSourceSpatialBtn").call("setAttribute", args!["aria-pressed", if next == "spatial" { "true" } else { "false" }]);
+    sync_source_ui();
+}
+
+/// Keep the universal source switcher's activity dots in sync.
+pub fn sync_source_ui() {
+    let tracks_state = if engine::file_playing() {
+        "playing"
+    } else if engine().bool("trackLoaded") {
+        "loaded"
+    } else {
+        "idle"
+    };
+    let spatial_state = if engine::spatial_playing() {
+        "playing"
+    } else if crate::spatial::has_track() {
+        "loaded"
+    } else {
+        "idle"
+    };
+    let t_dot = id("playerSourceTracksDot");
+    if t_dot.some() {
+        t_dot.call("setAttribute", args!["data-active", tracks_state]);
+    }
+    let s_dot = id("playerSourceSpatialDot");
+    if s_dot.some() {
+        s_dot.call("setAttribute", args!["data-active", spatial_state]);
+    }
+}
+
+/// Shared player volume state `(db, muted)` for both analyzer tracks and Spatial audio.
+pub fn player_volume() -> (f64, bool) {
+    let e = engine();
+    (e.f64("outputGainDb"), e.bool("muted"))
+}
+
+/// Update the shared player volume (e.g. from Spatial shortcuts or state sync).
+pub fn set_player_volume(db: f64, unmute: bool) {
+    let db = db.clamp(-60.0, 12.0);
+    let e = engine();
+    let changed = (e.f64("outputGainDb") - db).abs() > 1e-9 || (unmute && e.bool("muted"));
+    e.set("outputGainDb", db);
+    if unmute {
+        e.set("muted", false);
+    }
+    let slider = id("audioOutputVolSlider");
+    if slider.some() && doc().get("activeElement") != slider {
+        slider.set("value", num_text(db));
+    }
+    if changed {
+        sync_volume_inner(false);
+    }
+}
 
 fn tracks() -> J {
     engine().get("tracks")
@@ -32,6 +141,7 @@ fn unload_element() {
     let el = audio_el();
     el.call("removeAttribute", args!["src"]);
     el.call("load", &[]);
+    engine::wire_file_player();
 }
 
 pub fn park() {
@@ -53,6 +163,7 @@ pub async fn wake() -> R<()> {
     let el = audio_el();
     engine().set("objectUrl", track.get("url"));
     el.set("src", track.get("url"));
+    engine::wire_file_player();
     el.set("currentTime", at);
     PARKED.set(None);
     Ok(())
@@ -105,6 +216,7 @@ pub fn sync_icons() {
         "w-2.5 h-2.5 rounded-full bg-slate-500 shrink-0"
     });
     text_of("mushraPlayPauseBtn", if playing { "Pause Track" } else { "Play Track" });
+    sync_source_ui();
 }
 
 fn changed() {
@@ -149,12 +261,41 @@ fn show_length() {
     }
 }
 
+fn scrubber_is_interactive(el: &J) -> bool {
+    engine().bool("isScrubbing") || el.call("matches", args![":hover, :focus-visible"]).truthy()
+}
+
 fn show_position(share: f64, duration: f64) {
     let share = share.clamp(0.0, 1.0);
-    for (fill, scrubber, time) in [("audioScrubFill", "audioScrubber", "audioCurrentTime"), ("mushraScrubFill", "mushraScrubber", "mushraCurrentTime")] {
-        id(fill).get("style").set("width", format!("{}%", fix(share * 100.0, 2)));
-        id(scrubber).set("value", round(share * 1000.0).to_string());
-        text_of(time, &mm_ss(share * duration));
+    let step = round(share * 1000.0) as i32;
+    let time_text = mm_ss(share * duration);
+    let update = |slot: &'static std::thread::LocalKey<RefCell<(i32, String)>>, fill: &'static str, scrubber: &str, time: &str| {
+        let (step_changed, time_changed) = slot.with_borrow_mut(|(prev_step, prev_time)| {
+            let sc = *prev_step != step || step == 0;
+            let tc = *prev_time != time_text;
+            if sc {
+                *prev_step = step;
+            }
+            if tc {
+                prev_time.clear();
+                prev_time.push_str(&time_text);
+            }
+            (sc, tc)
+        });
+        if step_changed {
+            paint_scrub(fill, share);
+            let scrub_el = id(scrubber);
+            if step == 0 || scrubber_is_interactive(&scrub_el) {
+                scrub_el.set("value", step.to_string());
+            }
+        }
+        if time_changed {
+            text_of(time, &time_text);
+        }
+    };
+    update(&SCRUB_MAIN, "audioScrubFill", "audioScrubber", "audioCurrentTime");
+    if tab_is("mushra") || share == 0.0 {
+        update(&SCRUB_MUSHRA, "mushraScrubFill", "mushraScrubber", "mushraCurrentTime");
     }
 }
 
@@ -168,6 +309,9 @@ fn enable_scrubbers(on: bool) {
 async fn select(i: i32, keep_playing: bool) -> R<()> {
     if i < 0 || i as usize >= tracks().len() {
         return Ok(());
+    }
+    if keep_playing && !tab_is("spatial") {
+        set_player_source("tracks");
     }
     let was_playing = keep_playing && engine::file_playing();
     engine().set("activeTrackIdx", i);
@@ -304,6 +448,15 @@ fn bind_scrubber(name: &'static str) {
     let el = id(name);
     let share = move || (parse_float(&value_of(name)) / 1000.0).clamp(0.0, 1.0);
     let scrubbing = |on: bool| engine().set("isScrubbing", on);
+    let sync_thumb = move |_| {
+        let slot = if name == "mushraScrubber" { &SCRUB_MUSHRA } else { &SCRUB_MAIN };
+        let step = slot.with_borrow(|(s, _)| *s);
+        if step >= 0 {
+            id(name).set("value", step.to_string());
+        }
+    };
+    el.on("pointerenter", sync_thumb);
+    el.on("focus", sync_thumb);
     el.on("pointerdown", move |_| scrubbing(true));
     el.on("input", move |_| if duration() > 0.0 { show_position(share(), duration()) });
     el.on("change", move |_| {
@@ -340,8 +493,7 @@ fn toggle_dsp() {
     id("audioDspToggleBtn").set("className", format!("lg-btn {color} px-3.5 py-1.5 text-xs font-semibold flex items-center gap-1.5"));
     id("audioDspToggleDot").set("className", format!("w-2 h-2 rounded-full {dot}"));
     text_of("audioDspToggleLabel", label);
-    glide(&e.get("dspMasterGain"), on as u8 as f64, 0.012);
-    glide(&e.get("dryBypassGain"), !on as u8 as f64, 0.012);
+    engine::fade_dsp(on);
 }
 
 pub fn toggle_limiter() {
@@ -355,12 +507,22 @@ pub fn toggle_limiter() {
 }
 
 fn sync_volume() {
+    sync_volume_inner(true);
+}
+
+fn sync_volume_inner(notify_spatial: bool) {
     let e = engine();
     let (muted, db) = (e.bool("muted"), e.f64("outputGainDb"));
     text_of("audioOutputVolLabel", &if muted { "MUTE".into() } else { format!("{} dB", signed(db, 1)) });
     id("iconVolOn").class("hidden", muted);
     id("iconVolMute").class("hidden", !muted);
-    glide(&e.get("outputGainNode"), if muted { 0.0 } else { db_gain(db) }, 0.01);
+    let linear = if muted { 0.0 } else { db_gain(db) };
+    // Applies to players only (analyzer tracks + Spatial + surround MC file), never live input.
+    glide(&e.get("fileInputBus"), linear, 0.01);
+    super::surround::sync_player_volume(linear);
+    if notify_spatial {
+        crate::spatial::sync_player_volume(db, muted);
+    }
 }
 
 /// Move the highlight of a segmented control behind its active button.
@@ -393,6 +555,26 @@ fn typing() -> bool {
     matches!(el.str("tagName").as_str(), "INPUT" | "TEXTAREA" | "SELECT") || el.bool("isContentEditable")
 }
 
+/// Whether the focused element is a non-tab action button/link whose Space press
+/// should click it rather than toggle universal playback.
+fn on_action_control() -> bool {
+    let el = doc().get("activeElement");
+    if !el.some() {
+        return false;
+    }
+    let tag = el.str("tagName");
+    if tag == "SUMMARY" || tag == "A" {
+        return true;
+    }
+    if tag == "BUTTON" {
+        // Tab and drawer switchers shouldn't hijack Spacebar to re-click themselves.
+        let is_tab = el.call("hasAttribute", args!["data-ui-tab-btn"]).truthy()
+            || el.call("hasAttribute", args!["data-drawer"]).truthy();
+        return !is_tab;
+    }
+    false
+}
+
 pub fn init() {
     for input in ["audioFileInput", "mushraAddTracksInput"] {
         files::file_input(input, |files| add(files, NULL));
@@ -403,6 +585,8 @@ pub fn init() {
     for select in ["audioTrackSelect", "mushraTrackSelect"] {
         id(select).on("change", move |_| choose(value_of(select).parse().unwrap_or(-1), true));
     }
+    id("playerSourceTracksBtn").on("click", |_| set_player_source("tracks"));
+    id("playerSourceSpatialBtn").on("click", |_| set_player_source("spatial"));
     id("unloadAudioBtn").on("click", |_| remove(current_index()));
     id("audioPlayPauseBtn").on("click", |_| toggle_play());
     for button in ["audioRestartBtn", "mushraRestartBtn"] {
@@ -448,15 +632,34 @@ pub fn init() {
     });
     el.on("play", |_| {
         win().call("stopSpatial", &[]); // one player at a time
+        if !tab_is("spatial") {
+            set_player_source("tracks");
+        }
         sync_icons();
         engine::wake_meters();
     });
     el.on("pause", |_| sync_icons());
     el.on("ended", |_| sync_icons());
 
+    // Universal Spacebar play/pause: always controls the active source of the
+    // shared player bar (never falls through to the analyzer track on Spatial).
     doc().on("keydown", |e| {
-        if e.str("code") == "Space" && !typing() && engine().bool("trackLoaded") {
+        if e.str("code") != "Space"
+            || e.bool("metaKey")
+            || e.bool("ctrlKey")
+            || e.bool("altKey")
+            || typing()
+            || on_action_control()
+        {
+            return;
+        }
+        if player_source() == "spatial" || tab_is("spatial") {
             e.call("preventDefault", &[]);
+            e.call("stopPropagation", &[]);
+            crate::spatial::toggle_playback();
+        } else if engine().bool("trackLoaded") {
+            e.call("preventDefault", &[]);
+            e.call("stopPropagation", &[]);
             toggle_play();
         }
     });
@@ -493,4 +696,10 @@ pub fn init() {
         all_segmented_thumbs();
         DONE
     });
+    expose("setPlayerBarSource", |[src, ..]| {
+        set_player_source(&src.text());
+        DONE
+    });
+    set_player_source("tracks");
+    sync_volume_inner(false);
 }

@@ -23,9 +23,12 @@ thread_local! {
     /// One callback for all ticks, not a new one for each.
     static TICK_CALL: Closure<dyn FnMut()> = Closure::wrap(Box::new(tick) as Box<dyn FnMut()>);
     static TICKING: Cell<bool> = const { Cell::new(false) };
+    static MAIN_CONNECTED: Cell<bool> = const { Cell::new(true) };
     /// The core's limiter, once it has taken over.
     static LIMITER: RefCell<Option<Rc<briq::Node>>> = const { RefCell::new(None) };
     static LIMITER_COMING: Cell<bool> = const { Cell::new(false) };
+    static LIMITER_TIMER: Cell<Option<Timeout>> = const { Cell::new(None) };
+    static LIMITER_PENDING: RefCell<Option<(Rc<briq::Node>, J)>> = const { RefCell::new(None) };
     /// Counts the changes of the output's wiring.
     static WIRED: Cell<u32> = const { Cell::new(0) };
     static METER: Cell<Meter> = const { Cell::new(Meter { was_playing: false, spectrum: false, last: 0.0, audible: 0.0, text: 0.0 }) };
@@ -108,11 +111,17 @@ pub fn sync_meter_tap() {
     if !splitter.truthy() {
         return;
     }
+    if want {
+        final_output(&e).call("connect", args![&splitter]);
+    } else {
+        let _ = e.get("outputGainNode").try_call("disconnect", args![&splitter]);
+        let _ = e.get("limiterNode").try_call("disconnect", args![&splitter]);
+    }
     for (i, name) in ["analyserL", "analyserR"].iter().enumerate() {
         if want {
             splitter.call("connect", args![e.get(name), i as u32]);
         } else {
-            splitter.call("disconnect", args![e.get(name)]);
+            let _ = splitter.try_call("disconnect", args![e.get(name)]);
         }
     }
     e.set("meterTapConnected", want);
@@ -159,10 +168,18 @@ async fn own_limiter() {
     engine().get("outputGainNode").call("connect", args![&node.js]);
     node.js.call("connect", args![&unheard]);
     unheard.call("connect", args![ctx.get("destination")]);
-    after(ALONG_MS, move || {
+    LIMITER_PENDING.set(Some((node, unheard)));
+    LIMITER_TIMER.set(Some(Timeout::new(ALONG_MS, move || {
+        let Some((node, unheard)) = LIMITER_PENDING.take() else {
+            LIMITER_COMING.set(false);
+            return;
+        };
         unheard.call("disconnect", &[]);
         if turn != WIRED.get() {
-            return again(node);
+            node.close();
+            LIMITER_COMING.set(false);
+            call_own_limiter();
+            return;
         }
         node.js.call("disconnect", &[]);
         let e = engine();
@@ -171,10 +188,16 @@ async fn own_limiter() {
         LIMITER.set(Some(node));
         LIMITER_COMING.set(false);
         wire_output();
-    });
+    })));
 }
 
 fn close_limiter() {
+    LIMITER_TIMER.set(None);
+    if let Some((pending, unheard)) = LIMITER_PENDING.take() {
+        unheard.call("disconnect", &[]);
+        pending.close();
+    }
+    LIMITER_COMING.set(false);
     if let Some(own) = LIMITER.take() {
         own.close();
     }
@@ -200,7 +223,8 @@ pub fn wire_output() {
     }
     let out = final_output(&e);
     out.call("connect", args![ctx.get("destination")]);
-    out.call("connect", args![e.get("meterSplitter")]);
+    e.set("meterTapConnected", false);
+    sync_meter_tap();
     sync_fft_tap();
 }
 
@@ -266,12 +290,16 @@ pub fn ensure() -> R {
     e.set("mediaSource", &source);
     let on = e.bool("dspActive") as u8 as f64;
     let input = gain("dspInputBus", 1.0);
-    let (files, live) = (gain("fileInputBus", 1.0), gain("liveInputBus", 1.0));
+    // Player volume (Tracks & Spatial) is separated from Live input volume:
+    // fileInputBus carries the player gain for analyzer tracks, liveInputBus carries
+    // the independent live output gain, and outputGainNode stays unity as the sum bus.
+    let player_gain = if e.bool("muted") { 0.0 } else { db_gain(e.f64("outputGainDb")) };
+    let (files, live) = (gain("fileInputBus", player_gain), gain("liveInputBus", live::output_gain_linear()));
     let binaural = gain("binauralBus", 1.0);
     let (dry, dsp) = (gain("dryBypassGain", 1.0 - on), gain("dspMasterGain", on));
-    let out = gain("outputGainNode", if e.bool("muted") { 0.0 } else { db_gain(e.f64("outputGainDb")) });
+    let out = gain("outputGainNode", 1.0);
     e.set("meterSplitter", ctx.call("createChannelSplitter", args![2]));
-    for (name, size) in [("analyserL", 1024), ("analyserR", 1024), ("fftAnalyser", 8192)] {
+    for (name, size) in [("analyserL", 512), ("analyserR", 512), ("fftAnalyser", 8192)] {
         let a = ctx.call("createAnalyser", &[]);
         a.set("fftSize", size);
         e.set(name, a);
@@ -280,19 +308,55 @@ pub fn ensure() -> R {
     let connect = |from: &J, to: &J| {
         from.call("connect", args![to]);
     };
-    connect(&source, &files);
+    wire_file_player();
     for bus in [&files, &live] {
         connect(bus, &dry);
         connect(bus, &input);
     }
     connect(&binaural, &dry);
-    connect(&dry, &out);
+    if on == 0.0 {
+        connect(&dry, &out);
+    }
     connect(&dsp, &out);
     wire_output();
     text_of("audioCtxRateBadge", &format!("AudioCtx: {} kHz", fix(ctx.f64("sampleRate") / 1000.0, 1)));
     wake_meters();
     spawn(rebuild());
     Ok(ctx)
+}
+
+/// Chrome runs every connected node, silent or not: the file player is connected only
+/// while its element has a file (`controls::wake`).
+pub fn wire_file_player() {
+    let (e, loaded) = (engine(), !audio_el().str("src").is_empty());
+    let source = e.get("mediaSource");
+    if source.some() {
+        if loaded {
+            source.call("connect", args![e.get("fileInputBus")]);
+        } else {
+            source.call("disconnect", &[]);
+        }
+    }
+}
+
+/// The effects on or off, without a click. The way around them is connected only while
+/// they are off or fading.
+pub fn fade_dsp(on: bool) {
+    let e = engine();
+    let (dry, out) = (e.get("dryBypassGain"), e.get("outputGainNode"));
+    if dry.some() {
+        if on {
+            after(300, move || {
+                if engine().bool("dspActive") {
+                    dry.call("disconnect", args![&out]);
+                }
+            });
+        } else {
+            dry.call("connect", args![&out]);
+        }
+    }
+    glide(&e.get("dspMasterGain"), on as u8 as f64, 0.012);
+    glide(&e.get("dryBypassGain"), !on as u8 as f64, 0.012);
 }
 
 /// Close a context that no longer sounds and make a new one. The caller reattaches
@@ -303,6 +367,7 @@ pub async fn recreate() -> R {
         branch.dispose();
     }
     close_limiter();
+    spectrum::reset();
     WIRED.set(WIRED.get() + 1);
     if let Some(old) = ctx().filter(|c| c.str("state") != "closed") {
         // A stuck renderer must not hold this up.
@@ -324,7 +389,29 @@ pub async fn recreate() -> R {
     e.set("brirBufferCacheKey", "");
     stop_tick();
     TICKING.set(false);
+    MAIN_CONNECTED.set(true);
+    crate::live_island::sync_timer();
     ensure()
+}
+
+/// Disconnect the main DSP branch when every input bypasses it (e.g. surround takes both
+/// files and live input), keeping `audioEngine.activeBranch` intact.
+pub fn set_main_connected(connected: bool) {
+    if MAIN_CONNECTED.replace(connected) == connected {
+        return;
+    }
+    let e = engine();
+    let dsp = e.get("dspMasterGain");
+    if !dsp.truthy() {
+        return;
+    }
+    if let Some(main) = MAIN.with_borrow(Clone::clone) {
+        if connected {
+            main.output.call("connect", args![&dsp]);
+        } else {
+            let _ = main.output.try_call("disconnect", args![&dsp]);
+        }
+    }
 }
 
 /// Crossfade from one chain to the next (either may be missing).
@@ -332,7 +419,7 @@ fn swap(bus: &str, old: Option<Rc<Branch>>, new: Option<&Branch>) {
     const FADE: f64 = 0.025;
     let e = engine();
     let Some(ctx) = ctx() else { return };
-    let (bus, at) = (e.get(bus), ctx.f64("currentTime"));
+    let (bus_name, bus, at) = (bus, e.get(bus), ctx.f64("currentTime"));
     let fade = |branch: &Branch, from: J, to: f64| {
         let gain = branch.output.get("gain");
         gain.call("cancelScheduledValues", args![at]);
@@ -341,7 +428,9 @@ fn swap(bus: &str, old: Option<Rc<Branch>>, new: Option<&Branch>) {
     };
     if let Some(new) = new {
         bus.call("connect", args![&new.input]);
-        new.output.call("connect", args![e.get("dspMasterGain")]);
+        if bus_name != "dspInputBus" || MAIN_CONNECTED.get() {
+            new.output.call("connect", args![e.get("dspMasterGain")]);
+        }
         fade(new, 0.0.into(), 1.0);
     }
     if let Some(old) = old {
@@ -459,9 +548,14 @@ fn next_tick(ms: i32) {
     });
 }
 
+pub fn is_ticking() -> bool {
+    TICKING.get()
+}
+
 pub fn wake_meters() {
     if ctx().is_some() && !TICKING.replace(true) {
         METER.set(Meter { was_playing: false, audible: now(), ..METER.get() });
+        crate::live_island::sync_timer();
         next_tick(0);
     }
 }
@@ -482,6 +576,7 @@ fn tick() {
     }) == Some(true);
     if !has_ctx {
         TICKING.set(false);
+        crate::live_island::sync_timer();
         return;
     }
     let mut m = METER.get();
@@ -513,7 +608,7 @@ fn tick() {
         live::detect_wedge(at);
     }
     if spatial_playing() {
-        win().call("spatialTick", &[]);
+        crate::spatial::tick();
     }
     // It fades out after playback. Only fetch the FFT analyser handle when drawing or fading.
     let show = !hidden && quick::engine(|e| e.fft_tap()) == Some(true) || (!playing && m.spectrum);
@@ -525,6 +620,7 @@ fn tick() {
     METER.set(m);
     if !playing && !m.was_playing && !m.spectrum {
         TICKING.set(false);
+        crate::live_island::sync_timer();
         return;
     }
     let background = hidden || !quick::focused();

@@ -161,9 +161,42 @@ thread_local! {
     static SIZE_CACHE: RefCell<Option<(JsValue, f64, f64)>> = const { RefCell::new(None) };
     static OBSERVER: RefCell<Option<(JsValue, JsValue)>> = const { RefCell::new(None) };
     static OBSERVER_RAF: RefCell<bool> = const { RefCell::new(false) };
+    static OBSERVER_RAF_CB: RefCell<Option<Closure<dyn FnMut()>>> = const { RefCell::new(None) };
     static WM_TEXT_W: RefCell<Option<(f64, f64)>> = const { RefCell::new(None) };
     static WM_Y: RefCell<Option<(f64, bool, f64)>> = const { RefCell::new(None) };
     static LOG_GRID: RefCell<Option<(JsValue, Vec<f64>)>> = const { RefCell::new(None) };
+    static HIDDEN_FREE: std::cell::Cell<Option<gloo_timers::callback::Timeout>> = const { std::cell::Cell::new(None) };
+    static DIRTY_HIDDEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn on_hidden() {
+    HIDDEN_FREE.set(Some(gloo_timers::callback::Timeout::new(1_500, || {
+        if !quick::hidden() {
+            return;
+        }
+        let Some(canvas) = web_sys::window()
+            .and_then(|w| w.document())
+            .and_then(|d| dom::by_id(&d, "frCanvas"))
+            .and_then(|e| e.dyn_into::<HtmlCanvasElement>().ok())
+        else {
+            return;
+        };
+        canvas.set_width(0);
+        canvas.set_height(0);
+    })));
+}
+
+pub fn on_visible() {
+    HIDDEN_FREE.set(None);
+    let Some(window) = web_sys::window() else { return };
+    let zero = window
+        .document()
+        .and_then(|d| dom::by_id(&d, "frCanvas"))
+        .and_then(|e| e.dyn_into::<HtmlCanvasElement>().ok())
+        .is_some_and(|c| c.width() == 0);
+    if DIRTY_HIDDEN.take() || zero {
+        render(&window);
+    }
 }
 
 /// The graph's size in CSS pixels, once drawn.
@@ -417,14 +450,18 @@ fn observe_size(window: &Window, wrapper: &Element) {
                 }
             });
             if !pending {
-                let w3 = w.clone();
-                let raf_cb = Closure::wrap(Box::new(move || {
-                    OBSERVER_RAF.with(|r| *r.borrow_mut() = false);
-                    render(&w3);
-                }) as Box<dyn FnMut()>);
-                let f: JsValue = raf_cb.as_ref().unchecked_ref::<js_sys::Function>().clone().into();
-                let _ = dom::call_method(&dom::window_js(&w), "requestAnimationFrame", &[f]);
-                raf_cb.forget();
+                let raf_fn: JsValue = OBSERVER_RAF_CB.with(|slot| {
+                    let mut slot = slot.borrow_mut();
+                    let cb = slot.get_or_insert_with(|| {
+                        let w3 = w.clone();
+                        Closure::wrap(Box::new(move || {
+                            OBSERVER_RAF.with(|r| *r.borrow_mut() = false);
+                            render(&w3);
+                        }) as Box<dyn FnMut()>)
+                    });
+                    cb.as_ref().unchecked_ref::<js_sys::Function>().clone().into()
+                });
+                let _ = dom::call_method(&dom::window_js(&w), "requestAnimationFrame", &[raf_fn]);
             }
         }
     }) as Box<dyn FnMut(JsValue)>);
@@ -446,6 +483,10 @@ fn observe_size(window: &Window, wrapper: &Element) {
 }
 
 pub fn render(window: &Window) {
+    if quick::hidden() {
+        DIRTY_HIDDEN.set(true);
+        return;
+    }
     let Some(doc) = window.document() else { return };
     let (Some(canvas_el), Some(wrapper)) = (
         dom::by_id(&doc, "frCanvas"),

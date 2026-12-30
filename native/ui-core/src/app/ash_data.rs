@@ -55,20 +55,51 @@ struct Cache {
 const FILES: Cache = Cache { db: "pubicAshCacheV1", store: "blobs" };
 const PARSED: Cache = Cache { db: "pubicAshParsedV1", store: "datasets" };
 
+thread_local! {
+    static FILES_DB: RefCell<Option<Rc<Rexie>>> = const { RefCell::new(None) };
+    static FILES_LOCK: Rc<Mutex<()>> = Rc::default();
+    static PARSED_DB: RefCell<Option<Rc<Rexie>>> = const { RefCell::new(None) };
+    static PARSED_LOCK: Rc<Mutex<()>> = Rc::default();
+}
+
 impl Cache {
-    async fn open(&self) -> R<Rexie> {
-        Rexie::builder(self.db).version(1).add_object_store(ObjectStore::new(self.store)).build().await.map_err(failed)
+    fn slot(&self) -> (&'static std::thread::LocalKey<RefCell<Option<Rc<Rexie>>>>, &'static std::thread::LocalKey<Rc<Mutex<()>>>) {
+        if self.db == FILES.db { (&FILES_DB, &FILES_LOCK) } else { (&PARSED_DB, &PARSED_LOCK) }
+    }
+
+    async fn open(&self) -> R<Rc<Rexie>> {
+        let (slot, lock_key) = self.slot();
+        if let Some(db) = slot.with_borrow(Clone::clone) {
+            return Ok(db);
+        }
+        let lock = lock_key.with(Rc::clone);
+        let _guard = lock.lock().await;
+        if let Some(db) = slot.with_borrow(Clone::clone) {
+            return Ok(db);
+        }
+        let db = Rc::new(Rexie::builder(self.db).version(1).add_object_store(ObjectStore::new(self.store)).build().await.map_err(failed)?);
+        slot.set(Some(db.clone()));
+        Ok(db)
+    }
+
+    async fn open_tx(&self, mode: TransactionMode) -> R<rexie::Transaction> {
+        let db = self.open().await?;
+        match db.transaction(&[self.store], mode) {
+            Ok(tx) => Ok(tx),
+            Err(_) => {
+                self.slot().0.set(None);
+                self.open().await?.transaction(&[self.store], mode).map_err(failed)
+            }
+        }
     }
 
     async fn get(&self, key: &str) -> Option<J> {
-        let db = self.open().await.ok()?;
-        let tx = db.transaction(&[self.store], TransactionMode::ReadOnly).ok()?;
+        let tx = self.open_tx(TransactionMode::ReadOnly).await.ok()?;
         J(tx.store(self.store).ok()?.get(key.into()).await.ok()??).opt()
     }
 
     async fn put(&self, key: &str, value: &J) -> R<()> {
-        let db = self.open().await?;
-        let tx = db.transaction(&[self.store], TransactionMode::ReadWrite).map_err(failed)?;
+        let tx = self.open_tx(TransactionMode::ReadWrite).await?;
         tx.store(self.store).map_err(failed)?.put(&value.0, Some(&key.into())).await.map_err(failed)?;
         tx.done().await.map_err(failed)?;
         Ok(())
@@ -76,8 +107,7 @@ impl Cache {
 
     /// Keep the newest entries only (by `ts`).
     async fn prune(&self, most: usize) -> R<()> {
-        let db = self.open().await?;
-        let tx = db.transaction(&[self.store], TransactionMode::ReadWrite).map_err(failed)?;
+        let tx = self.open_tx(TransactionMode::ReadWrite).await?;
         let table = tx.store(self.store).map_err(failed)?;
         let keys = table.get_all_keys(None, None).await.map_err(failed)?;
         if keys.len() > most {

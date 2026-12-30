@@ -22,10 +22,25 @@ struct Pan {
     view: [f64; 4], // fMin, fMax, yMin, yMax
 }
 
+struct ReadoutDom {
+    fl: J,
+    fr: J,
+    net: J,
+    target_label: J,
+    target_val: J,
+    bounds_row: J,
+    bounds_label: J,
+    bounds_val: J,
+}
+
 thread_local! {
     static PAN: Cell<Option<Pan>> = const { Cell::new(None) };
     static MOVED: Cell<Option<Pointer>> = const { Cell::new(None) };
     static HELP: RefCell<String> = const { RefCell::new(String::new()) };
+    static READOUT: RefCell<Option<ReadoutDom>> = const { RefCell::new(None) };
+    static LAST_CURSOR: Cell<&'static str> = const { Cell::new("") };
+    static TOOLTIP_SHOWN: Cell<bool> = const { Cell::new(false) };
+    static LAST_HOVER: Cell<(i32, i32, i32)> = const { Cell::new((-2, -1, -1)) };
 }
 
 pub fn render() {
@@ -246,25 +261,54 @@ fn move_node(d: &J, plot: Plot, x: f64, y: f64, shift: bool) {
     calc::recalculate(false);
 }
 
+fn init_readout_dom() -> ReadoutDom {
+    let rows = id("ttRows");
+    rows.set("textContent", "");
+    let make_row = |look: &str, name: &str, value_look: &str| {
+        let div = create("div");
+        div.set("className", "flex justify-between gap-4");
+        let label = create("span");
+        label.set("className", look);
+        label.set("textContent", name);
+        let value = create("span");
+        if !value_look.is_empty() {
+            value.set("className", value_look);
+        }
+        div.call("appendChild", args![&label]);
+        div.call("appendChild", args![&value]);
+        rows.call("appendChild", args![&div]);
+        (div, label, value)
+    };
+    let strong = "text-white font-semibold";
+    let (_, _, fl) = make_row("text-cyan-400", "Final Left:", strong);
+    let (_, _, fr) = make_row("text-orange-400", "Final Right:", strong);
+    let (_, _, net) = make_row("text-purple-300", "Net DSP+BRIR:", "");
+    let (_, target_label, target_val) = make_row("text-emerald-300", "", "");
+    let (bounds_row, bounds_label, bounds_val) = make_row("text-emerald-200/70", "", "");
+    ReadoutDom { fl, fr, net, target_label, target_val, bounds_row, bounds_label, bounds_val }
+}
+
 fn show_readout(i: usize) {
     let c = state().get("computed");
     let f = grid()[i];
     text_of("ttFreq", &if f >= 1000.0 { format!("{} kHz", fix(f / 1000.0, 2)) } else { format!("{} Hz", fix(f, 1)) });
     let at = |key: &str| c.get(key).idx(i).num();
     let db = |v: f64| format!("{} dB", signed(v, 2));
-    let line = |look: &str, name: &str, value_look: &str, value: String| {
-        format!(r#"<div class="flex justify-between gap-4"><span class="{look}">{name}:</span><span class="{value_look}">{value}</span></div>"#)
-    };
-    let strong = "text-white font-semibold";
     let (goal, bounds) = (at("targetCurve"), shared().targets.bounds_db);
-    let mut html = line("text-cyan-400", "Final Left", strong, db(at("finalL")));
-    html += &line("text-orange-400", "Final Right", strong, db(at("finalR")));
-    html += &line("text-purple-300", "Net DSP+BRIR", "", format!("{} / {}", db(at("netDspL")), db(at("netDspR"))));
-    html += &line("text-emerald-300", &target().label, "", db(goal));
-    if state().at("visibleCurves.targetBounds").0 != false {
-        html += &line("text-emerald-200/70", &format!("Target Bounds (&plusmn;{bounds} dB)"), "", format!("{} / {}", db(goal - bounds), db(goal + bounds)));
-    }
-    id("ttRows").set("innerHTML", html);
+    let show_bounds = state().at("visibleCurves.targetBounds").0 != false;
+    READOUT.with_borrow_mut(|slot| {
+        let dom = slot.get_or_insert_with(init_readout_dom);
+        dom.fl.set_text(&db(at("finalL")));
+        dom.fr.set_text(&db(at("finalR")));
+        dom.net.set_text(&format!("{} / {}", db(at("netDspL")), db(at("netDspR"))));
+        dom.target_label.set_text(&format!("{}:", target().label));
+        dom.target_val.set_text(&db(goal));
+        dom.bounds_row.class("hidden", !show_bounds);
+        if show_bounds {
+            dom.bounds_label.set_text(&format!("Target Bounds (\u{00b1}{bounds} dB):"));
+            dom.bounds_val.set_text(&format!("{} / {}", db(goal - bounds), db(goal + bounds)));
+        }
+    });
 }
 
 fn apply_move() {
@@ -283,20 +327,32 @@ fn apply_move() {
     }
     let s = state();
     let readout = plot.contains(x, y) && s.bool("computed");
-    if readout {
+    let (hover_idx, stage_idx, band_idx) = if readout {
         let node = plot.hit(x, y);
         let cursor = if node.is_some() { "move" } else { tool_cursor() };
-        id("frCanvas").get("style").set("cursor", cursor);
-        hover(node);
+        if LAST_CURSOR.replace(cursor) != cursor {
+            id("frCanvas").get("style").set("cursor", cursor);
+        }
+        let (st, bd) = node.as_ref().map_or((-1, -1), |h| (h.f64_or("stageIdx", -1.0) as i32, h.f64_or("bandIdx", -1.0) as i32));
         let last = (GRID_SIZE - 1) as f64;
-        let i = round((plot.freq(x) / 20.0).ln() / 1000f64.ln() * last).clamp(0.0, last);
-        s.set("hoverIdx", i);
-        show_readout(i as usize);
+        let i = round((plot.freq(x) / 20.0).ln() / 1000f64.ln() * last).clamp(0.0, last) as i32;
+        hover(node);
+        (i, st, bd)
     } else {
-        s.set("hoverIdx", -1);
         hover(None);
+        (-1, -1, -1)
+    };
+    if TOOLTIP_SHOWN.replace(readout) != readout {
+        id("hoverTooltip").class("hidden", !readout);
     }
-    id("hoverTooltip").class("hidden", !readout);
+    let key = (hover_idx, stage_idx, band_idx);
+    if LAST_HOVER.replace(key) == key {
+        return;
+    }
+    s.set("hoverIdx", hover_idx);
+    if readout {
+        show_readout(hover_idx as usize);
+    }
     render();
 }
 
@@ -348,7 +404,9 @@ pub fn set_tool(mode: &str) {
             segmented_thumb("toolModeSeg", &id(button), tint);
         }
     }
-    id("frCanvas").get("style").set("cursor", tool_cursor());
+    let cursor = tool_cursor();
+    LAST_CURSOR.set(cursor);
+    id("frCanvas").get("style").set("cursor", cursor);
     let help = if eq { HELP.with_borrow(String::clone) } else { "<span>Drag: Pan</span><span>•</span><span>Dbl-Click: Reset</span>".into() };
     id("canvasHelpPill").set("innerHTML", help);
     close_menu();

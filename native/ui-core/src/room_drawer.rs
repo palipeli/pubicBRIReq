@@ -227,6 +227,7 @@ struct Room {
     drawn_map: RefCell<String>,
     sort: Cell<Sort>,
     dragged: Cell<Option<usize>>,
+    opened: Cell<bool>,
 }
 
 fn value(select: &Element) -> String {
@@ -291,11 +292,15 @@ impl Room {
             .unwrap_or_default()
     }
 
+    /// The list is five elements a room, so it is made when it is first opened.
     fn build_list(&self) {
         let sort = self.sort.get();
         if let Some(button) = self.id("roomSort") {
             button.set_text_content(Some(sort.label()));
             let _ = button.set_attribute("data-sort", sort.key());
+        }
+        if !self.opened.get() {
+            return;
         }
         self.shown_row.replace(None);
         self.list.set_text_content(Some(""));
@@ -452,6 +457,9 @@ impl Room {
 
     fn show(&self, name: &str) {
         let from = self.view.replace(name.to_string());
+        if name == "space" && !self.opened.replace(true) {
+            self.build_list();
+        }
         set_hidden(&self.back, name == "home");
         if let Ok(list) = self.panel.query_selector_all("[data-room-panel]") {
             for el in dom::elements(&list) {
@@ -654,6 +662,7 @@ pub fn init(window: &Window) {
         drawn_map: RefCell::new(String::new()),
         sort: Cell::new(Sort::from_key(saved.as_deref().unwrap_or("none"))),
         dragged: Cell::new(None),
+        opened: Cell::new(false),
     });
     wire(&room);
     room.build_list();

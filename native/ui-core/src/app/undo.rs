@@ -410,7 +410,13 @@ async fn write() -> R<()> {
             }
         }
     });
+    brir::keep_soon();
     Ok(())
+}
+
+/// The name of these channels in the store, if they are in it.
+pub fn blob_id(channels: &J) -> Option<String> {
+    BLOBS.with(|b| b.get(channels.0.dyn_ref()?).as_string())
 }
 
 async fn load_channels(snap: &Snapshot) {
@@ -496,12 +502,18 @@ pub async fn restore() {
     RESTORING.set(true);
     toast::quiet(true);
     let settings = persist::read_settings();
-    persist::restore_slots().await;
+    let current = load_history().await;
+    persist::restore_slots(current.is_some()).await;
     if let Err(e) = persist::restore_uploads().await {
         warn("Uploads not restored:", &e);
     }
     persist::apply_settings(&settings);
-    if let Some(current) = load_history().await {
+    if let Some(current) = current {
+        load_channels(&current).await;
+        let raw = current.channels.borrow().clone();
+        if let (Some(raw), Some(blob)) = (raw, current.blob_id()) {
+            brir::load_kept(&raw, &blob).await;
+        }
         apply(current).await;
     }
     persist::restore_listener(&settings.get("listener")).await;
@@ -541,7 +553,6 @@ pub fn init() {
         e.call("preventDefault", &[]);
         step(key == "z" && !e.bool("shiftKey"));
     });
-    every(1000, poll);
     d.on("visibilitychange", |_| {
         if doc().bool("hidden") {
             persist::save_settings();
@@ -556,4 +567,9 @@ pub fn init() {
         bump();
         DONE
     }));
+}
+
+/// Called by the consolidated 1 Hz tick in `live_island.rs`.
+pub fn poll_tick() {
+    poll();
 }

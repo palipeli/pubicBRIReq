@@ -69,6 +69,10 @@ struct Spectra {
 
 thread_local! {
     static CORE: RefCell<Option<J>> = const { RefCell::new(None) };
+    static DROP_CORE: Cell<Option<Timeout>> = const { Cell::new(None) };
+    static BYTES_128: RefCell<Option<J>> = const { RefCell::new(None) };
+    static BYTES_512: RefCell<Option<J>> = const { RefCell::new(None) };
+    static DROP_BYTES: Cell<Option<Timeout>> = const { Cell::new(None) };
     static ROOM: RefCell<Option<Rc<RoomSet>>> = const { RefCell::new(None) };
     static GRID: RefCell<Option<(String, Float32Array)>> = const { RefCell::new(None) };
     static GRID_LOCK: Rc<Mutex<()>> = Rc::default();
@@ -85,6 +89,7 @@ thread_local! {
     static PEAK: RefCell<Vec<(String, f64)>> = const { RefCell::new(Vec::new()) };
     static FILE: RefCell<Option<J>> = const { RefCell::new(None) }; // a multichannel file
     static FILE_NODE: RefCell<Option<J>> = const { RefCell::new(None) };
+    static FILE_GAIN: RefCell<Option<J>> = const { RefCell::new(None) };
 }
 
 // --- Settings ---
@@ -184,14 +189,44 @@ pub fn core() -> Option<J> {
     CORE.with_borrow(Clone::clone)
 }
 
+async fn wasm_bytes(large: bool) -> R {
+    let slot = if large { &BYTES_512 } else { &BYTES_128 };
+    let held = slot.with_borrow(Clone::clone);
+    let bytes = match held {
+        Some(bytes) => bytes,
+        None => cores::fetch_bytes(if large { "vendor/briq-surround/briq-surround-512.wasm" } else { "vendor/briq-surround/briq-surround-128simd.wasm" }).await?,
+    };
+    slot.set(Some(bytes.clone()));
+    DROP_BYTES.set(Some(Timeout::new(5_000, || {
+        BYTES_128.set(None);
+        BYTES_512.set(None);
+    })));
+    Ok(bytes)
+}
+
 async fn ensure_core() -> R {
-    if let Some(core) = core() {
-        return Ok(core);
-    }
-    let bytes = cores::fetch_bytes("vendor/briq-surround/briq-surround-128simd.wasm").await?;
-    let ex = win().get("WebAssembly").ask("instantiate", args![bytes, J::object()]).await?.at("instance.exports");
-    CORE.set(Some(ex.clone()));
+    let ex = match core() {
+        Some(core) => core,
+        None => {
+            let bytes = wasm_bytes(false).await?;
+            let ex = win().get("WebAssembly").ask("instantiate", args![bytes, J::object()]).await?.at("instance.exports");
+            CORE.set(Some(ex.clone()));
+            ex
+        }
+    };
+    DROP_CORE.set(Some(Timeout::new(5_000, || {
+        CORE.set(None);
+    })));
     Ok(ex)
+}
+
+/// Immediately release the non-realtime surround core and cached WASM bytes when hidden.
+pub fn on_hidden() {
+    DROP_CORE.set(None);
+    DROP_BYTES.set(None);
+    CORE.set(None);
+    BYTES_128.set(None);
+    BYTES_512.set(None);
 }
 
 /// Upstream's estimate of the peak for a layout ("2.0", "5.1", "7.1"), or the worst
@@ -580,7 +615,7 @@ fn stage_key(set: &Prepared, r: &Render) -> String {
 impl Stage {
     async fn new(ctx: &J, r: &Render, large: bool, key: String) -> R<Rc<Stage>> {
         briq::add_worklet(ctx).await?;
-        let bytes = cores::fetch_bytes(if large { "vendor/briq-surround/briq-surround-512.wasm" } else { "vendor/briq-surround/briq-surround-128simd.wasm" }).await?;
+        let bytes = wasm_bytes(large).await?.call("slice", args![0]);
         let eight = || obj! { "channelCount" => 8, "channelCountMode" => "explicit", "channelInterpretation" => "discrete" };
         let options = eight();
         options.set("numberOfInputs", 1);
@@ -608,7 +643,7 @@ impl Stage {
             }
             DONE
         }));
-        port.call("postMessage", args![obj! { "type" => "init", "wasmBytes" => &bytes }, crate::arr![&bytes]]);
+        port.call("postMessage", args![obj! { "type" => "init", "large" => large, "wasmBytes" => &bytes }, crate::arr![&bytes]]);
         match select(rx, Box::pin(sleep(4000))).await {
             Either::Left((Ok(Ok(())), _)) => {}
             Either::Left((Ok(Err(e)), _)) => return Err(error(&e)),
@@ -738,11 +773,12 @@ pub fn sync_wiring() {
         if let Some(stage) = &stage {
             stage.output.call("connect", args![e.get("binauralBus")]);
         }
+        engine::set_main_connected(!(stage.is_some() && takes[0] && takes[1] && !takes[2]));
         if !takes[2] {
             stop_file();
-        } else if let (Some(node), Some(stage)) = (FILE_NODE.with_borrow(Clone::clone), &stage) {
-            node.call("disconnect", &[]);
-            node.call("connect", args![&stage.input]);
+        } else if let (Some(gain), Some(stage)) = (FILE_GAIN.with_borrow(Clone::clone), &stage) {
+            gain.call("disconnect", &[]);
+            gain.call("connect", args![&stage.input]);
         }
         WIRED.set(want);
         spawn(engine::sync_binaural());
@@ -776,7 +812,7 @@ fn update_soon() {
 }
 
 async fn set_enabled(on: bool) -> bool {
-    if on && mushra::active() {
+    if on && mushra::auditioning() {
         toast("Virtual Surround is unavailable during MUSHRA audition (experimental).", "warn");
         return false;
     }
@@ -784,6 +820,7 @@ async fn set_enabled(on: bool) -> bool {
     show_buttons();
     let mut ok = true;
     if on {
+        DROP_CORE.set(None);
         migrate();
         set_status("Loading HRTF directions…");
         match build().await {
@@ -805,7 +842,12 @@ async fn set_enabled(on: bool) -> bool {
         WIRED.set(None);
         GRID.set(None);
         ROOM.set(None);
-        CORE.set(None);
+        DROP_CORE.set(Some(Timeout::new(5_000, || {
+            if !enabled() {
+                CORE.set(None);
+                cores::collect_soon();
+            }
+        })));
         forget_prepared();
         cores::collect_soon();
     }
@@ -838,10 +880,19 @@ fn toggle_input(which: &'static str) {
 
 // --- Multichannel file ---
 
+pub fn sync_player_volume(linear: f64) {
+    if let Some(gain) = FILE_GAIN.with_borrow(Clone::clone) {
+        super::engine::glide(&gain, linear, 0.01);
+    }
+}
+
 pub fn stop_file() {
     if let Some(node) = FILE_NODE.take() {
         node.call("stop", &[]);
         node.call("disconnect", &[]);
+    }
+    if let Some(gain) = FILE_GAIN.take() {
+        gain.call("disconnect", &[]);
     }
 }
 
@@ -875,9 +926,14 @@ async fn play_file() {
     let node = ctx.call("createBufferSource", &[]);
     node.set("buffer", audio);
     node.set("loop", true);
-    node.call("connect", args![&stage.input]);
+    let gain = ctx.call("createGain", &[]);
+    let (db, muted) = super::controls::player_volume();
+    gain.get("gain").set("value", if muted { 0.0 } else { super::engine::db_gain(db) });
+    node.call("connect", args![&gain]);
+    gain.call("connect", args![&stage.input]);
     node.call("start", args![0]);
     FILE_NODE.set(Some(node));
+    FILE_GAIN.set(Some(gain));
     show_status();
 }
 
@@ -1151,9 +1207,49 @@ fn speaker_label(id: &str) -> &str {
     match id { "FL" => "L", "FR" => "R", other => other }
 }
 
+fn angle_option(v: i32) -> String {
+    format!(r#"<option value="{v}">{}{v}</option>"#, if v > 0 { "+" } else { "" })
+}
+
+/// What a speaker's azimuth or elevation select offers.
+fn angles(select: &str) -> Option<std::iter::StepBy<std::ops::RangeInclusive<i32>>> {
+    if select.starts_with("upmix71Az_") {
+        Some((-180..=175).step_by(5))
+    } else if select.starts_with("upmix71El_") {
+        Some((-60..=60).step_by(5))
+    } else {
+        None
+    }
+}
+
+pub fn is_angle(select: &str) -> bool {
+    angles(select).is_some()
+}
+
+/// These 16 selects have 776 options, and every one of them costs the page a few
+/// elements of Chrome's own. So a select has only its value until it is used.
+pub fn show_angle(name: &str, v: &J) {
+    let (el, text) = (id(name), js_string(&v.0));
+    if el.str("value") == text {
+        return;
+    }
+    let known = angles(name).into_iter().flatten().find(|a| a.to_string() == text);
+    if let Some(angle) = known.filter(|_| el.get("options").len() == 1) {
+        el.set("innerHTML", angle_option(angle));
+    }
+    el.set("value", text);
+}
+
+fn offer_angles(e: &J) {
+    let el = e.get("target");
+    let Some(all) = angles(&el.str("id")).filter(|_| el.get("options").len() == 1) else { return };
+    let value = el.str("value");
+    el.set("innerHTML", all.map(angle_option).collect::<String>());
+    el.set("value", value);
+}
+
 fn build_rows() {
-    let options = |lo: i32, hi: i32| (lo..=hi).step_by(5).map(|v| format!(r#"<option value="{v}">{}{v}</option>"#, if v > 0 { "+" } else { "" })).collect::<String>();
-    let (elevations, azimuths) = (options(-60, 60), options(-180, 175));
+    let only = angle_option(0);
     let row = |id: &str| {
         // The subwoofer has the centre's place.
         let (fixed, hint) = if id == "LFE" {
@@ -1162,7 +1258,7 @@ fn build_rows() {
             ("", "")
         };
         format!(
-            r#"<tr class="border-b border-white/5" data-upmix71-row="{id}"><td class="py-1 pr-2 font-mono text-slate-100">{}</td><td class="py-1 pr-2"><button type="button" class="upmix71MuteBtn lg-btn px-2 py-0.5 text-[10px] font-mono" data-spk="{id}" aria-pressed="false" title="Mute {id}">M</button></td><td class="py-1 pr-2"><input id="upmix71Gain_{id}" type="number" step="0.5" min="-100" max="20" class="lg-input w-full min-w-0 px-1.5 py-1 text-right font-mono text-[11px]"{hint} /></td><td class="py-1 pr-2"><select id="upmix71El_{id}" class="lg-input w-full min-w-0 px-1.5 py-1 font-mono text-[11px]" {fixed}>{elevations}</select></td><td class="py-1"><select id="upmix71Az_{id}" class="lg-input w-full min-w-0 px-1.5 py-1 font-mono text-[11px]" {fixed}>{azimuths}</select></td></tr>"#,
+            r#"<tr class="border-b border-white/5" data-upmix71-row="{id}"><td class="py-1 pr-2 font-mono text-slate-100">{}</td><td class="py-1 pr-2"><button type="button" class="upmix71MuteBtn lg-btn px-2 py-0.5 text-[10px] font-mono" data-spk="{id}" aria-pressed="false" title="Mute {id}">M</button></td><td class="py-1 pr-2"><input id="upmix71Gain_{id}" type="number" step="0.5" min="-100" max="20" class="lg-input w-full min-w-0 px-1.5 py-1 text-right font-mono text-[11px]"{hint} /></td><td class="py-1 pr-2"><select id="upmix71El_{id}" class="lg-input w-full min-w-0 px-1.5 py-1 font-mono text-[11px]" {fixed}>{only}</select></td><td class="py-1"><select id="upmix71Az_{id}" class="lg-input w-full min-w-0 px-1.5 py-1 font-mono text-[11px]" {fixed}>{only}</select></td></tr>"#,
             speaker_label(id)
         )
     };
@@ -1236,9 +1332,9 @@ pub fn sync_panel() {
     }
     for speaker in SPEAKERS {
         let ch = channel(speaker);
-        for (prefix, key) in [("Gain", "gainDb"), ("Az", "azimuthDeg"), ("El", "elevationDeg")] {
-            show(&format!("upmix71{prefix}_{speaker}"), ch.get(key));
-        }
+        show(&format!("upmix71Gain_{speaker}"), ch.get("gainDb"));
+        show_angle(&format!("upmix71Az_{speaker}"), &ch.get("azimuthDeg"));
+        show_angle(&format!("upmix71El_{speaker}"), &ch.get("elevationDeg"));
         let button = mute_button(speaker);
         let muted = ch.bool("muted");
         button.call("setAttribute", args!["aria-pressed", if muted { "true" } else { "false" }]);
@@ -1437,6 +1533,14 @@ fn reset() {
     toast("Virtual Surround reset to reference defaults.", "success");
 }
 
+/// Called every 2 s by the consolidated 1 Hz tick in `live_island.rs`.
+pub fn tick_2s() {
+    if enabled() && !doc().bool("hidden") {
+        ensure_stage();
+        show_status();
+    }
+}
+
 /// After an undo or a restored session.
 pub fn restored() {
     sync_panel();
@@ -1457,6 +1561,9 @@ pub fn restored() {
 pub fn init() {
     build_rows();
     let panel = id("upmix71Panel");
+    for kind in ["pointerdown", "focusin"] {
+        panel.on_capture(kind, |e| offer_angles(&e));
+    }
     // A select fires both; the second then changes nothing.
     for kind in ["input", "change"] {
         panel.on(kind, |e| match e.at("target.id").text().as_str() {
@@ -1499,11 +1606,7 @@ pub fn init() {
         id(name).on("change", |_| if !super::undo::paused() { listener_changed() });
     }
     sync_panel();
-    // Follows what loads elsewhere, and starts a stage that was waiting for it.
-    every(2000, || if enabled() && !doc().bool("hidden") {
-        ensure_stage();
-        show_status();
-    });
+    // 2 s status refresh is driven by the consolidated tick in `live_island.rs`.
 
     expose("upmix71StageBackend", |_| Ok(if stage().is_some() { "WASM".into() } else { wasm_bindgen::JsValue::NULL }));
     expose("isUpmix71Wired", |_| Ok(wired().into()));

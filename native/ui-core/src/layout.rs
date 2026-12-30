@@ -276,6 +276,12 @@ fn activate_tab(layout: &Shared, saved: &str, focus_button: bool) {
     call_global(&window, "syncMeterTap");
     call_global(&window, "syncFftTap");
     crate::spatial::tab_changed();
+    match id {
+        "spatial" => crate::app::controls::set_player_source("spatial"),
+        "mushra" => crate::app::controls::set_player_source("tracks"),
+        "analyze" if !crate::spatial::active_or_loaded() => crate::app::controls::set_player_source("tracks"),
+        _ => crate::app::controls::sync_source_ui(),
+    }
     sync_drawers(layout);
     storage_set(&window, TAB_KEY, id);
     if id == "analyze" {
