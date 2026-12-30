@@ -38,6 +38,13 @@ pub fn wanted_latency(stage: Option<&J>) -> i64 {
     parse(live::prefs().get("irLatency")).or_else(|| stage.and_then(|v| parse(v.clone()))).unwrap_or(1024)
 }
 
+/// Release cached briq WASM bytes/module immediately when the tab is hidden.
+pub fn on_hidden() {
+    DROP.set(None);
+    BYTES.set(None);
+    MODULE.set(None);
+}
+
 /// The core's bytes; dropped after a while, the next node has them from the cache.
 async fn wasm() -> R {
     let held = BYTES.with_borrow(Clone::clone);

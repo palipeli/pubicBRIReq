@@ -40,6 +40,7 @@ thread_local! {
     static TRACK_ENDED: RefCell<Option<EventListener>> = const { RefCell::new(None) };
     static CTX_WATCHERS: RefCell<Vec<EventListener>> = const { RefCell::new(Vec::new()) };
     static WAKE_LISTENER: RefCell<Option<EventListener>> = const { RefCell::new(None) };
+    static HIDDEN_GC: Cell<Option<Timeout>> = const { Cell::new(None) };
 }
 
 fn live() -> J {
@@ -171,6 +172,9 @@ thread_local! {
 }
 
 fn blink() {
+    if quick::hidden() {
+        return;
+    }
     let (on, at) = BLINK.get();
     if BLINKING.get() && now() - at >= 450.0 {
         BLINK.set((!on, now()));
@@ -961,7 +965,7 @@ pub fn meter_tick(at: f64, repaint: bool) {
     if !active() {
         return;
     }
-    if repaint {
+    if repaint && !quick::hidden() {
         blink();
     }
     let Some(Some(analyser)) = quick::live(|l| l.analyser()) else { return };
@@ -1257,11 +1261,24 @@ fn init_power() {
             // Immediately release idle workers and transient synthesis caches when backgrounded.
             super::ash_synth::on_hidden();
             crate::spatial::on_hidden();
+            crate::graph_render::on_hidden();
+            crate::meters::on_hidden();
+            super::briq::on_hidden();
+            super::surround::on_hidden();
+            crate::live_island::sync_timer();
+            HIDDEN_GC.set(Some(Timeout::new(4_000, || {
+                if quick::hidden() {
+                    super::cores::collect_soon();
+                }
+            })));
             if suspends_idle() && !active() && !file_playing() && !spatial_playing() && running() {
                 suspend_unless(|| !quick::hidden());
             }
             return;
         }
+        HIDDEN_GC.set(None);
+        crate::graph_render::on_visible();
+        crate::live_island::sync_timer();
         wake_suspended();
         spawn(sync_wake_lock());
         // A device changed while hidden can leave a running context with a dead output.

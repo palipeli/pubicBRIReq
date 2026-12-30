@@ -561,6 +561,9 @@ function __wbg_get_imports() {
             const ret = clearInterval(arg0);
             return ret;
         },
+        __wbg_clearInterval_4c42c8e9e99275d1: function(arg0, arg1) {
+            arg0.clearInterval(arg1);
+        },
         __wbg_clearRect_f3a5000a617b4dff: function(arg0, arg1, arg2, arg3, arg4) {
             arg0.clearRect(arg1, arg2, arg3, arg4);
         },

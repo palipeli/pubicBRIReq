@@ -925,20 +925,55 @@ async fn refresh_device_lists(window: &Window) {
 // 1 Hz tick (auto-suspend and clock reading stay JS; details/labels here).
 // ---------------------------------------------------------------------------
 
+thread_local! {
+    static TICK_TIMER: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+    static TICK_CB: std::cell::RefCell<Option<Closure<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
+    static TICK_WIN: std::cell::RefCell<Option<Window>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Pause the 1 Hz background timer while hidden and the engine meter tick is already
+/// running (at 500 ms) and sampling the wedge detector; always run otherwise.
+pub fn sync_timer() {
+    let want = !(crate::app::quick::hidden() && crate::app::engine::is_ticking());
+    let Some(window) = TICK_WIN.with_borrow(Clone::clone) else { return };
+    if want {
+        if TICK_TIMER.get().is_some() {
+            return;
+        }
+        let func: Option<JsValue> = TICK_CB.with_borrow(|slot| {
+            slot.as_ref().map(|cb| cb.as_ref().unchecked_ref::<js_sys::Function>().clone().into())
+        });
+        if let Some(func) = func {
+            let handle = dom::call_method(
+                &dom::window_js(&window),
+                "setInterval",
+                &[func, JsValue::from(1000u32)],
+            )
+            .and_then(|v| v.as_f64())
+            .map(|v| v as i32);
+            TICK_TIMER.set(handle);
+        }
+    } else if let Some(handle) = TICK_TIMER.take() {
+        window.clear_interval_with_handle(handle);
+    }
+}
+
 fn tick(window: &Window) {
     thread_local! {
         static EVEN_TICK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
-    crate::app::undo::poll_tick();
-    let even = EVEN_TICK.with(|c| {
-        let next = !c.get();
-        c.set(next);
-        next
-    });
-    if even {
-        crate::app::surround::tick_2s();
-    }
     let hidden = crate::app::quick::hidden();
+    if !hidden {
+        crate::app::undo::poll_tick();
+        let even = EVEN_TICK.with(|c| {
+            let next = !c.get();
+            c.set(next);
+            next
+        });
+        if even {
+            crate::app::surround::tick_2s();
+        }
+    }
     let active = crate::app::quick::live(|l| l.active()).unwrap_or(false);
     let playing_file = crate::app::quick::file_playing();
     let playing_spatial = crate::app::quick::spatial_playing();
@@ -998,19 +1033,15 @@ pub fn init(window: &Window) -> bool {
         reg(window, name, v);
         cb.forget();
     }
-    // 1 s tick.
+    // 1 s tick (managed by `sync_timer()` so hidden active audio runs one timer only).
     {
         let w = window.clone();
         let cb = Closure::wrap(Box::new(move || {
             tick(&w);
         }) as Box<dyn FnMut()>);
-        let func: JsValue = cb.as_ref().unchecked_ref::<js_sys::Function>().clone().into();
-        let _ = dom::call_method(
-            &dom::window_js(window),
-            "setInterval",
-            &[func, JsValue::from(1000u32)],
-        );
-        cb.forget();
+        TICK_CB.set(Some(cb));
+        TICK_WIN.set(Some(window.clone()));
+        sync_timer();
     }
     // devicechange -> rebind flag + refresh + immediate restart when waiting.
     {

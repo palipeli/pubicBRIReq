@@ -205,14 +205,28 @@ async fn wasm_bytes(large: bool) -> R {
 }
 
 async fn ensure_core() -> R {
-    DROP_CORE.set(None);
-    if let Some(core) = core() {
-        return Ok(core);
-    }
-    let bytes = wasm_bytes(false).await?;
-    let ex = win().get("WebAssembly").ask("instantiate", args![bytes, J::object()]).await?.at("instance.exports");
-    CORE.set(Some(ex.clone()));
+    let ex = match core() {
+        Some(core) => core,
+        None => {
+            let bytes = wasm_bytes(false).await?;
+            let ex = win().get("WebAssembly").ask("instantiate", args![bytes, J::object()]).await?.at("instance.exports");
+            CORE.set(Some(ex.clone()));
+            ex
+        }
+    };
+    DROP_CORE.set(Some(Timeout::new(5_000, || {
+        CORE.set(None);
+    })));
     Ok(ex)
+}
+
+/// Immediately release the non-realtime surround core and cached WASM bytes when hidden.
+pub fn on_hidden() {
+    DROP_CORE.set(None);
+    DROP_BYTES.set(None);
+    CORE.set(None);
+    BYTES_128.set(None);
+    BYTES_512.set(None);
 }
 
 /// Upstream's estimate of the peak for a layout ("2.0", "5.1", "7.1"), or the worst
@@ -759,6 +773,7 @@ pub fn sync_wiring() {
         if let Some(stage) = &stage {
             stage.output.call("connect", args![e.get("binauralBus")]);
         }
+        engine::set_main_connected(!(stage.is_some() && takes[0] && takes[1] && !takes[2]));
         if !takes[2] {
             stop_file();
         } else if let (Some(gain), Some(stage)) = (FILE_GAIN.with_borrow(Clone::clone), &stage) {

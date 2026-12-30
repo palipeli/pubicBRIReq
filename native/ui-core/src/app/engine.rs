@@ -23,6 +23,7 @@ thread_local! {
     /// One callback for all ticks, not a new one for each.
     static TICK_CALL: Closure<dyn FnMut()> = Closure::wrap(Box::new(tick) as Box<dyn FnMut()>);
     static TICKING: Cell<bool> = const { Cell::new(false) };
+    static MAIN_CONNECTED: Cell<bool> = const { Cell::new(true) };
     /// The core's limiter, once it has taken over.
     static LIMITER: RefCell<Option<Rc<briq::Node>>> = const { RefCell::new(None) };
     static LIMITER_COMING: Cell<bool> = const { Cell::new(false) };
@@ -110,11 +111,17 @@ pub fn sync_meter_tap() {
     if !splitter.truthy() {
         return;
     }
+    if want {
+        final_output(&e).call("connect", args![&splitter]);
+    } else {
+        let _ = e.get("outputGainNode").try_call("disconnect", args![&splitter]);
+        let _ = e.get("limiterNode").try_call("disconnect", args![&splitter]);
+    }
     for (i, name) in ["analyserL", "analyserR"].iter().enumerate() {
         if want {
             splitter.call("connect", args![e.get(name), i as u32]);
         } else {
-            splitter.call("disconnect", args![e.get(name)]);
+            let _ = splitter.try_call("disconnect", args![e.get(name)]);
         }
     }
     e.set("meterTapConnected", want);
@@ -216,7 +223,8 @@ pub fn wire_output() {
     }
     let out = final_output(&e);
     out.call("connect", args![ctx.get("destination")]);
-    out.call("connect", args![e.get("meterSplitter")]);
+    e.set("meterTapConnected", false);
+    sync_meter_tap();
     sync_fft_tap();
 }
 
@@ -381,7 +389,29 @@ pub async fn recreate() -> R {
     e.set("brirBufferCacheKey", "");
     stop_tick();
     TICKING.set(false);
+    MAIN_CONNECTED.set(true);
+    crate::live_island::sync_timer();
     ensure()
+}
+
+/// Disconnect the main DSP branch when every input bypasses it (e.g. surround takes both
+/// files and live input), keeping `audioEngine.activeBranch` intact.
+pub fn set_main_connected(connected: bool) {
+    if MAIN_CONNECTED.replace(connected) == connected {
+        return;
+    }
+    let e = engine();
+    let dsp = e.get("dspMasterGain");
+    if !dsp.truthy() {
+        return;
+    }
+    if let Some(main) = MAIN.with_borrow(Clone::clone) {
+        if connected {
+            main.output.call("connect", args![&dsp]);
+        } else {
+            let _ = main.output.try_call("disconnect", args![&dsp]);
+        }
+    }
 }
 
 /// Crossfade from one chain to the next (either may be missing).
@@ -389,7 +419,7 @@ fn swap(bus: &str, old: Option<Rc<Branch>>, new: Option<&Branch>) {
     const FADE: f64 = 0.025;
     let e = engine();
     let Some(ctx) = ctx() else { return };
-    let (bus, at) = (e.get(bus), ctx.f64("currentTime"));
+    let (bus_name, bus, at) = (bus, e.get(bus), ctx.f64("currentTime"));
     let fade = |branch: &Branch, from: J, to: f64| {
         let gain = branch.output.get("gain");
         gain.call("cancelScheduledValues", args![at]);
@@ -398,7 +428,9 @@ fn swap(bus: &str, old: Option<Rc<Branch>>, new: Option<&Branch>) {
     };
     if let Some(new) = new {
         bus.call("connect", args![&new.input]);
-        new.output.call("connect", args![e.get("dspMasterGain")]);
+        if bus_name != "dspInputBus" || MAIN_CONNECTED.get() {
+            new.output.call("connect", args![e.get("dspMasterGain")]);
+        }
         fade(new, 0.0.into(), 1.0);
     }
     if let Some(old) = old {
@@ -516,9 +548,14 @@ fn next_tick(ms: i32) {
     });
 }
 
+pub fn is_ticking() -> bool {
+    TICKING.get()
+}
+
 pub fn wake_meters() {
     if ctx().is_some() && !TICKING.replace(true) {
         METER.set(Meter { was_playing: false, audible: now(), ..METER.get() });
+        crate::live_island::sync_timer();
         next_tick(0);
     }
 }
@@ -539,6 +576,7 @@ fn tick() {
     }) == Some(true);
     if !has_ctx {
         TICKING.set(false);
+        crate::live_island::sync_timer();
         return;
     }
     let mut m = METER.get();
@@ -582,6 +620,7 @@ fn tick() {
     METER.set(m);
     if !playing && !m.was_playing && !m.spectrum {
         TICKING.set(false);
+        crate::live_island::sync_timer();
         return;
     }
     let background = hidden || !quick::focused();

@@ -14,10 +14,32 @@
 // response of about the same length, and goes after IDLE_SECONDS.
 const idleCores = []; // {core, samples}
 const surroundIdle = []; // {core, partition}
+const compiledMods = new Map(); // fingerprint -> Promise<WebAssembly.Module>
 const IDLE_SECONDS = 2;
 const IDLE_MOST = 2; // discard excess engines immediately
 let idleSince = 0;
 let collections = 0; // still to ask for
+
+function getModule(bytes) {
+  const isView = ArrayBuffer.isView(bytes);
+  const buf = isView ? bytes.buffer : bytes;
+  const off = isView ? bytes.byteOffset : 0;
+  const len = bytes.byteLength;
+  const dv = new DataView(buf, off, len);
+  const first = len >= 4 ? dv.getUint32(0, true) : 0;
+  const last = len >= 8 ? dv.getUint32(len - 4, true) : 0;
+  const key = `${len}:${first}:${last}`;
+  let pending = compiledMods.get(key);
+  if (!pending) {
+    if (compiledMods.size >= 4) compiledMods.clear();
+    pending = WebAssembly.compile(bytes).catch((err) => {
+      compiledMods.delete(key);
+      throw err;
+    });
+    compiledMods.set(key, pending);
+  }
+  return pending;
+}
 
 function keepCore(core, samples) {
   core.load_program(0); // frees the chain
@@ -58,6 +80,7 @@ function dropIdleCores() {
   // the first only starts a collection, the next ones, a second apart, end it.
   new ArrayBuffer(96 * 1024 * 1024);
   collections--;
+  if (collections <= 0) compiledMods.clear();
   idleSince = currentTime - IDLE_SECONDS + 1;
 }
 
@@ -132,7 +155,7 @@ class BriqProcessor extends AudioWorkletProcessor {
       this.offlineFrames = msg.offlineFrames || 0;
       this.renderedFrames = 0;
       this.irSamples = msg.ir ? msg.ir.length : 0;
-      const ex = (this.offline ? null : takeCore(this.irSamples)) || (await WebAssembly.instantiate(msg.wasmBytes, {})).instance.exports;
+      const ex = (this.offline ? null : takeCore(this.irSamples)) || (await WebAssembly.instantiate(await getModule(msg.wasmBytes), {})).exports;
       if (typeof ex.abi_version !== "function" || ex.abi_version() !== 1) {
         throw new Error("briq ABI version mismatch (want 1)");
       }
@@ -246,6 +269,8 @@ class Upmix71Processor extends AudioWorkletProcessor {
     this.outViews = null;
     this.outViewLen = 0;
     this.stagePtr = 0;
+    this.zeroMask = 0;
+    this.zeroLen = 0;
     this.pending = [];
     this.port.onmessage = (e) => this.handleMessage(e.data);
   }
@@ -273,13 +298,15 @@ class Upmix71Processor extends AudioWorkletProcessor {
     this.mem32 = new Float32Array(this.core.memory.buffer);
     this.outViews = null;
     this.outViewLen = 0;
+    this.zeroMask = 0;
+    this.zeroLen = 0;
   }
 
   async init(msg) {
     try {
       if (!msg.wasmBytes) throw new Error("wasm bytes missing");
       const wantPart = msg.large ? 512 : 128;
-      const ex = takeSurround(wantPart) || (await WebAssembly.instantiate(msg.wasmBytes, {})).instance.exports;
+      const ex = takeSurround(wantPart) || (await WebAssembly.instantiate(await getModule(msg.wasmBytes), {})).exports;
       if (ex.abi_version() !== 5) throw new Error("briq-surround ABI version mismatch (want 5)");
       const part = ex.partition_size ? ex.partition_size() : 128;
       if (this.closed) { keepSurround(ex, part); return; }
@@ -354,14 +381,26 @@ class Upmix71Processor extends AudioWorkletProcessor {
       const frames = output[0] ? output[0].length : 0;
       const n = Math.min(frames, this.maxFrames);
       const mem = this.mem32, st = this.stageWords, mf = this.maxFrames;
+      if (this.zeroLen !== n) {
+        this.zeroMask = 0;
+        this.zeroLen = n;
+      }
       // Staging: 8 input slots (0..7), then outL (8), outR (9).
       for (let c = 0; c < 8; c++) {
         const src = input[c];
         const base = st + c * mf;
-        if (!src) mem.fill(0, base, base + n);
-        // Full-buffer fast case: no subarray view allocation in process().
-        else if (src.length === n) mem.set(src, base);
-        else { for (let i = 0; i < n; i++) mem[base + i] = src[i]; }
+        const bit = 1 << c;
+        if (!src) {
+          if ((this.zeroMask & bit) === 0) {
+            mem.fill(0, base, base + n);
+            this.zeroMask |= bit;
+          }
+        } else {
+          this.zeroMask &= ~bit;
+          // Full-buffer fast case: no subarray view allocation in process().
+          if (src.length === n) mem.set(src, base);
+          else { for (let i = 0; i < n; i++) mem[base + i] = src[i]; }
+        }
       }
       const base = this.stagePtr;
       this.core.process(base, base + 8 * mf * 4, base + 9 * mf * 4, n);

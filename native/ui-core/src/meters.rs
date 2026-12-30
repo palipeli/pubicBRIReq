@@ -325,9 +325,26 @@ pub fn turn_icon(hidden: bool) {
     PANEL.with_borrow_mut(|p| {
         let Some(Panel { window, ring: Some(ring), .. }) = p else { return };
         match quick::spatial_playing() {
-            true if hidden => {}
+            true if hidden => ring.rest(),
             true => ring.step(window, js_sys::Date::now()),
             false => ring.rest(),
+        }
+    });
+}
+
+/// Release canvas backing stores while the tab is hidden; the next visible frame re-measures.
+pub fn on_hidden() {
+    PANEL.with_borrow_mut(|p| {
+        let Some(p) = p.as_mut() else { return };
+        if let Some(ring) = p.ring.as_mut() {
+            ring.rest();
+        }
+        if let Some(m) = p.meters.as_mut() {
+            m.canvas.set_width(0);
+            m.canvas.set_height(0);
+            m.dirty = true;
+            m.drawn = None;
+            m.rows.clear();
         }
     });
 }

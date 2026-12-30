@@ -165,6 +165,38 @@ thread_local! {
     static WM_TEXT_W: RefCell<Option<(f64, f64)>> = const { RefCell::new(None) };
     static WM_Y: RefCell<Option<(f64, bool, f64)>> = const { RefCell::new(None) };
     static LOG_GRID: RefCell<Option<(JsValue, Vec<f64>)>> = const { RefCell::new(None) };
+    static HIDDEN_FREE: std::cell::Cell<Option<gloo_timers::callback::Timeout>> = const { std::cell::Cell::new(None) };
+    static DIRTY_HIDDEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn on_hidden() {
+    HIDDEN_FREE.set(Some(gloo_timers::callback::Timeout::new(1_500, || {
+        if !quick::hidden() {
+            return;
+        }
+        let Some(canvas) = web_sys::window()
+            .and_then(|w| w.document())
+            .and_then(|d| dom::by_id(&d, "frCanvas"))
+            .and_then(|e| e.dyn_into::<HtmlCanvasElement>().ok())
+        else {
+            return;
+        };
+        canvas.set_width(0);
+        canvas.set_height(0);
+    })));
+}
+
+pub fn on_visible() {
+    HIDDEN_FREE.set(None);
+    let Some(window) = web_sys::window() else { return };
+    let zero = window
+        .document()
+        .and_then(|d| dom::by_id(&d, "frCanvas"))
+        .and_then(|e| e.dyn_into::<HtmlCanvasElement>().ok())
+        .is_some_and(|c| c.width() == 0);
+    if DIRTY_HIDDEN.take() || zero {
+        render(&window);
+    }
 }
 
 /// The graph's size in CSS pixels, once drawn.
@@ -451,6 +483,10 @@ fn observe_size(window: &Window, wrapper: &Element) {
 }
 
 pub fn render(window: &Window) {
+    if quick::hidden() {
+        DIRTY_HIDDEN.set(true);
+        return;
+    }
     let Some(doc) = window.document() else { return };
     let (Some(canvas_el), Some(wrapper)) = (
         dom::by_id(&doc, "frCanvas"),
